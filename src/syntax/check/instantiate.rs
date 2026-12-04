@@ -225,6 +225,8 @@ impl<'a> Checker<'a> {
                     | ir::PrimitiveFn::ConvertInt { .. }
                     | ir::PrimitiveFn::TryConvertInt { .. }
                     | ir::PrimitiveFn::Allocate
+                    | ir::PrimitiveFn::AllocateZeroed
+                    | ir::PrimitiveFn::Reallocate
                     | ir::PrimitiveFn::Deallocate
                     | ir::PrimitiveFn::Read
                     | ir::PrimitiveFn::Write,

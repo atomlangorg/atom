@@ -30,9 +30,22 @@ impl RawPointer {
     // be allocated.
     static primitive fn allocate(bytes: IntU) -> Self
 
-    // Frees the memory this points to with C's `free`, so it can be
-    // allocated again. It must have come from `allocate`, and be deallocated
-    // exactly once, after which it can't be used.
+    // Allocates `bytes` bytes of memory like `allocate`, but with C's
+    // `calloc`, so every byte starts as 0.
+    static primitive fn allocateZeroed(bytes: IntU) -> Self
+
+    // Resizes the allocated memory this points to so it's `bytes` bytes, with
+    // C's `realloc`, giving its new address. It keeps the bytes it held, up to
+    // the smaller of its old and new sizes, and any bytes it gains hold
+    // nothing. It can move, so only the new address can be used afterwards,
+    // including to deallocate it. Like `allocate`, resizing to 0 bytes still
+    // gives an address that can be deallocated, and it stops the program if
+    // the memory can't be allocated.
+    primitive fn reallocate(bytes: IntU) -> Self
+
+    // Frees the allocated memory this points to with C's `free`, so it can be
+    // allocated again. It must be deallocated exactly once, after which it
+    // can't be used.
     primitive fn deallocate()
 
     // The address `bytes` after this one, or before it if `bytes` is

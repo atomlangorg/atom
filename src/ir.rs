@@ -188,6 +188,14 @@ pub enum PrimitiveFn {
     /// allocates at least one byte, since `malloc` can give null for none,
     /// and traps if it can't allocate them.
     Allocate,
+    /// `RawPointer.allocateZeroed`, which allocates like `Allocate`, but with
+    /// C's `calloc`, which sets every byte to 0.
+    AllocateZeroed,
+    /// `RawPointer.reallocate`, which resizes the memory it points to with
+    /// C's `realloc` to the number of bytes it's given, an `IntU`, giving a
+    /// `RawPointer` to it. Like `Allocate`, it asks for at least one byte, and
+    /// traps if it can't allocate them.
+    Reallocate,
     /// `RawPointer.deallocate`, which frees the memory it points to with C's
     /// `free`.
     Deallocate,

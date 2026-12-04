@@ -40,6 +40,27 @@ impl Pointer {
         }
     }
 
+    // Allocates memory for `count` `Value`s like `allocate`, but with every
+    // byte set to 0, like `RawPointer.allocateZeroed`. Integers read from it
+    // are 0 and `Bool`s are `false`, even inside groups and tuples. Other
+    // values should be written before they're read, since what they are when
+    // every byte is 0 depends on how the compiler lays them out.
+    static fn allocateZeroed(count: IntU) -> Self {
+        return Self {
+            raw: RawPointer.allocateZeroed(bytes: MemoryLayout<Self.Value>.stride() * count),
+        }
+    }
+
+    // Resizes the memory this points to so it holds `count` `Value`s, like
+    // `RawPointer.reallocate`, giving its new address. It keeps the `Value`s
+    // it held, up to `count` of them, and only the new address can be used
+    // afterwards.
+    fn reallocate(count: IntU) -> Self {
+        return Self {
+            raw: self.raw.reallocate(bytes: MemoryLayout<Self.Value>.stride() * count),
+        }
+    }
+
     // Frees the memory this points to, like `RawPointer.deallocate`.
     fn deallocate() {
         self.raw.deallocate()

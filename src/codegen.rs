@@ -43,8 +43,8 @@
 //! process hanging instead of stopping it, depending on what launched it.
 //!
 //! The executable is linked with C's standard library, libc, which `cc`
-//! links by default. Besides `exit` and `abort`, it provides `malloc` and
-//! `free`, which `RawPointer.allocate` and `RawPointer.deallocate` call to
+//! links by default. Besides `exit` and `abort`, it provides `malloc`,
+//! `calloc`, `realloc` and `free`, which `RawPointer`'s functions call to
 //! allocate memory while the program runs. `Pointer.read` and `Pointer.write`
 //! load and store values at an address, which is turned back into an LLVM
 //! pointer, since a `RawPointer` holds it as an integer.
@@ -65,7 +65,10 @@ use inkwell::{
         CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetData, TargetMachine,
     },
     types::{BasicType, BasicTypeEnum, FunctionType, IntType},
-    values::{BasicValue, BasicValueEnum, FunctionValue, GlobalValue, IntValue, PointerValue},
+    values::{
+        BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, GlobalValue, IntValue,
+        PointerValue,
+    },
 };
 
 use crate::{
@@ -601,16 +604,29 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                     .into()
             }
             PrimitiveFn::Allocate => {
-                let pointer = self.allocate(int(0))?;
-                let address = self
-                    .builder
-                    .build_ptr_to_int(pointer, int(0).get_type(), "")?;
-                // A `RawPointer` only holds its address.
-                let raw = self.types[returns].into_struct_type().get_poison();
-                self.builder
-                    .build_insert_value(raw, address, 0, "")?
-                    .into_struct_value()
-                    .into()
+                let size = int(0).get_type();
+                let bytes = self.at_least_one_byte(int(0))?;
+                let ptr_type = self.context.ptr_type(AddressSpace::default());
+                let fn_type = ptr_type.fn_type(&[size.into()], false);
+                self.allocated("malloc", fn_type, &[bytes.into()], returns)?
+            }
+            PrimitiveFn::AllocateZeroed => {
+                let size = int(0).get_type();
+                let bytes = self.at_least_one_byte(int(0))?;
+                let ptr_type = self.context.ptr_type(AddressSpace::default());
+                // `calloc` allocates a number of values of a size, which here
+                // is one value of `bytes` bytes.
+                let fn_type = ptr_type.fn_type(&[size.into(), size.into()], false);
+                let args = [size.const_int(1, false).into(), bytes.into()];
+                self.allocated("calloc", fn_type, &args, returns)?
+            }
+            PrimitiveFn::Reallocate => {
+                let old = self.raw_address(args[0])?;
+                let size = int(1).get_type();
+                let bytes = self.at_least_one_byte(int(1))?;
+                let ptr_type = self.context.ptr_type(AddressSpace::default());
+                let fn_type = ptr_type.fn_type(&[ptr_type.into(), size.into()], false);
+                self.allocated("realloc", fn_type, &[old.into(), bytes.into()], returns)?
             }
             PrimitiveFn::Deallocate => {
                 let pointer = self.raw_address(args[0])?;
@@ -639,29 +655,54 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
         }))
     }
 
-    /// Allocates `bytes` bytes, an `IntU`, with C's `malloc`, giving a pointer
-    /// to them. At least one byte is allocated, since `malloc` can give null
-    /// for none, which would look like it failed. Traps if it does fail.
-    fn allocate(&mut self, bytes: IntValue<'ctx>) -> Result<PointerValue<'ctx>, BuilderError> {
+    /// `bytes`, an `IntU`, or 1 if it's 0. C's allocators can give null for
+    /// 0 bytes, which would look like they failed, and `realloc` can free the
+    /// memory it's given, so they're always asked for at least one byte.
+    fn at_least_one_byte(&self, bytes: IntValue<'ctx>) -> Result<IntValue<'ctx>, BuilderError> {
         let size = bytes.get_type();
         let none = self
             .builder
             .build_int_compare(EQ, bytes, size.const_zero(), "")?;
-        let bytes = self
+        Ok(self
             .builder
-            .build_select(none, size.const_int(1, false), bytes, "")?;
-        let ptr_type = self.context.ptr_type(AddressSpace::default());
-        let malloc = self.libc_function("malloc", ptr_type.fn_type(&[size.into()], false));
+            .build_select(none, size.const_int(1, false), bytes, "")?
+            .into_int_value())
+    }
+
+    /// Calls the C allocator called `name`, such as `malloc`, declared as
+    /// `fn_type`, with `args`, giving a `RawPointer`, which is the type at
+    /// `returns` in `program.types`, to the memory it allocates. Traps if it
+    /// gives null, which is how it fails.
+    fn allocated(
+        &mut self,
+        name: &str,
+        fn_type: FunctionType<'ctx>,
+        args: &[BasicMetadataValueEnum<'ctx>],
+        returns: usize,
+    ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
+        let allocator = self.libc_function(name, fn_type);
         let pointer = self
             .builder
-            .build_call(malloc, &[bytes.into()], "")?
+            .build_call(allocator, args, "")?
             .try_as_basic_value()
             .basic()
-            .expect("`malloc` returns a pointer")
+            .unwrap_or_else(|| panic!("`{name}` returns a pointer"))
             .into_pointer_value();
         let failed = self.builder.build_is_null(pointer, "")?;
         self.trap_if(failed)?;
-        Ok(pointer)
+
+        let raw = self.types[returns].into_struct_type();
+        let address_type = raw
+            .get_field_type_at_index(0)
+            .expect("a `RawPointer` holds its address")
+            .into_int_type();
+        let address = self.builder.build_ptr_to_int(pointer, address_type, "")?;
+        // A `RawPointer` only holds its address.
+        Ok(self
+            .builder
+            .build_insert_value(raw.get_poison(), address, 0, "")?
+            .into_struct_value()
+            .into())
     }
 
     /// The address that `raw`, a `RawPointer`, holds, as an LLVM pointer.
@@ -4856,24 +4897,109 @@ mod tests {
     }
 
     #[test]
-    fn allocating_more_memory_than_there_is_traps() {
-        // 2^62 bytes is far more than any 64-bit computer has.
+    fn reallocated_memory_keeps_what_it_held() {
         let src = "
             fn main() -> Int {
-                let huge = RawPointer.allocate(bytes: 4611686018427387904)
-                return 0
+                let small = Pointer<Int>.allocate(count: 2)
+                small.write(3)
+                small.offset(by: 1).write(4)
+                // Growing this much is likely to move it.
+                let large = small.reallocate(count: 1000)
+                large.offset(by: 999).write(5)
+                let grown = large.read() * 100 + large.offset(by: 1).read() * 10 + large.offset(by: 999).read()
+                let shrunk = large.reallocate(count: 1)
+                let kept = shrunk.read()
+                let empty = shrunk.reallocate(count: 0)
+                empty.deallocate()
+                return kept * 1000 + grown
             }
             ";
-        assert!(traps("allocate_too_much", src));
+        assert_eq!(run(src), 3345);
+    }
 
-        // 2^62 `Int`s take up more bytes than an `IntU` can hold.
+    #[test]
+    fn zeroed_memory_reads_as_zero() {
+        // Each check is one bit of the result.
         let src = "
-            fn main() -> Int {
-                let huge = Pointer<Int>.allocate(count: 4611686018427387904)
+            fn bit(_ value: Bool, at place: Int) -> Int {
+                if value {
+                    return place
+                }
                 return 0
             }
+
+            fn main() -> Int {
+                // Memory that's just been deallocated is likely to be
+                // allocated again for the same size, so zeroed memory can't
+                // just happen to be 0. It's 8 KiB, since some allocators, such
+                // as macOS's, clear smaller memory when it's deallocated.
+                let used = Pointer<Int>.allocate(count: 1024)
+                used.offset(by: 512).write(-1)
+                used.offset(by: 1023).write(-1)
+                used.deallocate()
+
+                let numbers = Pointer<Int>.allocateZeroed(count: 1024)
+                let flags = Pointer<Bool>.allocateZeroed(count: 2)
+                let tuples = Pointer<(count: IntU16, ready: Bool)>.allocateZeroed(count: 3)
+                let tuple = tuples.offset(by: 2).read()
+                let empty = RawPointer.allocateZeroed(bytes: 0)
+
+                let a = bit(numbers.offset(by: 512).read() == 0 & numbers.offset(by: 1023).read() == 0, at: 1)
+                let b = bit(!flags.read() & !flags.offset(by: 1).read(), at: 2)
+                let c = bit(tuple.count == 0 & !tuple.ready, at: 4)
+                let d = bit(empty.address != 0, at: 8)
+                numbers.deallocate()
+                flags.deallocate()
+                tuples.deallocate()
+                empty.deallocate()
+                return a + b + c + d
+            }
             ";
-        assert!(traps("allocate_too_many", src));
+        assert_eq!(run(src), 15);
+    }
+
+    #[test]
+    fn allocating_more_memory_than_there_is_traps() {
+        // 2^62 bytes is far more than any 64-bit computer has, and 2^62
+        // `Int`s take up more bytes than an `IntU` can hold.
+        let huge = "4611686018427387904";
+        let allocations = [
+            (
+                "allocate_too_much",
+                format!("RawPointer.allocate(bytes: {huge})"),
+            ),
+            (
+                "allocate_too_many",
+                format!("Pointer<Int>.allocate(count: {huge})"),
+            ),
+            (
+                "allocate_zeroed_too_much",
+                format!("RawPointer.allocateZeroed(bytes: {huge})"),
+            ),
+            (
+                "allocate_zeroed_too_many",
+                format!("Pointer<Int>.allocateZeroed(count: {huge})"),
+            ),
+            (
+                "reallocate_too_much",
+                format!("RawPointer.allocate(bytes: 8).reallocate(bytes: {huge})"),
+            ),
+            (
+                "reallocate_too_many",
+                format!("Pointer<Int>.allocate(count: 1).reallocate(count: {huge})"),
+            ),
+        ];
+        for (name, allocation) in allocations {
+            let src = format!(
+                "
+                fn main() -> Int {{
+                    let huge = {allocation}
+                    return 0
+                }}
+                "
+            );
+            assert!(traps(name, &src), "`{allocation}` should trap");
+        }
     }
 
     #[test]

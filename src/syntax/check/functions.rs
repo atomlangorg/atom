@@ -307,6 +307,8 @@ impl<'a> Checker<'a> {
                 }
             }
             (Some("RawPointer"), "allocate") => ir::PrimitiveFn::Allocate,
+            (Some("RawPointer"), "allocateZeroed") => ir::PrimitiveFn::AllocateZeroed,
+            (Some("RawPointer"), "reallocate") => ir::PrimitiveFn::Reallocate,
             (Some("RawPointer"), "deallocate") => ir::PrimitiveFn::Deallocate,
             (Some("Pointer"), "read") => ir::PrimitiveFn::Read,
             (Some("Pointer"), "write") => ir::PrimitiveFn::Write,
