@@ -310,6 +310,7 @@ impl<'a> Checker<'a> {
             (Some("RawPointer"), "allocateZeroed") => ir::PrimitiveFn::AllocateZeroed,
             (Some("RawPointer"), "reallocate") => ir::PrimitiveFn::Reallocate,
             (Some("RawPointer"), "deallocate") => ir::PrimitiveFn::Deallocate,
+            (Some("RawPointer"), "copy") => ir::PrimitiveFn::Copy,
             (Some("Pointer"), "read") => ir::PrimitiveFn::Read,
             (Some("Pointer"), "write") => ir::PrimitiveFn::Write,
             _ => panic!("the compiler doesn't know how to implement `{shown}`"),

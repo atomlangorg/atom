@@ -35,8 +35,9 @@ impl Pointer {
     // `RawPointer.allocate`, giving the address of the first. Stops the program
     // if they'd take up more bytes than an `IntU` can hold.
     static fn allocate(count: IntU) -> Self {
+        let bytes = MemoryLayout<Self.Value>.stride() * count
         return Self {
-            raw: RawPointer.allocate(bytes: MemoryLayout<Self.Value>.stride() * count),
+            raw: RawPointer.allocate(bytes: bytes),
         }
     }
 
@@ -46,8 +47,9 @@ impl Pointer {
     // values should be written before they're read, since what they are when
     // every byte is 0 depends on how the compiler lays them out.
     static fn allocateZeroed(count: IntU) -> Self {
+        let bytes = MemoryLayout<Self.Value>.stride() * count
         return Self {
-            raw: RawPointer.allocateZeroed(bytes: MemoryLayout<Self.Value>.stride() * count),
+            raw: RawPointer.allocateZeroed(bytes: bytes),
         }
     }
 
@@ -56,14 +58,22 @@ impl Pointer {
     // it held, up to `count` of them, and only the new address can be used
     // afterwards.
     fn reallocate(count: IntU) -> Self {
+        let bytes = MemoryLayout<Self.Value>.stride() * count
         return Self {
-            raw: self.raw.reallocate(bytes: MemoryLayout<Self.Value>.stride() * count),
+            raw: self.raw.reallocate(bytes: bytes),
         }
     }
 
     // Frees the memory this points to, like `RawPointer.deallocate`.
     fn deallocate() {
         self.raw.deallocate()
+    }
+
+    // Copies `count` `Value`s from where this points to `destination`, like
+    // `RawPointer.copy`, so the `Value`s copied from and to can overlap.
+    fn copy(count: IntU, to destination: Self) {
+        let bytes = MemoryLayout<Self.Value>.stride() * count
+        self.raw.copy(bytes: bytes, to: destination.raw)
     }
 
     // The address `count` `Value`s after this one, or before it if `count` is

@@ -45,7 +45,9 @@
 //! The executable is linked with C's standard library, libc, which `cc`
 //! links by default. Besides `exit` and `abort`, it provides `malloc`,
 //! `calloc`, `realloc` and `free`, which `RawPointer`'s functions call to
-//! allocate memory while the program runs. `Pointer.read` and `Pointer.write`
+//! allocate memory while the program runs, and `memmove`, which LLVM's
+//! `llvm.memmove` calls for `RawPointer.copy` when it doesn't copy the bytes
+//! itself. `Pointer.read` and `Pointer.write`
 //! load and store values at an address, which is turned back into an LLVM
 //! pointer, since a `RawPointer` holds it as an integer.
 
@@ -634,6 +636,14 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                 let fn_type = self.context.void_type().fn_type(&[ptr_type.into()], false);
                 let free = self.libc_function("free", fn_type);
                 self.builder.build_call(free, &[pointer.into()], "")?;
+                self.types[returns].const_zero()
+            }
+            PrimitiveFn::Copy => {
+                let source = self.raw_address(args[0])?;
+                let destination = self.raw_address(args[2])?;
+                // Nothing is known about how they're aligned.
+                self.builder
+                    .build_memmove(destination, 1, source, 1, int(1))?;
                 self.types[returns].const_zero()
             }
             // A `Pointer` only holds its `RawPointer`.
@@ -5000,6 +5010,260 @@ mod tests {
             );
             assert!(traps(name, &src), "`{allocation}` should trap");
         }
+    }
+
+    #[test]
+    fn pointers_copy_values_to_memory_that_overlaps() {
+        let src = "
+            fn digit(of digits: Pointer<IntU8>, at index: Int) -> Int {
+                return Int.new(digits.offset(by: index).read())
+            }
+
+            fn main() -> Int {
+                let digits = Pointer<IntU8>.allocate(count: 5)
+                digits.write(1)
+                digits.offset(by: 1).write(2)
+                digits.offset(by: 2).write(3)
+                digits.offset(by: 3).write(4)
+                digits.offset(by: 4).write(5)
+                // Forwards onto the values being copied, then backwards.
+                digits.copy(count: 3, to: digits.offset(by: 1))
+                digits.offset(by: 2).copy(count: 3, to: digits)
+                let high = digit(of: digits, at: 0) * 10000 + digit(of: digits, at: 1) * 1000
+                let low = digit(of: digits, at: 2) * 100 + digit(of: digits, at: 3) * 10
+                let total = high + low + digit(of: digits, at: 4)
+                digits.deallocate()
+                return total
+            }
+            ";
+        assert_eq!(run(src), 23535);
+    }
+
+    #[test]
+    fn lists_grow_as_elements_are_appended() {
+        // Each check is one bit of the result.
+        let src = "
+            fn bit(_ value: Bool, at place: Int) -> Int {
+                if value {
+                    return place
+                }
+                return 0
+            }
+
+            // Appends ten times each number from `start` up to `end`.
+            fn fill(_ numbers: List<Int>, from start: Int, to end: Int) {
+                if start < end {
+                    numbers.append(start * 10)
+                    fill(numbers, from: start + 1, to: end)
+                }
+            }
+
+            // Whether each element from `index` on is ten times its index.
+            fn holdsTens(_ numbers: List<Int>, from index: Int) -> Bool {
+                if index == numbers.count() {
+                    return true
+                }
+                if numbers.element(at: index).unwrap() != index * 10 {
+                    return false
+                }
+                return holdsTens(numbers, from: index + 1)
+            }
+
+            fn main() -> Int {
+                let numbers = List<Int>.new()
+                let a = bit(numbers.isEmpty() & numbers.count() == 0, at: 1)
+                // Enough to run out of room several times.
+                fill(numbers, from: 0, to: 50)
+                let b = bit(numbers.count() == 50 & !numbers.isEmpty(), at: 2)
+                let c = bit(holdsTens(numbers, from: 0), at: 4)
+                let d = bit(numbers.first().unwrap() == 0 & numbers.last().unwrap() == 490, at: 8)
+                let none = Option<Int>.none.new()
+                let e = bit(numbers.element(at: 50) == none & numbers.element(at: -1) == none, at: 16)
+                numbers.deallocate()
+                return a + b + c + d + e
+            }
+            ";
+        assert_eq!(run(src), 31);
+    }
+
+    /// Atom source for `fn number(from digits: List<Int>) -> Int`, which
+    /// gives a list's elements as the digits of a number.
+    const LIST_NUMBER: &str = "
+        fn number(from digits: List<Int>) -> Int {
+            return leading(digits.count(), of: digits)
+        }
+
+        // The first `count` elements of `digits`, as the digits of a number.
+        fn leading(_ count: Int, of digits: List<Int>) -> Int {
+            if count == 0 {
+                return 0
+            }
+            let last = digits.element(at: count - 1).unwrap()
+            return leading(count - 1, of: digits) * 10 + last
+        }
+        ";
+
+    #[test]
+    fn lists_insert_elements_at_any_index_up_to_their_count() {
+        let src = "
+            fn main() -> Int {
+                let digits = List<Int>.new()
+                let a = digits.insert(2, at: 0)
+                let b = digits.insert(5, at: 1)
+                let c = digits.insert(1, at: 0)
+                let d = digits.insert(4, at: 2)
+                // It's full, so this needs more room.
+                let e = digits.insert(3, at: 2)
+                let f = digits.insert(6, at: 5)
+                let outside = digits.insert(9, at: 7) | digits.insert(9, at: -1)
+                let total = number(from: digits)
+                digits.deallocate()
+                if a & b & c & d & e & f & !outside {
+                    return total
+                }
+                return 0
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 123456);
+    }
+
+    #[test]
+    fn lists_remove_elements_at_any_index_before_their_count() {
+        let src = "
+            fn main() -> Int {
+                let digits = List<Int>.new()
+                digits.append(1)
+                digits.append(2)
+                digits.append(3)
+                digits.append(4)
+                digits.append(5)
+                digits.append(6)
+                let a = digits.remove(at: 0) == Option<Int>.some.new(1)
+                let b = digits.remove(at: 2) == Option<Int>.some.new(4)
+                let c = digits.remove(at: 3) == Option<Int>.some.new(6)
+                let none = Option<Int>.none.new()
+                let d = digits.remove(at: 3) == none & digits.remove(at: -1) == none
+                let e = digits.removeLast() == Option<Int>.some.new(5)
+                let empty = List<Int>.new()
+                let f = empty.removeLast() == none & empty.first() == none & empty.last() == none
+                let total = number(from: digits)
+                digits.deallocate()
+                empty.deallocate()
+                if a & b & c & d & e & f {
+                    return total
+                }
+                return 0
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 23);
+    }
+
+    #[test]
+    fn lists_replace_elements_and_remove_them_all() {
+        let src = "
+            fn main() -> Int {
+                let digits = List<Int>.new()
+                digits.append(1)
+                digits.append(2)
+                digits.append(3)
+                let none = Option<Int>.none.new()
+                let a = digits.replace(at: 1, with: 7) == Option<Int>.some.new(2)
+                let b = digits.replace(at: 3, with: 9) == none & digits.replace(at: -1, with: 9) == none
+                let before = number(from: digits)
+                digits.removeAll()
+                let c = digits.isEmpty() & digits.first() == none
+                digits.append(4)
+                digits.append(5)
+                let after = number(from: digits)
+                digits.deallocate()
+                if a & b & c {
+                    return before * 100 + after
+                }
+                return 0
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 17345);
+    }
+
+    #[test]
+    fn copies_of_a_list_are_the_same_list() {
+        let src = "
+            fn main() -> Int {
+                let digits = List<Int>.new()
+                let same = digits
+                same.append(1)
+                digits.append(2)
+                // Enough to need more room, which both see.
+                same.append(3)
+                same.append(4)
+                same.append(5)
+                let total = number(from: digits)
+                digits.deallocate()
+                return total
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 12345);
+    }
+
+    #[test]
+    fn lists_hold_elements_of_any_type() {
+        // Each check is one bit of the result.
+        let src = "
+            fn bit(_ value: Bool, at place: Int) -> Int {
+                if value {
+                    return place
+                }
+                return 0
+            }
+
+            fn main() -> Int {
+                let bytes = List<IntU8>.new()
+                bytes.append(1)
+                bytes.append(2)
+                bytes.append(3)
+                bytes.insert(9, at: 1)
+                let removed = bytes.remove(at: 0)
+
+                let pairs = List<(small: IntU8, wide: IntS64)>.new()
+                pairs.append((small: 1, wide: -1))
+                pairs.append((small: 3, wide: -3))
+                pairs.insert((small: 2, wide: -2), at: 1)
+                let middle = pairs.remove(at: 1).unwrap()
+                let last = pairs.last().unwrap()
+
+                let units = List<Unit>.new()
+                units.append(())
+                units.append(())
+                units.removeLast()
+
+                let a = bit(removed == Option<IntU8>.some.new(1) & bytes.count() == 3, at: 1)
+                let b = bit(bytes.first().unwrap() == 9 & bytes.last().unwrap() == 3, at: 2)
+                let c = bit(middle.small == 2 & middle.wide == -2, at: 4)
+                let d = bit(last.small == 3 & last.wide == -3 & pairs.count() == 2, at: 8)
+                let e = bit(units.count() == 1, at: 16)
+                bytes.deallocate()
+                pairs.deallocate()
+                units.deallocate()
+                return a + b + c + d + e
+            }
+            ";
+        assert_eq!(run(src), 31);
+    }
+
+    #[test]
+    fn executables_use_lists() {
+        let src = "
+            fn main() -> Int {
+                let numbers = List<Int>.new()
+                numbers.append(40)
+                numbers.insert(2, at: 0)
+                let total = numbers.first().unwrap() + numbers.last().unwrap()
+                numbers.deallocate()
+                return total
+            }
+            ";
+        let status = run_executable("lists", src);
+        assert_eq!(status.code(), Some(42));
     }
 
     #[test]

@@ -199,6 +199,10 @@ pub enum PrimitiveFn {
     /// `RawPointer.deallocate`, which frees the memory it points to with C's
     /// `free`.
     Deallocate,
+    /// `RawPointer.copy`, which copies the number of bytes it's given, an
+    /// `IntU`, from where it points to the `RawPointer` it's given, like C's
+    /// `memmove`, so they can overlap.
+    Copy,
     /// `Pointer.read`, which loads the value at the address in the
     /// `Pointer`'s `RawPointer`, of the type it returns.
     Read,

@@ -48,6 +48,11 @@ impl RawPointer {
     // can't be used.
     primitive fn deallocate()
 
+    // Copies `bytes` bytes from where this points to `destination`, like C's
+    // `memmove`, so the bytes copied from and to can overlap. Both must be
+    // allocated.
+    primitive fn copy(bytes: IntU, to destination: Self)
+
     // The address `bytes` after this one, or before it if `bytes` is
     // negative. Going past either end of memory stops the program, like any
     // arithmetic that overflows.

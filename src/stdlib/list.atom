@@ -1,0 +1,174 @@
+/*
+ * Copyright 2026 George Elsham
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// An ordered list of `Element`s, which grows as they're added, as in
+// `List<Int>.new()`. Its elements are next to each other in memory allocated
+// with `Pointer`, which is reallocated with more room whenever it's full.
+//
+// A `List` refers to its elements rather than holding them, so a copy of a
+// list is the same list, and changing either changes both. That's how its
+// functions can change it, even though a group can't be changed. Its memory
+// is only freed by `deallocate`, after which neither it nor any copy of it
+// can be used.
+//
+// Elements are numbered from 0, so an element's index is from 0 to one less
+// than `count`. Functions given an index outside that range give `none` or
+// `false`, rather than stopping the program.
+group List<Element> {
+    // Where its elements are, how many there are, and how many there's room
+    // for, which are kept in memory so that every copy sees them change.
+    header: Pointer<(elements: Pointer<Element>, count: Int, capacity: Int)>
+}
+
+impl List {
+    // A list with no elements.
+    static fn new() -> Self {
+        let elements = Pointer<Self.Element>.allocate(count: 0)
+        let header = Pointer<(
+            elements: Pointer<Self.Element>,
+            count: Int,
+            capacity: Int,
+        )>.allocate(count: 1)
+        header.write((elements: elements, count: 0, capacity: 0))
+        return Self { header: header }
+    }
+
+    // How many elements it has.
+    fn count() -> Int {
+        return self.header.read().count
+    }
+
+    // Whether it has no elements.
+    fn isEmpty() -> Bool {
+        return self.count() == 0
+    }
+
+    // The element at `index`, or `none` if there isn't one.
+    fn element(at index: Int) -> Option<Self.Element> {
+        let header = self.header.read()
+        if index < 0 | index >= header.count {
+            return .none.new()
+        }
+        return .some.new(header.elements.offset(by: index).read())
+    }
+
+    // The first element, or `none` if it's empty.
+    fn first() -> Option<Self.Element> {
+        return self.element(at: 0)
+    }
+
+    // The last element, or `none` if it's empty.
+    fn last() -> Option<Self.Element> {
+        return self.element(at: self.count() - 1)
+    }
+
+    // Replaces the element at `index` with `element`, giving the one it
+    // replaced, or `none`, without changing anything, if there isn't one.
+    fn replace(
+        at index: Int,
+        with element: Self.Element,
+    ) -> Option<Self.Element> {
+        let header = self.header.read()
+        if index < 0 | index >= header.count {
+            return .none.new()
+        }
+        let slot = header.elements.offset(by: index)
+        let replaced = slot.read()
+        slot.write(element)
+        return .some.new(replaced)
+    }
+
+    // Adds `element` to the end.
+    fn append(_ element: Self.Element) {
+        self.insert(element, at: self.count())
+    }
+
+    // Adds `element` at `index`, moving the elements from there on along by
+    // one, and gives `true`. `index` can also be `count`, which adds it to the
+    // end. Gives `false`, without changing anything, if it's outside that
+    // range.
+    fn insert(_ element: Self.Element, at index: Int) -> Bool {
+        let header = self.header.read()
+        if index < 0 | index > header.count {
+            return false
+        }
+        var elements = header.elements
+        var capacity = header.capacity
+        // Doubling the room when it's full means adding an element takes the
+        // same time on average, however many there are.
+        if header.count == capacity {
+            if capacity == 0 {
+                capacity = 4
+            } else {
+                capacity = capacity * 2
+            }
+            elements = elements.reallocate(count: IntU.new(capacity).unwrap())
+        }
+        let moved = IntU.new(header.count - index).unwrap()
+        let slot = elements.offset(by: index)
+        slot.copy(count: moved, to: slot.offset(by: 1))
+        slot.write(element)
+        self.header.write((
+            elements: elements,
+            count: header.count + 1,
+            capacity: capacity,
+        ))
+        return true
+    }
+
+    // Removes the element at `index`, moving the elements after it back by
+    // one, and gives it, or `none`, without changing anything, if there isn't
+    // one.
+    fn remove(at index: Int) -> Option<Self.Element> {
+        let header = self.header.read()
+        if index < 0 | index >= header.count {
+            return .none.new()
+        }
+        let slot = header.elements.offset(by: index)
+        let removed = slot.read()
+        let moved = IntU.new(header.count - index - 1).unwrap()
+        slot.offset(by: 1).copy(count: moved, to: slot)
+        self.header.write((
+            elements: header.elements,
+            count: header.count - 1,
+            capacity: header.capacity,
+        ))
+        return .some.new(removed)
+    }
+
+    // Removes the last element and gives it, or `none` if it's empty.
+    fn removeLast() -> Option<Self.Element> {
+        return self.remove(at: self.count() - 1)
+    }
+
+    // Removes every element, keeping the memory they were in for the
+    // elements added next.
+    fn removeAll() {
+        let header = self.header.read()
+        self.header.write((
+            elements: header.elements,
+            count: 0,
+            capacity: header.capacity,
+        ))
+    }
+
+    // Frees the memory the list is in, after which neither it nor any copy of
+    // it can be used.
+    fn deallocate() {
+        self.header.read().elements.deallocate()
+        self.header.deallocate()
+    }
+}

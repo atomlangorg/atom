@@ -228,6 +228,7 @@ impl<'a> Checker<'a> {
                     | ir::PrimitiveFn::AllocateZeroed
                     | ir::PrimitiveFn::Reallocate
                     | ir::PrimitiveFn::Deallocate
+                    | ir::PrimitiveFn::Copy
                     | ir::PrimitiveFn::Read
                     | ir::PrimitiveFn::Write,
                 ) => {}
