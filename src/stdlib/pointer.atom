@@ -1,0 +1,63 @@
+/*
+ * Copyright 2026 George Elsham
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// The address of a `Value` in memory, or of the first of several next to each
+// other, which reads and writes them. It's made by allocating memory for them,
+// as in `Pointer<Int>.allocate(count: 4)`, and `raw` is its address. It's what
+// types holding a number of values only known while the program runs are
+// built on.
+//
+// Nothing checks that the memory it points to is still allocated, or that a
+// `Value` has been written where one is read. Either is a mistake that can
+// crash the program, or make it do anything at all, so types built on
+// `Pointer` must make sure neither happens. Its address is always a multiple
+// of `Value`'s alignment, since `allocate` aligns memory for any type, and
+// `offset` moves by whole `Value`s.
+group Pointer<Value> {
+    raw: RawPointer
+}
+
+impl Pointer {
+    // Allocates memory for `count` `Value`s next to each other, like
+    // `RawPointer.allocate`, giving the address of the first. Stops the program
+    // if they'd take up more bytes than an `IntU` can hold.
+    static fn allocate(count: IntU) -> Self {
+        return Self {
+            raw: RawPointer.allocate(bytes: MemoryLayout<Self.Value>.stride() * count),
+        }
+    }
+
+    // Frees the memory this points to, like `RawPointer.deallocate`.
+    fn deallocate() {
+        self.raw.deallocate()
+    }
+
+    // The address `count` `Value`s after this one, or before it if `count` is
+    // negative. Going past either end of memory stops the program, like
+    // `RawPointer.offset`.
+    fn offset(by count: IntS) -> Self {
+        let stride = IntS.new(MemoryLayout<Self.Value>.stride()).unwrap()
+        return Self {
+            raw: self.raw.offset(by: stride * count),
+        }
+    }
+
+    // The `Value` this points to.
+    primitive fn read() -> Self.Value
+
+    // Writes `value` where this points, replacing whatever was there.
+    primitive fn write(_ value: Self.Value)
+}

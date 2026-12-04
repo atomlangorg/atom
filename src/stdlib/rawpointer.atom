@@ -15,13 +15,26 @@
  */
 
 // The address of something in memory, such as the code of a function, which
-// is how an `Fn` finds the function it calls. Nothing can be read or written
-// through it yet.
+// is how an `Fn` finds the function it calls, or memory that's been
+// allocated. It only knows the address, so values are read and written
+// through a `Pointer` to it instead.
 group RawPointer {
     address: IntU
 }
 
 impl RawPointer {
+    // Allocates `bytes` bytes of memory with C's `malloc`, giving the address
+    // of the first. It's aligned for a value of any type, and holds nothing
+    // until something is written to it. Allocating 0 bytes still gives an
+    // address that can be deallocated. Stops the program if the memory can't
+    // be allocated.
+    static primitive fn allocate(bytes: IntU) -> Self
+
+    // Frees the memory this points to with C's `free`, so it can be
+    // allocated again. It must have come from `allocate`, and be deallocated
+    // exactly once, after which it can't be used.
+    primitive fn deallocate()
+
     // The address `bytes` after this one, or before it if `bytes` is
     // negative. Going past either end of memory stops the program, like any
     // arithmetic that overflows.

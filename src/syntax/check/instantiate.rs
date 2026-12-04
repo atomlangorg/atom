@@ -223,7 +223,11 @@ impl<'a> Checker<'a> {
                     | ir::PrimitiveFn::NewChoice
                     | ir::PrimitiveFn::OptionTag
                     | ir::PrimitiveFn::ConvertInt { .. }
-                    | ir::PrimitiveFn::TryConvertInt { .. },
+                    | ir::PrimitiveFn::TryConvertInt { .. }
+                    | ir::PrimitiveFn::Allocate
+                    | ir::PrimitiveFn::Deallocate
+                    | ir::PrimitiveFn::Read
+                    | ir::PrimitiveFn::Write,
                 ) => {}
             }
             if functions.len() <= index {

@@ -94,7 +94,7 @@ const NO_ERRORS: &str = "the program has no errors";
 const STDLIB_PACKAGE: &str = "stdlib";
 
 /// The source of each file of the standard library, by its path within it.
-const STDLIB_FILES: [(&str, &str); 23] = [
+const STDLIB_FILES: [(&str, &str); 24] = [
     ("operators", include_str!("../../stdlib/operators.atom")),
     ("bool", include_str!("../../stdlib/bool.atom")),
     ("int", include_str!("../../stdlib/int.atom")),
@@ -118,6 +118,7 @@ const STDLIB_FILES: [(&str, &str); 23] = [
         "memorylayout",
         include_str!("../../stdlib/memorylayout.atom"),
     ),
+    ("pointer", include_str!("../../stdlib/pointer.atom")),
     ("functions", include_str!("../../stdlib/functions.atom")),
     ("choices", include_str!("../../stdlib/choices.atom")),
     ("option", include_str!("../../stdlib/option.atom")),

@@ -183,6 +183,20 @@ pub enum PrimitiveFn {
     /// `size`, `stride` or `alignment` on `MemoryLayout`, which measures the
     /// type at `ty` in `Program::types`, in bytes, as an `IntU`.
     Layout { measure: Measure, ty: usize },
+    /// `RawPointer.allocate`, which allocates the number of bytes it's given,
+    /// an `IntU`, with C's `malloc`, giving a `RawPointer` to them. It
+    /// allocates at least one byte, since `malloc` can give null for none,
+    /// and traps if it can't allocate them.
+    Allocate,
+    /// `RawPointer.deallocate`, which frees the memory it points to with C's
+    /// `free`.
+    Deallocate,
+    /// `Pointer.read`, which loads the value at the address in the
+    /// `Pointer`'s `RawPointer`, of the type it returns.
+    Read,
+    /// `Pointer.write`, which stores the value it's given at the address in
+    /// the `Pointer`'s `RawPointer`.
+    Write,
 }
 
 /// What `PrimitiveFn::Layout` measures about a type.

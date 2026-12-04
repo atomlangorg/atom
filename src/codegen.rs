@@ -41,6 +41,13 @@
 //! Arithmetic that overflows, division by zero, and shifts that lose bits or
 //! go too far trap by calling C's `abort`. `llvm.trap` would avoid needing C, but on macOS it can leave the
 //! process hanging instead of stopping it, depending on what launched it.
+//!
+//! The executable is linked with C's standard library, libc, which `cc`
+//! links by default. Besides `exit` and `abort`, it provides `malloc` and
+//! `free`, which `RawPointer.allocate` and `RawPointer.deallocate` call to
+//! allocate memory while the program runs. `Pointer.read` and `Pointer.write`
+//! load and store values at an address, which is turned back into an LLVM
+//! pointer, since a `RawPointer` holds it as an integer.
 
 use std::{fmt, io, num::NonZeroU32, path::Path, process::Command};
 
@@ -57,7 +64,7 @@ use inkwell::{
     targets::{
         CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetData, TargetMachine,
     },
-    types::{BasicType, BasicTypeEnum, IntType},
+    types::{BasicType, BasicTypeEnum, FunctionType, IntType},
     values::{BasicValue, BasicValueEnum, FunctionValue, GlobalValue, IntValue, PointerValue},
 };
 
@@ -149,7 +156,8 @@ pub fn optimize(module: &Module, machine: &TargetMachine) -> Result<(), EmitErro
 
 /// Compiles `module`, which was compiled for `machine`, into an object file,
 /// then links it into an executable at `path` with the system's C compiler,
-/// `cc`.
+/// `cc`, which links in libc, where the C functions the module calls come
+/// from.
 pub fn write_executable(
     module: &Module,
     machine: &TargetMachine,
@@ -500,12 +508,10 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
             }
             Body::Primitive(PrimitiveFn::Exit) => {
                 // C's `exit` never returns.
-                let exit = self.module.get_function("exit").unwrap_or_else(|| {
-                    let code = self.context.i32_type();
-                    let fn_type = self.context.void_type().fn_type(&[code.into()], false);
-                    self.module.add_function("exit", fn_type, None)
-                });
-                let code = self.context.i32_type().const_int(1, false);
+                let code = self.context.i32_type();
+                let fn_type = self.context.void_type().fn_type(&[code.into()], false);
+                let exit = self.libc_function("exit", fn_type);
+                let code = code.const_int(1, false);
                 self.builder.build_call(exit, &[code.into()], "")?;
                 self.builder.build_unreachable()?;
             }
@@ -594,7 +600,81 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                     .const_int(bytes, false)
                     .into()
             }
+            PrimitiveFn::Allocate => {
+                let pointer = self.allocate(int(0))?;
+                let address = self
+                    .builder
+                    .build_ptr_to_int(pointer, int(0).get_type(), "")?;
+                // A `RawPointer` only holds its address.
+                let raw = self.types[returns].into_struct_type().get_poison();
+                self.builder
+                    .build_insert_value(raw, address, 0, "")?
+                    .into_struct_value()
+                    .into()
+            }
+            PrimitiveFn::Deallocate => {
+                let pointer = self.raw_address(args[0])?;
+                let ptr_type = self.context.ptr_type(AddressSpace::default());
+                let fn_type = self.context.void_type().fn_type(&[ptr_type.into()], false);
+                let free = self.libc_function("free", fn_type);
+                self.builder.build_call(free, &[pointer.into()], "")?;
+                self.types[returns].const_zero()
+            }
+            // A `Pointer` only holds its `RawPointer`.
+            PrimitiveFn::Read => {
+                let raw = self
+                    .builder
+                    .build_extract_value(args[0].into_struct_value(), 0, "")?;
+                let pointer = self.raw_address(raw)?;
+                self.builder.build_load(self.types[returns], pointer, "")?
+            }
+            PrimitiveFn::Write => {
+                let raw = self
+                    .builder
+                    .build_extract_value(args[0].into_struct_value(), 0, "")?;
+                let pointer = self.raw_address(raw)?;
+                self.builder.build_store(pointer, args[1])?;
+                self.types[returns].const_zero()
+            }
         }))
+    }
+
+    /// Allocates `bytes` bytes, an `IntU`, with C's `malloc`, giving a pointer
+    /// to them. At least one byte is allocated, since `malloc` can give null
+    /// for none, which would look like it failed. Traps if it does fail.
+    fn allocate(&mut self, bytes: IntValue<'ctx>) -> Result<PointerValue<'ctx>, BuilderError> {
+        let size = bytes.get_type();
+        let none = self
+            .builder
+            .build_int_compare(EQ, bytes, size.const_zero(), "")?;
+        let bytes = self
+            .builder
+            .build_select(none, size.const_int(1, false), bytes, "")?;
+        let ptr_type = self.context.ptr_type(AddressSpace::default());
+        let malloc = self.libc_function("malloc", ptr_type.fn_type(&[size.into()], false));
+        let pointer = self
+            .builder
+            .build_call(malloc, &[bytes.into()], "")?
+            .try_as_basic_value()
+            .basic()
+            .expect("`malloc` returns a pointer")
+            .into_pointer_value();
+        let failed = self.builder.build_is_null(pointer, "")?;
+        self.trap_if(failed)?;
+        Ok(pointer)
+    }
+
+    /// The address that `raw`, a `RawPointer`, holds, as an LLVM pointer.
+    fn raw_address(&self, raw: BasicValueEnum<'ctx>) -> Result<PointerValue<'ctx>, BuilderError> {
+        // A `RawPointer` only holds its address.
+        let address = self
+            .builder
+            .build_extract_value(raw.into_struct_value(), 0, "")?;
+        self.builder.build_int_to_ptr(
+            address.into_int_value(),
+            self.context.ptr_type(AddressSpace::default()),
+            "",
+        )
     }
 
     /// How many bytes a value of the type at `ty` in `program.types` takes
@@ -696,17 +776,11 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
         input: BasicValueEnum<'ctx>,
         returns: usize,
     ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
-        let pointer = self
+        // An `Fn` only holds its `RawPointer`.
+        let raw = self
             .builder
             .build_extract_value(function.into_struct_value(), 0, "")?;
-        let address = self
-            .builder
-            .build_extract_value(pointer.into_struct_value(), 0, "")?;
-        let pointer = self.builder.build_int_to_ptr(
-            address.into_int_value(),
-            self.context.ptr_type(AddressSpace::default()),
-            "",
-        )?;
+        let pointer = self.raw_address(raw)?;
         // A function's `Input` is always a tuple, but an `Fn` with any other
         // `Input` can still be called, though it never has a value.
         let args = match input {
@@ -1214,16 +1288,21 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
             .context
             .append_basic_block(self.current_function(), "trap");
         self.builder.position_at_end(trap);
-        let abort = self.module.get_function("abort").unwrap_or_else(|| {
-            let fn_type = self.context.void_type().fn_type(&[], false);
-            self.module.add_function("abort", fn_type, None)
-        });
+        let abort = self.libc_function("abort", self.context.void_type().fn_type(&[], false));
         self.builder.build_call(abort, &[], "")?;
         self.builder.build_unreachable()?;
         self.builder.position_at_end(current);
 
         self.trap = Some(trap);
         Ok(trap)
+    }
+
+    /// The C function called `name`, which comes from libc when the module is
+    /// linked, declared as `fn_type` the first time it's used.
+    fn libc_function(&self, name: &str, fn_type: FunctionType<'ctx>) -> FunctionValue<'ctx> {
+        self.module
+            .get_function(name)
+            .unwrap_or_else(|| self.module.add_function(name, fn_type, None))
     }
 }
 
@@ -4593,6 +4672,208 @@ mod tests {
             }
             ";
         assert_eq!(run(src), 3);
+    }
+
+    #[test]
+    fn pointers_read_what_was_last_written_to_allocated_memory() {
+        let src = "
+            fn main() -> Int {
+                let numbers = Pointer<Int>.allocate(count: 3)
+                numbers.write(1)
+                numbers.offset(by: 1).write(7)
+                numbers.offset(by: 2).write(11)
+                numbers.write(5)
+                let last = numbers.offset(by: 2)
+                let total = numbers.read() * 100 + last.offset(by: -1).read() * 10 + last.read()
+                numbers.deallocate()
+                return total
+            }
+            ";
+        assert_eq!(run(src), 581);
+    }
+
+    #[test]
+    fn pointers_keep_values_of_every_type_apart_from_their_neighbours() {
+        // Each check is one bit of the result.
+        let src = "
+            fn bit(_ value: Bool, at place: Int) -> Int {
+                if value {
+                    return place
+                }
+                return 0
+            }
+
+            group Scattered {
+                first: IntU8
+                wide: IntS64
+                last: IntU8
+            }
+
+            impl Scattered {
+                static fn new(first: IntU8, wide: IntS64, last: IntU8) -> Scattered {
+                    return Self { first: first, wide: wide, last: last }
+                }
+            }
+
+            fn main() -> Int {
+                let bytes = Pointer<IntU8>.allocate(count: 2)
+                bytes.write(200)
+                bytes.offset(by: 1).write(7)
+
+                let flags = Pointer<Bool>.allocate(count: 2)
+                flags.write(true)
+                flags.offset(by: 1).write(false)
+
+                let groups = Pointer<Scattered>.allocate(count: 2)
+                groups.write(Scattered.new(first: 1, wide: -2, last: 3))
+                groups.offset(by: 1).write(Scattered.new(first: 4, wide: 5, last: 6))
+                let first = groups.read()
+                let second = groups.offset(by: 1).read()
+
+                let options = Pointer<Option<IntS32>>.allocate(count: 2)
+                options.write(Option<IntS32>.some.new(9))
+                options.offset(by: 1).write(Option<IntS32>.none.new())
+
+                let a = bit(bytes.read() == 200, at: 1)
+                let b = bit(bytes.offset(by: 1).read() == 7, at: 2)
+                let c = bit(flags.read() & !flags.offset(by: 1).read(), at: 4)
+                let d = bit(first.first == 1 & first.wide == -2 & first.last == 3, at: 8)
+                let e = bit(second.first == 4 & second.wide == 5 & second.last == 6, at: 16)
+                let f = bit(options.read() == Option<IntS32>.some.new(9), at: 32)
+                let g = bit(options.offset(by: 1).read() == Option<IntS32>.none.new(), at: 64)
+                bytes.deallocate()
+                flags.deallocate()
+                groups.deallocate()
+                options.deallocate()
+                return a + b + c + d + e + f + g
+            }
+            ";
+        assert_eq!(run(src), 127);
+    }
+
+    #[test]
+    fn memory_can_be_allocated_for_values_that_take_up_no_space() {
+        let src = "
+            fn main() -> Int {
+                let units = Pointer<Unit>.allocate(count: 3)
+                units.offset(by: 2).write(())
+                let unit: Unit = units.offset(by: 2).read()
+                let empty = RawPointer.allocate(bytes: 0)
+                let allocated = empty.address != 0
+                units.deallocate()
+                empty.deallocate()
+                if allocated {
+                    return 1
+                }
+                return 0
+            }
+            ";
+        assert_eq!(run(src), 1);
+    }
+
+    #[test]
+    fn allocated_memory_is_aligned_for_any_type() {
+        // Each check is one bit of the result.
+        let src = "
+            fn bit(_ value: Bool, at place: Int) -> Int {
+                if value {
+                    return place
+                }
+                return 0
+            }
+
+            fn isAligned(_ pointer: RawPointer) -> Bool {
+                let alignment = MemoryLayout<IntS64>.alignment()
+                return pointer.address .& (alignment - 1) == 0
+            }
+
+            fn main() -> Int {
+                let one = RawPointer.allocate(bytes: 1)
+                let three = RawPointer.allocate(bytes: 3)
+                let many = RawPointer.allocate(bytes: 100)
+                let a = bit(isAligned(one), at: 1)
+                let b = bit(isAligned(three), at: 2)
+                let c = bit(isAligned(many), at: 4)
+                one.deallocate()
+                three.deallocate()
+                many.deallocate()
+                return a + b + c
+            }
+            ";
+        assert_eq!(run(src), 7);
+    }
+
+    #[test]
+    fn generic_types_can_hold_their_values_in_allocated_memory() {
+        let src = "
+            group Pair<Element> {
+                items: Pointer<Element>
+            }
+
+            impl Pair {
+                static fn of(_ first: Self.Element, and second: Self.Element) -> Self {
+                    let items = Pointer<Self.Element>.allocate(count: 2)
+                    items.write(first)
+                    items.offset(by: 1).write(second)
+                    return Self { items: items }
+                }
+
+                fn second() -> Self.Element {
+                    return self.items.offset(by: 1).read()
+                }
+
+                fn deallocate() {
+                    self.items.deallocate()
+                }
+            }
+
+            fn main() -> Int {
+                let ints = Pair<Int>.of(3, and: 4)
+                let bytes = Pair<IntU8>.of(5, and: 6)
+                let total = ints.second() * 10 + Int.new(bytes.second())
+                ints.deallocate()
+                bytes.deallocate()
+                return total
+            }
+            ";
+        assert_eq!(run(src), 46);
+    }
+
+    #[test]
+    fn executables_allocate_memory_with_libc() {
+        let src = "
+            fn main() -> Int {
+                let numbers = Pointer<Int>.allocate(count: 2)
+                numbers.write(20)
+                numbers.offset(by: 1).write(22)
+                let total = numbers.read() + numbers.offset(by: 1).read()
+                numbers.deallocate()
+                return total
+            }
+            ";
+        let status = run_executable("allocates", src);
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[test]
+    fn allocating_more_memory_than_there_is_traps() {
+        // 2^62 bytes is far more than any 64-bit computer has.
+        let src = "
+            fn main() -> Int {
+                let huge = RawPointer.allocate(bytes: 4611686018427387904)
+                return 0
+            }
+            ";
+        assert!(traps("allocate_too_much", src));
+
+        // 2^62 `Int`s take up more bytes than an `IntU` can hold.
+        let src = "
+            fn main() -> Int {
+                let huge = Pointer<Int>.allocate(count: 4611686018427387904)
+                return 0
+            }
+            ";
+        assert!(traps("allocate_too_many", src));
     }
 
     #[test]

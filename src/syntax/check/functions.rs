@@ -306,6 +306,10 @@ impl<'a> Checker<'a> {
                     ty: args[0].id,
                 }
             }
+            (Some("RawPointer"), "allocate") => ir::PrimitiveFn::Allocate,
+            (Some("RawPointer"), "deallocate") => ir::PrimitiveFn::Deallocate,
+            (Some("Pointer"), "read") => ir::PrimitiveFn::Read,
+            (Some("Pointer"), "write") => ir::PrimitiveFn::Write,
             _ => panic!("the compiler doesn't know how to implement `{shown}`"),
         };
         // Like any method, `self` is its first local.
