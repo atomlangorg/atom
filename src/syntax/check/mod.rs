@@ -679,6 +679,19 @@ struct FnContext<'a> {
     /// The types of the values declared in it so far, including `self` and
     /// its parameters, which are `None` if they're unknown.
     locals: Vec<Option<Type>>,
+    /// The loops in it that the code being checked is inside, from the
+    /// outermost. Functions nested in it have their own, so `break` and
+    /// `continue` can't leave a function.
+    loops: Vec<LoopContext<'a>>,
+}
+
+/// A loop that the code being checked is inside.
+#[derive(Debug, Clone)]
+struct LoopContext<'a> {
+    /// `None` if it has no label, so nothing can leave it.
+    label: Option<&'a str>,
+    /// Whether a `break` leaves it, so the code after it can run.
+    broken: bool,
 }
 
 /// What kind of function a body belongs to, which decides whether it has

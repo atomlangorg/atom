@@ -99,6 +99,12 @@ pub enum Token<'src> {
     Fn,
     #[token("return")]
     Return,
+    #[token("loop")]
+    Loop,
+    #[token("break")]
+    Break,
+    #[token("continue")]
+    Continue,
     #[token("group")]
     Group,
     #[token("choice")]
@@ -261,6 +267,9 @@ impl fmt::Display for Token<'_> {
             Self::Require => write!(f, "require"),
             Self::Fn => write!(f, "fn"),
             Self::Return => write!(f, "return"),
+            Self::Loop => write!(f, "loop"),
+            Self::Break => write!(f, "break"),
+            Self::Continue => write!(f, "continue"),
             Self::Group => write!(f, "group"),
             Self::Choice => write!(f, "choice"),
             Self::Match => write!(f, "match"),
@@ -506,6 +515,17 @@ mod tests {
         assert_eq!(
             lex("require required"),
             vec![Token::Require, Token::Ident("required")]
+        );
+        assert_eq!(
+            lex("loop looped break breaks continue continued"),
+            vec![
+                Token::Loop,
+                Token::Ident("looped"),
+                Token::Break,
+                Token::Ident("breaks"),
+                Token::Continue,
+                Token::Ident("continued"),
+            ]
         );
     }
 

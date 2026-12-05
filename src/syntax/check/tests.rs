@@ -943,9 +943,185 @@ fn rejects_require_whose_else_can_finish() {
         ),
         Err(vec![CheckError::RequireElseFinishes])
     );
-    let message = "the `else` of `require` must not finish, so it needs to `return` or call \
-                   a function that returns `Never`, such as `exit()`, on every path";
+    let message = "the `else` of `require` must not finish, so it needs to `return`, `break`, \
+                   `continue`, or call a function that returns `Never`, such as `exit()`, on \
+                   every path";
     assert_eq!(messages("require true else {}"), [message]);
+}
+
+#[test]
+fn loops_only_finish_when_a_break_leaves_them() {
+    // Nothing leaves these loops, so the code after them can't run, and they
+    // don't need a `return` after them.
+    assert_eq!(
+        check_top(
+            "
+            fn forever() -> Int {
+                loop {}
+            }
+
+            fn first(above limit: Int) -> Int {
+                var n = 0
+                search: loop {
+                    n = n + 1
+                    if n > limit {
+                        return n
+                    }
+                    continue search
+                }
+            }
+
+            fn never() -> Never {
+                loop {}
+            }
+            "
+        ),
+        Ok(())
+    );
+    // Leaving the outer loop from the inner one means the outer one can
+    // finish, so a `return` is needed after it.
+    assert_eq!(
+        check_top(
+            "
+            fn f() -> Int {
+                outer: loop {
+                    loop {
+                        break outer
+                    }
+                }
+            }
+            "
+        ),
+        Err(vec![CheckError::MissingReturn {
+            function: "f".to_string(),
+            expected: ty("Int"),
+        }])
+    );
+}
+
+#[test]
+fn break_and_continue_never_finish() {
+    assert_eq!(
+        check_body(
+            "
+            let a = true
+            outer: loop {
+                require a else {
+                    continue outer
+                }
+                require a else {
+                    break outer
+                }
+            }
+            "
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn break_and_continue_need_a_loop_around_them_with_their_label() {
+    let not_found = |keyword, label: &str| CheckError::LabelNotFound {
+        keyword,
+        label: label.to_string(),
+    };
+    assert_eq!(
+        check_body("break outer"),
+        Err(vec![not_found("break", "outer")])
+    );
+    assert_eq!(
+        check_body("loop {\ncontinue outer\n}"),
+        Err(vec![not_found("continue", "outer")])
+    );
+    // Only loops it's inside count, and not ones outside its function.
+    assert_eq!(
+        check_body(
+            "
+            first: loop {
+                break first
+            }
+            second: loop {
+                break first
+            }
+            "
+        ),
+        Err(vec![not_found("break", "first")])
+    );
+    assert_eq!(
+        check_body(
+            "
+            outer: loop {
+                fn inner() {
+                    continue outer
+                }
+            }
+            "
+        ),
+        Err(vec![not_found("continue", "outer")])
+    );
+    assert_eq!(
+        messages("break outer"),
+        ["`break outer` isn't inside a loop labelled `outer` in the same function"]
+    );
+}
+
+#[test]
+fn loops_cannot_reuse_the_label_of_a_loop_they_are_inside() {
+    let src = "
+        outer: loop {
+            outer: loop {
+                break outer
+            }
+        }
+        ";
+    assert_eq!(
+        check_body(src),
+        Err(vec![CheckError::LabelRedeclared("outer".to_string())])
+    );
+    assert_eq!(
+        messages(src),
+        ["`outer` already labels a loop that this one is inside"]
+    );
+    // Loops one after another can share a label, and so can loops in a
+    // function nested in one.
+    assert_eq!(
+        check_body(
+            "
+            again: loop {
+                break again
+            }
+            again: loop {
+                fn f() {
+                    again: loop {
+                        break again
+                    }
+                }
+                break again
+            }
+            "
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn loops_check_their_block_in_its_own_scope() {
+    assert_eq!(
+        check_body(
+            "
+            outer: loop {
+                let x = 1
+                let y = missing
+                break outer
+            }
+            let z = x
+            "
+        ),
+        Err(vec![
+            CheckError::Undeclared("missing".to_string()),
+            CheckError::Undeclared("x".to_string()),
+        ])
+    );
 }
 
 #[test]

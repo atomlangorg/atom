@@ -262,6 +262,9 @@ struct Codegen<'a, 'ctx> {
     /// The block in the function being built that traps, once something
     /// needs it.
     trap: Option<BasicBlock<'ctx>>,
+    /// For each loop that the statement being built is inside, from the
+    /// outermost, the block that starts it again and the block after it.
+    loops: Vec<(BasicBlock<'ctx>, BasicBlock<'ctx>)>,
 }
 
 impl<'a, 'ctx> Codegen<'a, 'ctx> {
@@ -283,6 +286,7 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
             globals: vec![],
             locals: vec![],
             trap: None,
+            loops: vec![],
         }
     }
 
@@ -996,6 +1000,30 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
             Stmt::Expr(expr) => {
                 self.expr(expr)?;
             }
+            // Nothing reaches the block after a loop that no `break` leaves,
+            // so the code after it is never run.
+            Stmt::Loop(body) => {
+                let function = self.current_function();
+                let start = self.context.append_basic_block(function, "loop");
+                let after = self.context.append_basic_block(function, "after");
+                self.builder.build_unconditional_branch(start)?;
+                self.builder.position_at_end(start);
+                self.loops.push((start, after));
+                self.block(body)?;
+                self.loops.pop();
+                if !self.is_terminated() {
+                    self.builder.build_unconditional_branch(start)?;
+                }
+                self.builder.position_at_end(after);
+            }
+            &Stmt::Break(index) => {
+                let (_, after) = self.loops[index];
+                self.builder.build_unconditional_branch(after)?;
+            }
+            &Stmt::Continue(index) => {
+                let (start, _) = self.loops[index];
+                self.builder.build_unconditional_branch(start)?;
+            }
         }
         Ok(())
     }
@@ -1571,6 +1599,168 @@ mod tests {
             }
             ";
         assert_eq!(run(src), 1);
+    }
+
+    #[test]
+    fn loops_run_until_a_break_leaves_them() {
+        let src = "
+            fn main() -> Int {
+                var total = 0
+                var n = 0
+                count: loop {
+                    n = n + 1
+                    require n <= 10 else {
+                        break count
+                    }
+                    total = total + n
+                }
+                return total
+            }
+            ";
+        assert_eq!(run(src), 55);
+    }
+
+    #[test]
+    fn continue_skips_the_rest_of_the_loop() {
+        let src = "
+            fn main() -> Int {
+                var total = 0
+                var n = 0
+                odds: loop {
+                    n = n + 1
+                    if n > 10 {
+                        break odds
+                    }
+                    if n / 2 * 2 == n {
+                        continue odds
+                    }
+                    total = total + n
+                }
+                return total
+            }
+            ";
+        assert_eq!(run(src), 25);
+    }
+
+    #[test]
+    fn break_and_continue_can_leave_outer_loops() {
+        // Finds the first row and column whose product is 12, with columns
+        // up to the row.
+        let src = "
+            fn main() -> Int {
+                var found = 0
+                var row = 0
+                rows: loop {
+                    row = row + 1
+                    var column = 0
+                    loop {
+                        column = column + 1
+                        if column > row {
+                            continue rows
+                        }
+                        if row * column == 12 {
+                            found = row * 10 + column
+                            break rows
+                        }
+                    }
+                }
+                return found
+            }
+            ";
+        assert_eq!(run(src), 43);
+    }
+
+    #[test]
+    fn functions_can_return_from_inside_loops() {
+        let src = "
+            fn firstPower(of base: Int, above limit: Int) -> Int {
+                var power = 1
+                loop {
+                    if power > limit {
+                        return power
+                    }
+                    power = power * base
+                }
+            }
+
+            fn main() -> Int {
+                return firstPower(of: 3, above: 100)
+            }
+            ";
+        assert_eq!(run(src), 243);
+    }
+
+    #[test]
+    fn generic_types_can_loop() {
+        let src = "
+            group Repeater<Value> {
+                value: Value
+            }
+
+            impl Repeater {
+                static fn of(_ value: Self.Value) -> Self {
+                    return Self { value: value }
+                }
+
+                fn repeated(times count: Int) -> List<Self.Value> {
+                    let values = List<Self.Value>.new()
+                    fill: loop {
+                        if values.count() == count {
+                            break fill
+                        }
+                        values.append(self.value)
+                    }
+                    return values
+                }
+            }
+
+            fn main() -> Int {
+                let sevens = Repeater<Int>.of(7).repeated(times: 3)
+                let total = sevens.count() * 100 + sevens.last().unwrap()
+                sevens.deallocate()
+                return total
+            }
+            ";
+        assert_eq!(run(src), 307);
+    }
+
+    #[test]
+    fn loops_do_not_use_more_memory_each_time_they_run() {
+        // Recursing this deeply would run out of stack.
+        let src = "
+            fn main() -> Int {
+                var n = 0
+                count: loop {
+                    if n == 10000000 {
+                        break count
+                    }
+                    n = n + 1
+                }
+                return n / 100000
+            }
+            ";
+        assert_eq!(run(src), 100);
+    }
+
+    #[test]
+    fn loops_that_never_finish_compile() {
+        // Nothing calls these, since they'd never finish, but the code after
+        // their loops still compiles, even though it can't run.
+        let src = "
+            fn spin() -> Never {
+                loop {}
+            }
+
+            fn spinThenReturn() -> Int {
+                loop {}
+                return 1
+            }
+
+            fn main() -> Int {
+                return 2
+            }
+            ";
+        assert_eq!(run(src), 2);
     }
 
     #[test]

@@ -118,8 +118,8 @@ impl<'a> Checker<'a> {
         Typed { ty, expr }
     }
     /// Checks `stmts` in a new scope, so their declarations aren't visible
-    /// afterwards, returning what they compile to, and whether they always
-    /// return.
+    /// afterwards, returning what they compile to, and whether they never
+    /// finish, as `stmt` says.
     pub(super) fn block(&mut self, stmts: &'a [Stmt]) -> (Vec<ir::Stmt>, bool) {
         self.cx.scopes.push(HashMap::new());
         let checked = self.stmts(stmts);
@@ -127,7 +127,8 @@ impl<'a> Checker<'a> {
         checked
     }
     /// Checks `stmts` in the current scope, returning what they compile to,
-    /// and whether they always return, which they do if any of them does.
+    /// and whether they never finish, as `stmt` says, which they don't if
+    /// any of them doesn't.
     pub(super) fn stmts(&mut self, stmts: &'a [Stmt]) -> (Vec<ir::Stmt>, bool) {
         let mut lowered = vec![];
         let mut returns = false;
@@ -140,12 +141,17 @@ impl<'a> Checker<'a> {
     }
     /// Checks a statement inside a function, returning what it compiles to,
     /// or `None` if it declares a function or group, which compile
-    /// separately, or if it has an error. Also returns whether it returns on
-    /// every path, which it does if it evaluates a `Never`, since that never
-    /// finishes. An `if` does if both of its blocks do, so one without an
-    /// `else` never does, and a `match` does if every arm does, which is
-    /// enough since every value is matched. A `require` doesn't, since its
-    /// condition can be true, so the code after it is what returns.
+    /// separately, or if it has an error. Also returns whether it never
+    /// finishes on any path, so the code after it can't run, which is the
+    /// case for a `return`, `break` or `continue`, and for anything that
+    /// evaluates a `Never`. An `if` never finishes if both of its blocks
+    /// don't, so one without an `else` always can, and a `match` never
+    /// finishes if none of its arms do, which is enough since every value is
+    /// matched. A `require` can, since its condition can be true. A `loop`
+    /// only finishes if a `break` leaves it, so one without never does.
+    ///
+    /// At the top of a function's body, nothing can leave a loop around it,
+    /// so a body that never finishes always returns, or never ends.
     pub(super) fn stmt(&mut self, stmt: &'a Stmt) -> (Option<ir::Stmt>, bool) {
         match &stmt.kind {
             StmtKind::Use(_)
@@ -251,6 +257,45 @@ impl<'a> Checker<'a> {
                 let lowered = cond.map(|cond| cond.branch(vec![], else_block));
                 (lowered, never)
             }
+            StmtKind::Loop { label, body } => {
+                let label = label.as_deref();
+                if let Some(label) = label
+                    && self.loops().iter().any(|outer| outer.label == Some(label))
+                {
+                    self.error(stmt.span, CheckError::LabelRedeclared(label.to_string()));
+                }
+                self.loops().push(LoopContext {
+                    label,
+                    broken: false,
+                });
+                // Whether its block finishes doesn't matter, since it starts
+                // again when it does.
+                let (body, _) = self.block(body);
+                let LoopContext { broken, .. } = self.loops().pop().expect("pushed above");
+                (Some(ir::Stmt::Loop(body)), !broken)
+            }
+            StmtKind::Break(label) | StmtKind::Continue(label) => {
+                let is_break = matches!(stmt.kind, StmtKind::Break(_));
+                let found = self
+                    .loops()
+                    .iter()
+                    .rposition(|outer| outer.label == Some(label.as_str()));
+                let Some(index) = found else {
+                    let keyword = if is_break { "break" } else { "continue" };
+                    let label = label.clone();
+                    self.error(stmt.span, CheckError::LabelNotFound { keyword, label });
+                    // It still can't finish, so the code after it isn't
+                    // reported as reachable.
+                    return (None, true);
+                };
+                let lowered = if is_break {
+                    self.loops()[index].broken = true;
+                    ir::Stmt::Break(index)
+                } else {
+                    ir::Stmt::Continue(index)
+                };
+                (Some(lowered), true)
+            }
             // Inside functions, functions and groups are only visible after
             // they're declared.
             StmtKind::Fn(function) => {
@@ -342,6 +387,16 @@ impl<'a> Checker<'a> {
                 (Some(ir::Stmt::Expr(found.expr)), never)
             }
         }
+    }
+    /// The loops that the code being checked is inside, in the function being
+    /// checked, from the outermost.
+    fn loops(&mut self) -> &mut Vec<LoopContext<'a>> {
+        &mut self
+            .cx
+            .current_fn
+            .as_mut()
+            .expect("statements are only checked inside functions")
+            .loops
     }
     /// Checks the condition of the statement starting with `keyword`, which
     /// is either a `Bool`, or a value and a pattern, which doesn't have to

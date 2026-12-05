@@ -472,6 +472,16 @@ pub enum StmtKind {
     /// holds. The values `cond` binds are visible after it, but not in the
     /// `else` block.
     Require { cond: Condition, else_block: Block },
+    /// `loop { ... }`: runs its block over and over. It can have a label, as
+    /// in `outer: loop { ... }`, which is how `break` and `continue` refer to
+    /// it, so one without a label only finishes by returning.
+    Loop { label: Option<String>, body: Block },
+    /// `break label`: leaves the loop called `label` that it's inside,
+    /// carrying on after it.
+    Break(String),
+    /// `continue label`: skips the rest of the block of the loop called
+    /// `label` that it's inside, starting it again.
+    Continue(String),
     /// A function, which can be a `primitive fn` at the top level of the
     /// standard library, such as `exit`.
     Fn(Function),

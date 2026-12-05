@@ -151,6 +151,7 @@ impl<'a> Checker<'a> {
             returns: returns.clone(),
             is_static: matches!(kind, FnKind::Static(_)),
             locals: vec![],
+            loops: vec![],
         });
         self.cx.scopes.push(HashMap::new());
         let outer_impl_type = match &kind {

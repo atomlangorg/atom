@@ -255,6 +255,15 @@ pub enum Stmt {
     },
     Return(Expr),
     Expr(Expr),
+    /// Runs its statements over and over, until a `Break` leaves it.
+    Loop(Vec<Stmt>),
+    /// Leaves a loop that it's inside, carrying on after it. The loop is
+    /// the one at this index among the loops it's inside in its function,
+    /// from the outermost.
+    Break(usize),
+    /// Skips the rest of a loop's statements, starting them again. The loop is
+    /// the one at this index, like `Break`'s.
+    Continue(usize),
 }
 
 #[derive(Debug, Clone)]

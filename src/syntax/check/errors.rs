@@ -103,6 +103,15 @@ pub enum CheckError {
     /// A `require`'s `else` block can finish, so the code after the
     /// `require` would run even though its condition is false.
     RequireElseFinishes,
+    /// A `break` or `continue`, whose keyword it holds, named a label that
+    /// no loop it's inside in its function has.
+    LabelNotFound {
+        keyword: &'static str,
+        label: String,
+    },
+    /// A loop has the same label as a loop it's inside, which would make
+    /// that label ambiguous.
+    LabelRedeclared(String),
     /// An explicit type named a type that doesn't exist.
     UnknownType(String),
     /// A value or function was used as a type.
@@ -521,9 +530,17 @@ impl fmt::Display for CheckError {
             }
             Self::RequireElseFinishes => write!(
                 f,
-                "the `else` of `require` must not finish, so it needs to `return` \
-                 or call a function that returns `Never`, such as `exit()`, on every path"
+                "the `else` of `require` must not finish, so it needs to `return`, `break`, \
+                 `continue`, or call a function that returns `Never`, such as `exit()`, on \
+                 every path"
             ),
+            Self::LabelNotFound { keyword, label } => write!(
+                f,
+                "`{keyword} {label}` isn't inside a loop labelled `{label}` in the same function"
+            ),
+            Self::LabelRedeclared(label) => {
+                write!(f, "`{label}` already labels a loop that this one is inside")
+            }
             Self::UnknownType(name) => write!(f, "unknown type `{name}`"),
             Self::NotAFunction(name) => write!(f, "`{name}` is not a function"),
             Self::NotAType(name) => write!(f, "`{name}` is not a type"),

@@ -897,6 +897,20 @@ where
                 span,
             });
 
+        // `loop { ... }`, or `label: loop { ... }`, so that `break` and
+        // `continue` can refer to it. The label, `loop` and `{` must be on the
+        // same line.
+        let loop_ = ident
+            .then_ignore(just(Token::Colon))
+            .or_not()
+            .then_ignore(just(Token::Loop))
+            .map_with(|label, e| (label, Span::from(e.span())))
+            .then(block.clone())
+            .map(|((label, span), body)| Stmt {
+                kind: StmtKind::Loop { label, body },
+                span,
+            });
+
         // `fn name(params) -> Type { ... }`, which can be a `static fn` in an
         // `impl` or `trait`, or a `primitive fn`, which has no body. In a
         // `trait`, its body is optional.
@@ -943,6 +957,31 @@ where
                 span: Span::from(e.span()),
             });
 
+        // `break label` or `continue label`. The label is required, so it's
+        // always clear which loop is meant.
+        let jump = |token, keyword: &'static str| {
+            just(token)
+                .ignore_then(ident.or_not())
+                .validate(move |label, e, emitter| {
+                    label.unwrap_or_else(|| {
+                        emitter.emit(Rich::custom(
+                            e.span(),
+                            format!("`{keyword}` needs a loop's label, as in `{keyword} outer`"),
+                        ));
+                        String::new()
+                    })
+                })
+                .map_with(|label, e| (label, Span::from(e.span())))
+        };
+        let break_ = jump(Token::Break, "break").map(|(label, span)| Stmt {
+            kind: StmtKind::Break(label),
+            span,
+        });
+        let continue_ = jump(Token::Continue, "continue").map(|(label, span)| Stmt {
+            kind: StmtKind::Continue(label),
+            span,
+        });
+
         // Only calls are useful on their own, since any other expression's
         // value would be thrown away.
         let call = expr.clone().try_map(|expr, span| match expr.kind {
@@ -976,6 +1015,7 @@ where
                 .or(if_)
                 .or(require)
                 .or(match_)
+                .or(loop_)
                 .or(function_in(Place::Stmt).map(|function| Stmt {
                     span: function.span,
                     kind: StmtKind::Fn(function),
@@ -987,6 +1027,8 @@ where
                     kind: StmtKind::Alias(alias),
                 }))
                 .or(return_)
+                .or(break_)
+                .or(continue_)
                 .or(call),
         );
         function_in
@@ -1327,6 +1369,8 @@ mod tests {
             "alias Number = Int",
             "return",
             "return 1",
+            "break outer",
+            "continue outer",
             "f(to: 1)",
             "a.f()",
         ] {
@@ -1362,6 +1406,8 @@ mod tests {
             ("if a {} else {}", "if a"),
             ("require a else {}", "require a"),
             ("match a {}", "match a"),
+            ("loop {}", "loop"),
+            ("outer: loop {}", "outer: loop"),
             ("fn f() {}", "fn f()"),
             (
                 "fn f(to value: Int) -> Int {}",
@@ -3067,6 +3113,82 @@ mod tests {
                 vec![arg(Some("message"), *int(1))]
             )))])
         );
+    }
+
+    #[test]
+    fn parses_loops() {
+        assert_eq!(
+            parse_body("loop {}"),
+            Ok(vec![stmt_node(StmtKind::Loop {
+                label: None,
+                body: vec![],
+            })])
+        );
+        assert_eq!(
+            parse_body(
+                "
+                outer: loop {
+                    inner: loop {
+                        continue outer
+                    }
+                    break outer
+                }
+                "
+            ),
+            Ok(vec![stmt_node(StmtKind::Loop {
+                label: Some("outer".to_string()),
+                body: vec![
+                    stmt_node(StmtKind::Loop {
+                        label: Some("inner".to_string()),
+                        body: vec![stmt_node(StmtKind::Continue("outer".to_string()))],
+                    }),
+                    stmt_node(StmtKind::Break("outer".to_string())),
+                ],
+            })])
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_loops() {
+        for src in [
+            // The label, `loop` and `{` must be on the same line.
+            "outer:\nloop {}",
+            "outer: loop\n{}",
+            "loop\n{}",
+            // Missing `:` or block.
+            "outer loop {}",
+            "outer: loop",
+            "loop",
+            // Only loops have labels, and a label is one name.
+            "outer: if a {}",
+            "outer: {}",
+            "outer inner: loop {}",
+            "break outer inner",
+            // They're keywords.
+            "loop = 1",
+            "let break = 1",
+            "fn continue() {}",
+        ] {
+            assert!(parse_body(src).is_err(), "{src:?} should not parse");
+        }
+        let errs = parse("loop {}").unwrap_err();
+        assert_eq!(
+            errs[0].to_string(),
+            "only declarations can be used at the top level"
+        );
+    }
+
+    #[test]
+    fn break_and_continue_need_a_label() {
+        for keyword in ["break", "continue"] {
+            let errs = parse_body(keyword).unwrap_err();
+            assert_eq!(
+                errs,
+                [format!(
+                    "`{keyword}` needs a loop's label, as in `{keyword} outer`"
+                )]
+            );
+        }
     }
 
     #[test]

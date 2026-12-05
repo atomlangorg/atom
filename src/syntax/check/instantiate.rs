@@ -296,6 +296,12 @@ impl<'a> Checker<'a> {
                     self.instantiate_stmt(stmt, params, state)?;
                 }
             }
+            ir::Stmt::Loop(body) => {
+                for stmt in body {
+                    self.instantiate_stmt(stmt, params, state)?;
+                }
+            }
+            ir::Stmt::Break(_) | ir::Stmt::Continue(_) => {}
         }
         Some(())
     }
