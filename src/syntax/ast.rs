@@ -473,15 +473,17 @@ pub enum StmtKind {
     /// `else` block.
     Require { cond: Condition, else_block: Block },
     /// `loop { ... }`: runs its block over and over. It can have a label, as
-    /// in `outer: loop { ... }`, which is how `break` and `continue` refer to
-    /// it, so one without a label only finishes by returning.
+    /// in `outer: loop { ... }`, which `break` and `continue` can refer to it
+    /// by, and have to if it's nested with another loop.
     Loop { label: Option<String>, body: Block },
     /// `break label`: leaves the loop called `label` that it's inside,
-    /// carrying on after it.
-    Break(String),
+    /// carrying on after it. The label can be left out, as in `break`, unless
+    /// the loop it's inside is nested in another, or has one nested in it.
+    Break(Option<String>),
     /// `continue label`: skips the rest of the block of the loop called
-    /// `label` that it's inside, starting it again.
-    Continue(String),
+    /// `label` that it's inside, starting it again. The label can be left out
+    /// when `break`'s can.
+    Continue(Option<String>),
     /// A function, which can be a `primitive fn` at the top level of the
     /// standard library, such as `exit`.
     Fn(Function),

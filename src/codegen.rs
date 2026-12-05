@@ -1607,10 +1607,10 @@ mod tests {
             fn main() -> Int {
                 var total = 0
                 var n = 0
-                count: loop {
+                loop {
                     n = n + 1
                     require n <= 10 else {
-                        break count
+                        break
                     }
                     total = total + n
                 }
@@ -1626,13 +1626,13 @@ mod tests {
             fn main() -> Int {
                 var total = 0
                 var n = 0
-                odds: loop {
+                loop {
                     n = n + 1
                     if n > 10 {
-                        break odds
+                        break
                     }
                     if n / 2 * 2 == n {
-                        continue odds
+                        continue
                     }
                     total = total + n
                 }
@@ -1640,6 +1640,45 @@ mod tests {
             }
             ";
         assert_eq!(run(src), 25);
+    }
+
+    #[test]
+    fn break_and_continue_without_labels_use_the_loop_they_are_inside() {
+        // The loop in `doubled` isn't nested in the one around it.
+        let src = "
+            fn main() -> Int {
+                var total = 0
+                var n = 0
+                loop {
+                    if n == 3 {
+                        break
+                    }
+                    n = n + 1
+                }
+                loop {
+                    fn doubled(_ value: Int) -> Int {
+                        var steps = 0
+                        var result = 0
+                        loop {
+                            if steps == value {
+                                break
+                            }
+                            steps = steps + 1
+                            result = result + 2
+                        }
+                        return result
+                    }
+                    total = total + doubled(n)
+                    n = n - 1
+                    if n > 0 {
+                        continue
+                    }
+                    break
+                }
+                return total
+            }
+            ";
+        assert_eq!(run(src), 12);
     }
 
     #[test]

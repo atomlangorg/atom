@@ -60,6 +60,22 @@ impl CheckedCondition {
     }
 }
 
+/// Whether there's a loop in `stmts`, including in their blocks, but not in
+/// functions declared in them, since `break` and `continue` can't leave those.
+fn has_loop(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match &stmt.kind {
+        StmtKind::Loop { .. } => true,
+        StmtKind::If {
+            then_block,
+            else_block,
+            ..
+        } => has_loop(then_block) || else_block.as_deref().is_some_and(has_loop),
+        StmtKind::Require { else_block, .. } => has_loop(else_block),
+        StmtKind::Match { arms, .. } => arms.iter().any(|arm| has_loop(&arm.body)),
+        _ => false,
+    })
+}
+
 impl<'a> Checker<'a> {
     /// The type of the top-level value at `index` in `globals`, checking its
     /// declaration if that hasn't been done yet.
@@ -264,8 +280,10 @@ impl<'a> Checker<'a> {
                 {
                     self.error(stmt.span, CheckError::LabelRedeclared(label.to_string()));
                 }
+                let nested = !self.loops().is_empty() || has_loop(body);
                 self.loops().push(LoopContext {
                     label,
+                    nested,
                     broken: false,
                 });
                 // Whether its block finishes doesn't matter, since it starts
@@ -276,14 +294,8 @@ impl<'a> Checker<'a> {
             }
             StmtKind::Break(label) | StmtKind::Continue(label) => {
                 let is_break = matches!(stmt.kind, StmtKind::Break(_));
-                let found = self
-                    .loops()
-                    .iter()
-                    .rposition(|outer| outer.label == Some(label.as_str()));
-                let Some(index) = found else {
-                    let keyword = if is_break { "break" } else { "continue" };
-                    let label = label.clone();
-                    self.error(stmt.span, CheckError::LabelNotFound { keyword, label });
+                let keyword = if is_break { "break" } else { "continue" };
+                let Some(index) = self.loop_index(keyword, label.as_deref(), stmt.span) else {
                     // It still can't finish, so the code after it isn't
                     // reported as reachable.
                     return (None, true);
@@ -397,6 +409,35 @@ impl<'a> Checker<'a> {
             .as_mut()
             .expect("statements are only checked inside functions")
             .loops
+    }
+    /// The index in `loops` of the loop that a `break` or `continue`, which
+    /// `keyword` says, refers to, or `None` if there isn't one, which is
+    /// reported at `span`. Without a label, that's the loop it's inside, as
+    /// long as it isn't nested with another.
+    fn loop_index(
+        &mut self,
+        keyword: &'static str,
+        label: Option<&str>,
+        span: Span,
+    ) -> Option<usize> {
+        let loops = self.loops();
+        let error = match label {
+            Some(label) => {
+                let found = loops.iter().rposition(|outer| outer.label == Some(label));
+                if found.is_some() {
+                    return found;
+                }
+                let label = label.to_string();
+                CheckError::LabelNotFound { keyword, label }
+            }
+            None => match loops.last() {
+                Some(inner) if !inner.nested => return Some(loops.len() - 1),
+                Some(_) => CheckError::LabelRequired(keyword),
+                None => CheckError::LoopNotFound(keyword),
+            },
+        };
+        self.error(span, error);
+        None
     }
     /// Checks the condition of the statement starting with `keyword`, which
     /// is either a `Bool`, or a value and a pattern, which doesn't have to

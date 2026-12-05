@@ -103,6 +103,13 @@ pub enum CheckError {
     /// A `require`'s `else` block can finish, so the code after the
     /// `require` would run even though its condition is false.
     RequireElseFinishes,
+    /// A `break` or `continue` without a label, whose keyword it holds, isn't
+    /// inside a loop in its function.
+    LoopNotFound(&'static str),
+    /// A `break` or `continue`, whose keyword it holds, has no label, but the
+    /// loop it's inside is nested in another, or has one nested in it, so it
+    /// isn't clear which is meant.
+    LabelRequired(&'static str),
     /// A `break` or `continue`, whose keyword it holds, named a label that
     /// no loop it's inside in its function has.
     LabelNotFound {
@@ -533,6 +540,13 @@ impl fmt::Display for CheckError {
                 "the `else` of `require` must not finish, so it needs to `return`, `break`, \
                  `continue`, or call a function that returns `Never`, such as `exit()`, on \
                  every path"
+            ),
+            Self::LoopNotFound(keyword) => {
+                write!(f, "`{keyword}` isn't inside a loop in the same function")
+            }
+            Self::LabelRequired(keyword) => write!(
+                f,
+                "`{keyword}` needs a loop's label when loops are nested, as in `{keyword} outer`"
             ),
             Self::LabelNotFound { keyword, label } => write!(
                 f,
