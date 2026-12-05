@@ -691,9 +691,6 @@ struct LoopContext<'a> {
     /// `None` if it has no label, so only a `break` or `continue` without one
     /// can refer to it.
     label: Option<&'a str>,
-    /// Whether it's nested in another loop in its function, or has one nested
-    /// in it, so a `break` or `continue` needs a label to refer to it.
-    nested: bool,
     /// Whether a `break` leaves it, so the code after it can run.
     broken: bool,
 }

@@ -60,22 +60,6 @@ impl CheckedCondition {
     }
 }
 
-/// Whether there's a loop in `stmts`, including in their blocks, but not in
-/// functions declared in them, since `break` and `continue` can't leave those.
-fn has_loop(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|stmt| match &stmt.kind {
-        StmtKind::Loop { .. } => true,
-        StmtKind::If {
-            then_block,
-            else_block,
-            ..
-        } => has_loop(then_block) || else_block.as_deref().is_some_and(has_loop),
-        StmtKind::Require { else_block, .. } => has_loop(else_block),
-        StmtKind::Match { arms, .. } => arms.iter().any(|arm| has_loop(&arm.body)),
-        _ => false,
-    })
-}
-
 impl<'a> Checker<'a> {
     /// The type of the top-level value at `index` in `globals`, checking its
     /// declaration if that hasn't been done yet.
@@ -280,10 +264,8 @@ impl<'a> Checker<'a> {
                 {
                     self.error(stmt.span, CheckError::LabelRedeclared(label.to_string()));
                 }
-                let nested = !self.loops().is_empty() || has_loop(body);
                 self.loops().push(LoopContext {
                     label,
-                    nested,
                     broken: false,
                 });
                 // Whether its block finishes doesn't matter, since it starts
@@ -413,7 +395,7 @@ impl<'a> Checker<'a> {
     /// The index in `loops` of the loop that a `break` or `continue`, which
     /// `keyword` says, refers to, or `None` if there isn't one, which is
     /// reported at `span`. Without a label, that's the loop it's inside, as
-    /// long as it isn't nested with another.
+    /// long as there's only one.
     fn loop_index(
         &mut self,
         keyword: &'static str,
@@ -430,10 +412,10 @@ impl<'a> Checker<'a> {
                 let label = label.to_string();
                 CheckError::LabelNotFound { keyword, label }
             }
-            None => match loops.last() {
-                Some(inner) if !inner.nested => return Some(loops.len() - 1),
-                Some(_) => CheckError::LabelRequired(keyword),
-                None => CheckError::LoopNotFound(keyword),
+            None => match loops.len() {
+                0 => CheckError::LoopNotFound(keyword),
+                1 => return Some(0),
+                _ => CheckError::LabelRequired(keyword),
             },
         };
         self.error(span, error);

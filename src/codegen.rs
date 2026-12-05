@@ -1682,6 +1682,36 @@ mod tests {
     }
 
     #[test]
+    fn break_and_continue_without_labels_use_the_outer_loop_around_an_inner_one() {
+        // Adds 1 and 3, skipping 2, by counting up to each in the inner loop.
+        let src = "
+            fn main() -> Int {
+                var total = 0
+                var n = 0
+                loop {
+                    n = n + 1
+                    if n == 2 {
+                        continue
+                    }
+                    var steps = 0
+                    count: loop {
+                        if steps == n {
+                            break count
+                        }
+                        steps = steps + 1
+                        total = total + 1
+                    }
+                    if n == 3 {
+                        break
+                    }
+                }
+                return total
+            }
+            ";
+        assert_eq!(run(src), 4);
+    }
+
+    #[test]
     fn break_and_continue_can_leave_outer_loops() {
         // Finds the first row and column whose product is 12, with columns
         // up to the row.

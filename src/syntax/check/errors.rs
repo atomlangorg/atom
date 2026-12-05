@@ -106,9 +106,9 @@ pub enum CheckError {
     /// A `break` or `continue` without a label, whose keyword it holds, isn't
     /// inside a loop in its function.
     LoopNotFound(&'static str),
-    /// A `break` or `continue`, whose keyword it holds, has no label, but the
-    /// loop it's inside is nested in another, or has one nested in it, so it
-    /// isn't clear which is meant.
+    /// A `break` or `continue`, whose keyword it holds, has no label, but is
+    /// inside more than one loop in its function, so it isn't clear which is
+    /// meant.
     LabelRequired(&'static str),
     /// A `break` or `continue`, whose keyword it holds, named a label that
     /// no loop it's inside in its function has.
@@ -546,7 +546,8 @@ impl fmt::Display for CheckError {
             }
             Self::LabelRequired(keyword) => write!(
                 f,
-                "`{keyword}` needs a loop's label when loops are nested, as in `{keyword} outer`"
+                "`{keyword}` needs a loop's label when it's inside more than one, as in \
+                 `{keyword} outer`"
             ),
             Self::LabelNotFound { keyword, label } => write!(
                 f,

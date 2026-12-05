@@ -1066,9 +1066,9 @@ fn break_and_continue_need_a_loop_around_them_with_their_label() {
 }
 
 #[test]
-fn break_and_continue_need_no_label_unless_loops_are_nested() {
-    // Loops one after another aren't nested, and neither are ones in a
-    // function nested in a loop. A loop can still have a label.
+fn break_and_continue_need_no_label_inside_one_loop() {
+    // Loops one after another aren't inside each other, and neither are ones
+    // in a function nested in a loop. A loop can still have a label.
     assert_eq!(
         check_body(
             "
@@ -1094,6 +1094,24 @@ fn break_and_continue_need_no_label_unless_loops_are_nested() {
         ),
         Ok(())
     );
+    // Before and after a loop nested in it, they're still only inside one.
+    assert_eq!(
+        check_body(
+            "
+            let a = true
+            outer: loop {
+                if a {
+                    continue
+                }
+                loop {
+                    break outer
+                }
+                break
+            }
+            "
+        ),
+        Ok(())
+    );
     // Without a label, a `break` still means the loop can finish, so a
     // `return` is needed after it.
     assert_eq!(
@@ -1114,19 +1132,21 @@ fn break_and_continue_need_no_label_unless_loops_are_nested() {
 }
 
 #[test]
-fn break_and_continue_need_a_label_when_loops_are_nested() {
-    // Both the outer and inner loops need one, even before the inner loop,
-    // and even if the loops have labels.
+fn break_and_continue_need_a_label_inside_more_than_one_loop() {
+    // They need one even if the loops have labels, and however deep in other
+    // blocks they are.
     assert_eq!(
         check_body(
             "
             let a = true
             outer: loop {
                 if a {
-                    continue
-                }
-                inner: loop {
-                    break
+                    inner: loop {
+                        require a else {
+                            continue
+                        }
+                        break
+                    }
                 }
                 break
             }
@@ -1135,72 +1155,7 @@ fn break_and_continue_need_a_label_when_loops_are_nested() {
         Err(vec![
             CheckError::LabelRequired("continue"),
             CheckError::LabelRequired("break"),
-            CheckError::LabelRequired("break"),
         ])
-    );
-    // The inner loop can be in any statement's block.
-    for inner in [
-        "
-        if a {
-            loop {}
-        }
-        ",
-        "
-        if a {} else {
-            loop {}
-        }
-        ",
-        "
-        if a {} else if a {
-            loop {}
-        }
-        ",
-        "
-        require a else {
-            loop {}
-        }
-        ",
-        "
-        match a {
-            let b => {
-                loop {}
-            }
-        }
-        ",
-    ] {
-        let src = format!(
-            "
-            let a = true
-            loop {{
-                {inner}
-                break
-            }}
-            "
-        );
-        assert_eq!(
-            check_body(&src),
-            Err(vec![CheckError::LabelRequired("break")]),
-            "{inner}"
-        );
-    }
-    // Only the nested loops need them, and not ones before or after.
-    assert_eq!(
-        check_body(
-            "
-            loop {
-                break
-            }
-            outer: loop {
-                loop {
-                    break outer
-                }
-            }
-            loop {
-                break
-            }
-            "
-        ),
-        Ok(())
     );
     assert_eq!(
         messages(
@@ -1212,7 +1167,7 @@ fn break_and_continue_need_a_label_when_loops_are_nested() {
             }
             "
         ),
-        ["`break` needs a loop's label when loops are nested, as in `break outer`"]
+        ["`break` needs a loop's label when it's inside more than one, as in `break outer`"]
     );
 }
 
