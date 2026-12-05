@@ -957,30 +957,20 @@ where
                 span: Span::from(e.span()),
             });
 
-        // `break label` or `continue label`. The label is required, so it's
-        // always clear which loop is meant.
-        let jump = |token, keyword: &'static str| {
-            just(token)
-                .ignore_then(ident.or_not())
-                .validate(move |label, e, emitter| {
-                    label.unwrap_or_else(|| {
-                        emitter.emit(Rich::custom(
-                            e.span(),
-                            format!("`{keyword}` needs a loop's label, as in `{keyword} outer`"),
-                        ));
-                        String::new()
-                    })
-                })
-                .map_with(|label, e| (label, Span::from(e.span())))
-        };
-        let break_ = jump(Token::Break, "break").map(|(label, span)| Stmt {
-            kind: StmtKind::Break(label),
-            span,
-        });
-        let continue_ = jump(Token::Continue, "continue").map(|(label, span)| Stmt {
-            kind: StmtKind::Continue(label),
-            span,
-        });
+        // `break` or `continue`, which can have a label on the same line, as
+        // in `break outer`. Checking finds the ones that need a label.
+        let break_ = just(Token::Break)
+            .ignore_then(ident.or_not())
+            .map_with(|label, e| Stmt {
+                kind: StmtKind::Break(label),
+                span: Span::from(e.span()),
+            });
+        let continue_ = just(Token::Continue)
+            .ignore_then(ident.or_not())
+            .map_with(|label, e| Stmt {
+                kind: StmtKind::Continue(label),
+                span: Span::from(e.span()),
+            });
 
         // Only calls are useful on their own, since any other expression's
         // value would be thrown away.
@@ -1369,7 +1359,9 @@ mod tests {
             "alias Number = Int",
             "return",
             "return 1",
+            "break",
             "break outer",
+            "continue",
             "continue outer",
             "f(to: 1)",
             "a.f()",
@@ -3140,9 +3132,9 @@ mod tests {
                 body: vec![
                     stmt_node(StmtKind::Loop {
                         label: Some("inner".to_string()),
-                        body: vec![stmt_node(StmtKind::Continue("outer".to_string()))],
+                        body: vec![stmt_node(StmtKind::Continue(Some("outer".to_string())))],
                     }),
-                    stmt_node(StmtKind::Break("outer".to_string())),
+                    stmt_node(StmtKind::Break(Some("outer".to_string()))),
                 ],
             })])
         );
@@ -3179,16 +3171,31 @@ mod tests {
     }
 
     #[test]
-    fn break_and_continue_need_a_label() {
-        for keyword in ["break", "continue"] {
-            let errs = parse_body(keyword).unwrap_err();
-            assert_eq!(
-                errs,
-                [format!(
-                    "`{keyword}` needs a loop's label, as in `{keyword} outer`"
-                )]
-            );
-        }
+    fn break_and_continue_can_leave_out_their_label() {
+        // A label must be on the same line, so `next` labels the loop after
+        // `break` instead.
+        assert_eq!(
+            parse_body(
+                "
+                loop {
+                    continue
+                    break
+                    next: loop {}
+                }
+                "
+            ),
+            Ok(vec![stmt_node(StmtKind::Loop {
+                label: None,
+                body: vec![
+                    stmt_node(StmtKind::Continue(None)),
+                    stmt_node(StmtKind::Break(None)),
+                    stmt_node(StmtKind::Loop {
+                        label: Some("next".to_string()),
+                        body: vec![],
+                    }),
+                ],
+            })])
+        );
     }
 
     #[test]

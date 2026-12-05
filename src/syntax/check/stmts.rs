@@ -276,14 +276,8 @@ impl<'a> Checker<'a> {
             }
             StmtKind::Break(label) | StmtKind::Continue(label) => {
                 let is_break = matches!(stmt.kind, StmtKind::Break(_));
-                let found = self
-                    .loops()
-                    .iter()
-                    .rposition(|outer| outer.label == Some(label.as_str()));
-                let Some(index) = found else {
-                    let keyword = if is_break { "break" } else { "continue" };
-                    let label = label.clone();
-                    self.error(stmt.span, CheckError::LabelNotFound { keyword, label });
+                let keyword = if is_break { "break" } else { "continue" };
+                let Some(index) = self.loop_index(keyword, label.as_deref(), stmt.span) else {
                     // It still can't finish, so the code after it isn't
                     // reported as reachable.
                     return (None, true);
@@ -397,6 +391,35 @@ impl<'a> Checker<'a> {
             .as_mut()
             .expect("statements are only checked inside functions")
             .loops
+    }
+    /// The index in `loops` of the loop that a `break` or `continue`, which
+    /// `keyword` says, refers to, or `None` if there isn't one, which is
+    /// reported at `span`. Without a label, that's the loop it's inside, as
+    /// long as there's only one.
+    fn loop_index(
+        &mut self,
+        keyword: &'static str,
+        label: Option<&str>,
+        span: Span,
+    ) -> Option<usize> {
+        let loops = self.loops();
+        let error = match label {
+            Some(label) => {
+                let found = loops.iter().rposition(|outer| outer.label == Some(label));
+                if found.is_some() {
+                    return found;
+                }
+                let label = label.to_string();
+                CheckError::LabelNotFound { keyword, label }
+            }
+            None => match loops.len() {
+                0 => CheckError::LoopNotFound(keyword),
+                1 => return Some(0),
+                _ => CheckError::LabelRequired(keyword),
+            },
+        };
+        self.error(span, error);
+        None
     }
     /// Checks the condition of the statement starting with `keyword`, which
     /// is either a `Bool`, or a value and a pattern, which doesn't have to

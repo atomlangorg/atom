@@ -1066,6 +1066,136 @@ fn break_and_continue_need_a_loop_around_them_with_their_label() {
 }
 
 #[test]
+fn break_and_continue_need_no_label_inside_one_loop() {
+    // Loops one after another aren't inside each other, and neither are ones
+    // in a function nested in a loop. A loop can still have a label.
+    assert_eq!(
+        check_body(
+            "
+            let a = true
+            loop {
+                if a {
+                    continue
+                }
+                break
+            }
+            labelled: loop {
+                fn f() {
+                    loop {
+                        break
+                    }
+                }
+                require a else {
+                    break
+                }
+                break labelled
+            }
+            "
+        ),
+        Ok(())
+    );
+    // Before and after a loop nested in it, they're still only inside one.
+    assert_eq!(
+        check_body(
+            "
+            let a = true
+            outer: loop {
+                if a {
+                    continue
+                }
+                loop {
+                    break outer
+                }
+                break
+            }
+            "
+        ),
+        Ok(())
+    );
+    // Without a label, a `break` still means the loop can finish, so a
+    // `return` is needed after it.
+    assert_eq!(
+        check_top(
+            "
+            fn f() -> Int {
+                loop {
+                    break
+                }
+            }
+            "
+        ),
+        Err(vec![CheckError::MissingReturn {
+            function: "f".to_string(),
+            expected: ty("Int"),
+        }])
+    );
+}
+
+#[test]
+fn break_and_continue_need_a_label_inside_more_than_one_loop() {
+    // They need one even if the loops have labels, and however deep in other
+    // blocks they are.
+    assert_eq!(
+        check_body(
+            "
+            let a = true
+            outer: loop {
+                if a {
+                    inner: loop {
+                        require a else {
+                            continue
+                        }
+                        break
+                    }
+                }
+                break
+            }
+            "
+        ),
+        Err(vec![
+            CheckError::LabelRequired("continue"),
+            CheckError::LabelRequired("break"),
+        ])
+    );
+    assert_eq!(
+        messages(
+            "
+            loop {
+                loop {
+                    break
+                }
+            }
+            "
+        ),
+        ["`break` needs a loop's label when it's inside more than one, as in `break outer`"]
+    );
+}
+
+#[test]
+fn break_and_continue_need_a_loop_around_them() {
+    assert_eq!(
+        check_body("break"),
+        Err(vec![CheckError::LoopNotFound("break")])
+    );
+    assert_eq!(
+        check_body(
+            "
+            loop {
+                fn inner() {
+                    continue
+                }
+            }
+            "
+        ),
+        Err(vec![CheckError::LoopNotFound("continue")])
+    );
+    assert_eq!(
+        messages("continue"),
+        ["`continue` isn't inside a loop in the same function"]
+    );
+}
+
+#[test]
 fn loops_cannot_reuse_the_label_of_a_loop_they_are_inside() {
     let src = "
         outer: loop {
