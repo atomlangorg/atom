@@ -18,6 +18,20 @@
 
 use super::*;
 
+/// Whether `stmt` declares a `unique group` or `unique choice`.
+fn is_unique(stmt: &Stmt) -> bool {
+    matches!(
+        stmt.kind,
+        StmtKind::Group {
+            is_unique: true,
+            ..
+        } | StmtKind::Choice {
+            is_unique: true,
+            ..
+        }
+    )
+}
+
 /// The smallest and largest values of an integer type `bits` wide.
 pub(super) fn int_range(bits: u32, signed: bool) -> (i128, i128) {
     if signed {
@@ -80,6 +94,7 @@ impl<'a> Checker<'a> {
                         label: element.label.clone(),
                         name: name.clone(),
                         ty: TypeName::new(&element.ty.name),
+                        is_consuming: false,
                         span: Span::default(),
                     };
                     element.to_string()
@@ -211,28 +226,27 @@ impl<'a> Checker<'a> {
     }
     /// The type made from the generic type called `name`, at `template` in
     /// `templates`, with `args`, which must suit it: a tag or option needs a
-    /// choice, and they must meet its constraints. Those are checked once
-    /// every `impl` has been declared, so until then, the type is made
-    /// whether or not they meet them.
+    /// choice, they must meet its constraints, and they can't be unique.
+    /// Those are checked once every `impl` has been declared, and so every
+    /// type at the top level has been defined, so until then, the type is
+    /// made whether or not they're fine.
     pub(super) fn named_instance(
         &mut self,
         template: usize,
         args: Vec<Type>,
         name: &Name,
     ) -> Option<Type> {
-        if !self.templates[template].decls.is_empty() {
-            let unchecked = UncheckedInstance {
-                file: self.cx.file,
-                name: name.clone(),
-                template,
-                args: args.clone(),
-                constraints: self.cx.constraints,
-            };
-            if !self.impls_declared {
-                self.unchecked_instances.push(unchecked);
-            } else if !self.check_instance(unchecked) {
-                return None;
-            }
+        let unchecked = UncheckedInstance {
+            file: self.cx.file,
+            name: name.clone(),
+            template,
+            args: args.clone(),
+            constraints: self.cx.constraints,
+        };
+        if !self.impls_declared {
+            self.unchecked_instances.push(unchecked);
+        } else if !self.check_instance(unchecked) {
+            return None;
         }
         self.instance(template, args, name.span)
     }
@@ -334,12 +348,19 @@ impl<'a> Checker<'a> {
         let Template {
             file, params, stmt, ..
         } = self.templates[template];
+        // A generic primitive can be given unique types, as `unique_arg`
+        // says, so its `impl`s can't copy values of its parameters' types.
+        let unique = matches!(stmt.kind, StmtKind::Primitive { .. });
         let stand_ins = params
             .iter()
-            .map(|param| Type {
-                id: self.add_type(param.clone(), file, TypeKind::Group(vec![])),
-                name: param.clone(),
-                parts: None,
+            .map(|param| {
+                let id = self.add_type(param.clone(), file, TypeKind::Group(vec![]));
+                self.types[id].unique = unique;
+                Type {
+                    id,
+                    name: param.clone(),
+                    parts: None,
+                }
             })
             .collect::<Vec<_>>();
         self.templates[template].stand_ins = stand_ins.clone();
@@ -427,6 +448,7 @@ impl<'a> Checker<'a> {
         let key = (template, args.iter().map(|arg| arg.id).collect());
         self.instance_ids.insert(key, id);
         self.types[id].instance = Some((template, args));
+        self.types[id].unique = is_unique(stmt);
         id
     }
     /// Gives each of `unfilled` the fields or options of the generic type
@@ -639,6 +661,7 @@ impl<'a> Checker<'a> {
             methods: HashMap::new(),
             statics: HashMap::new(),
             instance: None,
+            unique: false,
         });
         self.types.len() - 1
     }
@@ -682,6 +705,7 @@ impl<'a> Checker<'a> {
             _ => TypeKind::Group(vec![]),
         };
         let id = self.add_type(self.full_name(name), self.cx.file, kind);
+        self.types[id].unique = is_unique(stmt);
         let ty = Type {
             id,
             name: name.to_string(),

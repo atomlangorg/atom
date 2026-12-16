@@ -27,23 +27,30 @@ impl<'a> Checker<'a> {
         params: &'a [TupleElement],
         ret: &TypeName,
     ) -> usize {
-        let index = self.signature(params, ret, self.full_name(name));
+        let index = self.signature(params, ret, self.full_name(name), false);
         self.declare(name, span, Binding::Function(index));
         index
     }
-    /// Declares a method or static function of `owner`, the type whose
-    /// `impl` declares it, which is `None` if it's unknown, returning its
-    /// index into `functions`.
+    /// Declares `function`, a method or static function of `owner`, the type
+    /// whose `impl` declares it, which is `None` if it's unknown, as
+    /// `full_name`, returning its index into `functions`.
     pub(super) fn declare_method(
         &mut self,
         owner: Option<&Type>,
-        method: (&'a String, &'a [TupleElement], &TypeName),
-        span: Span,
-        is_static: bool,
+        function: &'a Function,
         full_name: String,
     ) -> usize {
-        let (name, params, ret) = method;
-        let index = self.signature(params, ret, full_name);
+        let Function {
+            is_static,
+            is_consuming,
+            name,
+            params,
+            ret,
+            span,
+            ..
+        } = function;
+        let (is_static, span) = (*is_static, *span);
+        let index = self.signature(params, ret, full_name, *is_consuming);
         let Some(owner) = owner else {
             return index;
         };
@@ -97,12 +104,14 @@ impl<'a> Checker<'a> {
         index
     }
     /// Resolves the parameter and return types of the function called
-    /// `full_name`, returning its index into `functions`.
+    /// `full_name`, which is a `consuming fn` if `consuming`, returning its
+    /// index into `functions`.
     pub(super) fn signature(
         &mut self,
         params: &'a [TupleElement],
         ret: &TypeName,
         full_name: String,
+        consuming: bool,
     ) -> usize {
         let params = params
             .iter()
@@ -117,6 +126,7 @@ impl<'a> Checker<'a> {
             returns,
             template,
             constraints: self.cx.constraints,
+            consuming,
         });
         self.lowered_functions.push(None);
         self.functions.len() - 1
@@ -138,6 +148,7 @@ impl<'a> Checker<'a> {
             name: full_name,
             params,
             returns,
+            consuming,
             ..
         } = self.functions[index].clone();
 
@@ -152,6 +163,9 @@ impl<'a> Checker<'a> {
             is_static: matches!(kind, FnKind::Static(_)),
             locals: vec![],
             loops: vec![],
+            borrowed: HashMap::new(),
+            lent: vec![],
+            flow: Flow::default(),
         });
         self.cx.scopes.push(HashMap::new());
         let outer_impl_type = match &kind {
@@ -167,22 +181,28 @@ impl<'a> Checker<'a> {
         };
 
         // `self` is a keyword, so it can't clash with a parameter. Like any
-        // other value, functions nested in the method can't use it.
+        // other value, functions nested in the method can't use it. It's
+        // borrowed from the caller, along with the parameters, unless they're
+        // consumed.
+        let mut borrowed = HashMap::new();
         if let FnKind::Method(ty) = kind {
-            self.declare_local("self", span, Mutability::Let, ty);
+            let local = self.declare_local("self", span, Mutability::Let, ty);
+            if !consuming {
+                borrowed.insert(local, Borrowed::SelfValue);
+            }
         }
         // A parameter without a name still takes its place, but can't be
         // used.
         for param in params {
-            match param.name {
-                Some(name) => {
-                    self.declare_local(name, param.span, Mutability::Let, param.ty);
-                }
-                None => {
-                    self.add_local(param.ty);
-                }
+            let local = match param.name {
+                Some(name) => self.declare_local(name, param.span, Mutability::Let, param.ty),
+                None => self.add_local(param.ty),
+            };
+            if !param.consuming {
+                borrowed.insert(local, Borrowed::Parameter);
             }
         }
+        self.cx.current_fn.as_mut().expect("set above").borrowed = borrowed;
         let param_count = self.cx.current_fn.as_ref().expect("set above").locals.len();
         let (mut lowered, returns_always) = self.stmts(body);
 
@@ -415,6 +435,13 @@ impl<'a> Checker<'a> {
         let Some(ty) = self.function_type(&function, span) else {
             return Typed::UNKNOWN;
         };
+        // An `Fn` is generic, so it can't take or return a unique type.
+        if let Some((_, args)) = self.found_args(&ty)
+            && let Some(error) = self.unique_arg(self.std_template("Fn"), &args)
+        {
+            self.error(span, error);
+            return Typed::UNKNOWN;
+        }
         let pointer = ir::Expr::Construct {
             group: self.std_type("RawPointer").id,
             fields: vec![ir::Expr::FunctionAddress(self.callee(function, span))],

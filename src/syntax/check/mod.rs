@@ -73,6 +73,7 @@ mod functions;
 mod imports;
 mod instantiate;
 mod overloads;
+mod ownership;
 mod patterns;
 mod stmts;
 #[cfg(test)]
@@ -80,9 +81,10 @@ mod tests;
 mod traits;
 mod types;
 
-pub use errors::{CheckError, MemberKind};
+pub use errors::{Borrowed, CheckError, Consumption, MemberKind};
 use exprs::{Member, Receiver, Typed, call, split};
 use overloads::OverloadCall;
+use ownership::{Flow, Move};
 use patterns::Space;
 use types::int_range;
 
@@ -263,6 +265,9 @@ struct Signature<'a> {
     /// functions. A method or static function is only a type's if the
     /// type's arguments meet them.
     constraints: Option<usize>,
+    /// Whether it's a `consuming fn`, which consumes the value it's called
+    /// on rather than borrowing it.
+    consuming: bool,
 }
 
 /// A function, which a call or a function used as a value refers to.
@@ -285,6 +290,10 @@ struct ParamSignature<'a> {
     span: Span,
     /// `None` if the parameter's type is unknown.
     ty: Option<Type>,
+    /// Whether it consumes its argument rather than borrowing it, as a
+    /// `consuming` parameter does, and so does an element of a tuple that
+    /// arguments build.
+    consuming: bool,
 }
 
 impl<'a> ParamSignature<'a> {
@@ -295,6 +304,7 @@ impl<'a> ParamSignature<'a> {
             name: element.name.as_deref(),
             span: element.span,
             ty,
+            consuming: element.is_consuming,
         }
     }
 }
@@ -396,6 +406,10 @@ struct TypeInfo<'a> {
     /// functions are those of the type made from the generic type with its
     /// own parameters, with the arguments standing for them.
     instance: Option<(usize, Vec<Type>)>,
+    /// Whether it's declared a `unique group` or `unique choice`, or made
+    /// from a generic one. A type holding a unique type is unique too, which
+    /// `Checker::is_unique` says.
+    unique: bool,
 }
 
 /// What a type is made of.
@@ -683,6 +697,13 @@ struct FnContext<'a> {
     /// outermost. Functions nested in it have their own, so `break` and
     /// `continue` can't leave a function.
     loops: Vec<LoopContext<'a>>,
+    /// The locals that are borrowed, so they can't be consumed, and why.
+    borrowed: HashMap<usize, Borrowed>,
+    /// The locals borrowed by the calls whose operands are being checked,
+    /// which can't be consumed until those calls are made.
+    lent: Vec<usize>,
+    /// Which of its locals are consumed where the code being checked is.
+    flow: Flow,
 }
 
 /// A loop that the code being checked is inside.
@@ -693,6 +714,20 @@ struct LoopContext<'a> {
     label: Option<&'a str>,
     /// Whether a `break` leaves it, so the code after it can run.
     broken: bool,
+    /// How many locals its function had when it started, so the locals
+    /// before that are declared outside it.
+    first_local: usize,
+    /// For each local declared outside it, the first place its block uses
+    /// it before giving it a new value, along with its name, as long as it
+    /// wasn't consumed when the loop started. Its block runs again with
+    /// whatever was consumed by the end of the last run, so that's where a
+    /// local consumed in an earlier run is used.
+    exposed: HashMap<usize, (String, Span)>,
+    /// Which locals are consumed at the end of each run of its block, and at
+    /// each `continue`, which start it again.
+    repeats: Vec<Flow>,
+    /// Which locals are consumed at each `break` that leaves it.
+    breaks: Vec<Flow>,
 }
 
 /// What kind of function a body belongs to, which decides whether it has

@@ -89,6 +89,7 @@ impl Pointer {
     // The `Value` this points to.
     primitive fn read() -> Self.Value
 
-    // Writes `value` where this points, replacing whatever was there.
-    primitive fn write(_ value: Self.Value)
+    // Writes `value` where this points, replacing whatever was there, so it
+    // consumes `value`.
+    primitive fn write(_ value: consuming Self.Value)
 }

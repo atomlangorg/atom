@@ -138,6 +138,12 @@ impl Place {
             Self::Stmt if function.is_static => {
                 Some("only an `impl` or `trait` can have a `static fn`")
             }
+            Self::Stmt if function.is_consuming => {
+                Some("only an `impl` or `trait` can have a `consuming fn`")
+            }
+            _ if function.is_static && function.is_consuming => {
+                Some("a `static fn` can't be `consuming`, since it has no `self` to consume")
+            }
             Self::Trait if is_primitive => Some("a `trait` can't have a `primitive fn`"),
             Self::Trait => None,
             _ if is_primitive && function.body.is_some() => {
@@ -354,23 +360,43 @@ where
     // value: a label, then optionally a name, then its type, where `_` is
     // neither. With only a label, as in `x: Int`, it's also the name, so
     // `_: Int` has neither.
+    //
+    // Only a function's parameter can be `consuming`, which is written before
+    // its type, as in `_ list: consuming List<Int>`, so it takes its argument
+    // rather than borrowing it.
     let label_or_blank = ident.map(Some).or(just(Token::Underscore).to(None));
-    let element = label_or_blank
+    let any_element = label_or_blank
         .clone()
         .then(label_or_blank.or_not())
         .then_ignore(just(Token::Colon))
+        .then(just(Token::Consuming).or_not())
         .then(type_name.clone())
-        .try_map(|((label, name), ty), span| match (label, name) {
-            (None, Some(None)) => Err(Rich::custom(
-                span,
-                "`_ _` is written `_`, since neither has a name",
-            )),
-            (label, name) => Ok(TupleElement {
-                name: name.unwrap_or_else(|| label.clone()),
-                label,
-                ty,
-                span: Span::from(span),
-            }),
+        .try_map(
+            |(((label, name), consuming), ty), span| match (label, name) {
+                (None, Some(None)) => Err(Rich::custom(
+                    span,
+                    "`_ _` is written `_`, since neither has a name",
+                )),
+                (label, name) => Ok(TupleElement {
+                    name: name.unwrap_or_else(|| label.clone()),
+                    label,
+                    ty,
+                    is_consuming: consuming.is_some(),
+                    span: Span::from(span),
+                }),
+            },
+        )
+        .boxed();
+    let param = any_element.clone();
+    let element = any_element
+        .validate(|element, e, emitter| {
+            if element.is_consuming {
+                emitter.emit(Rich::custom(
+                    e.span(),
+                    "only a function's parameters can be `consuming`",
+                ));
+            }
+            element
         })
         .boxed();
     let self_param = just(Token::SelfType)
@@ -743,21 +769,26 @@ where
         })
         .boxed();
 
-    // Like a block, one field per line.
-    let group_ = just(Token::Group)
-        .ignore_then(type_ident.clone())
+    // Like a block, one field per line. It can be a `unique group`.
+    let group_ = just(Token::Unique)
+        .or_not()
+        .then_ignore(just(Token::Group))
+        .then(type_ident.clone())
         .then(type_params.clone())
         .map_with(|head, e| (head, Span::from(e.span())))
         .then(braced_lines(field))
-        .map(|(((name, (params, constraints)), span), fields)| Stmt {
-            kind: StmtKind::Group {
-                name,
-                params,
-                constraints,
-                fields,
+        .map(
+            |((((unique, name), (params, constraints)), span), fields)| Stmt {
+                kind: StmtKind::Group {
+                    is_unique: unique.is_some(),
+                    name,
+                    params,
+                    constraints,
+                    fields,
+                },
+                span,
             },
-            span,
-        });
+        );
 
     // `alias Name = Type`, or `alias Name` in a `trait`.
     let any_alias = just(Token::Alias)
@@ -791,24 +822,30 @@ where
             }
         });
 
-    // Laid out like a group, with one option per line.
-    let choice_ = just(Token::Choice)
-        .ignore_then(type_ident.clone())
+    // Laid out like a group, with one option per line, and like a group, it
+    // can be a `unique choice`.
+    let choice_ = just(Token::Unique)
+        .or_not()
+        .then_ignore(just(Token::Choice))
+        .then(type_ident.clone())
         .then(type_params.clone())
         .map_with(|head, e| (head, Span::from(e.span())))
         .then(braced_lines(option))
-        .map(|(((name, (params, constraints)), span), options)| Stmt {
-            kind: StmtKind::Choice {
-                name,
-                params,
-                constraints,
-                options,
+        .map(
+            |((((unique, name), (params, constraints)), span), options)| Stmt {
+                kind: StmtKind::Choice {
+                    is_unique: unique.is_some(),
+                    name,
+                    params,
+                    constraints,
+                    options,
+                },
+                span,
             },
-            span,
-        });
+        );
 
     // Written like a tuple type, as in `(to value: Int)`.
-    let params = comma_list(element, Token::LParen, Token::RParen);
+    let params = comma_list(param, Token::LParen, Token::RParen);
 
     // `fn name(params) -> Type`, or `fn name(params)`, which returns `Unit`.
     let signature = just(Token::Fn)
@@ -911,9 +948,9 @@ where
                 span,
             });
 
-        // `fn name(params) -> Type { ... }`, which can be a `static fn` in an
-        // `impl` or `trait`, or a `primitive fn`, which has no body. In a
-        // `trait`, its body is optional.
+        // `fn name(params) -> Type { ... }`, which can be a `static fn` or a
+        // `consuming fn` in an `impl` or `trait`, or a `primitive fn`, which
+        // has no body. In a `trait`, its body is optional.
         // It has a body only if one starts, so a body with an error isn't
         // left out instead.
         let body = block
@@ -922,13 +959,15 @@ where
             .or(just(Token::LBrace).not().to(None));
         let any_function = just(Token::Static)
             .or_not()
+            .then(just(Token::Consuming).or_not())
             .then(just(Token::Primitive).or_not())
             .then(signature.clone())
             .then(body)
             .map(
-                |(((is_static, primitive), (name, params, ret, span)), body)| {
+                |((((is_static, consuming), primitive), (name, params, ret, span)), body)| {
                     let function = Function {
                         is_static: is_static.is_some(),
+                        is_consuming: consuming.is_some(),
                         name,
                         params,
                         ret,
@@ -1678,6 +1717,7 @@ mod tests {
             label: label.map(str::to_string),
             name: name.map(str::to_string),
             ty,
+            is_consuming: false,
             span: Span::default(),
         };
         assert_eq!(
@@ -1715,6 +1755,7 @@ mod tests {
             parse("choice Optional<T> {\nnone: Unit\nsome: T\n}\ngroup Pair<A, B> {}"),
             Ok(vec![
                 stmt_node(StmtKind::Choice {
+                    is_unique: false,
                     name: "Optional".to_string(),
                     params: vec!["T".to_string()],
                     constraints: vec![],
@@ -1724,6 +1765,7 @@ mod tests {
                     ],
                 }),
                 stmt_node(StmtKind::Group {
+                    is_unique: false,
                     name: "Pair".to_string(),
                     params: vec!["A".to_string(), "B".to_string()],
                     constraints: vec![],
@@ -1759,6 +1801,7 @@ mod tests {
                             label: Some("x".to_string()),
                             name: Some("x".to_string()),
                             ty: TypeName::new("Int"),
+                            is_consuming: false,
                             span: Span::default(),
                         }])],
                     ),
@@ -2964,6 +3007,7 @@ mod tests {
             label: label.map(str::to_string),
             name: name.map(str::to_string),
             ty: TypeName::new(ty),
+            is_consuming: false,
             span: Span::default(),
         }
     }
@@ -2995,6 +3039,7 @@ mod tests {
             ),
             Ok(vec![stmt_node(StmtKind::Fn(Function {
                 is_static: false,
+                is_consuming: false,
                 name: "addFive".to_string(),
                 params: vec![param(Some("to"), Some("value"), "Int")],
                 ret: TypeName::new("Int"),
@@ -3012,6 +3057,7 @@ mod tests {
             parse_body("fn f(a: Int, to b: Bool, _ c: Int, _: Int, at _: Int) {}"),
             Ok(vec![stmt_node(StmtKind::Fn(Function {
                 is_static: false,
+                is_consuming: false,
                 name: "f".to_string(),
                 params: vec![
                     // A single name is both the label and the parameter name.
@@ -3047,6 +3093,7 @@ mod tests {
             ),
             Ok(vec![stmt_node(StmtKind::Fn(Function {
                 is_static: false,
+                is_consuming: false,
                 name: "reset".to_string(),
                 params: vec![],
                 ret: TypeName::new("Unit"),
@@ -3267,6 +3314,7 @@ mod tests {
 
     fn group_(name: &str, fields: Vec<Field>) -> Stmt {
         stmt_node(StmtKind::Group {
+            is_unique: false,
             name: name.to_string(),
             params: vec![],
             constraints: vec![],
@@ -3333,6 +3381,7 @@ mod tests {
             ),
             Ok(vec![stmt_node(StmtKind::Fn(Function {
                 is_static: false,
+                is_consuming: false,
                 name: "f".to_string(),
                 params: vec![],
                 ret: TypeName::new("Unit"),
@@ -3397,6 +3446,7 @@ mod tests {
 
     fn choice_(name: &str, options: Vec<ChoiceOption>) -> Stmt {
         stmt_node(StmtKind::Choice {
+            is_unique: false,
             name: name.to_string(),
             params: vec![],
             constraints: vec![],
@@ -3438,12 +3488,14 @@ mod tests {
                                 label: Some("width".to_string()),
                                 name: Some("width".to_string()),
                                 ty: TypeName::new("Int"),
+                                is_consuming: false,
                                 span: Span::default(),
                             },
                             TupleElement {
                                 label: Some("height".to_string()),
                                 name: Some("height".to_string()),
                                 ty: TypeName::new("Int"),
+                                is_consuming: false,
                                 span: Span::default(),
                             },
                         ]),
@@ -3511,12 +3563,14 @@ mod tests {
                                 label: Some("first".to_string()),
                                 name: Some("first".to_string()),
                                 ty: TypeName::new("Int"),
+                                is_consuming: false,
                                 span: Span::default(),
                             },
                             TupleElement {
                                 label: Some("second".to_string()),
                                 name: Some("second".to_string()),
                                 ty: TypeName::new("Int"),
+                                is_consuming: false,
                                 span: Span::default(),
                             },
                         ]),
@@ -3538,6 +3592,7 @@ mod tests {
             ),
             Ok(vec![stmt_node(StmtKind::Fn(Function {
                 is_static: false,
+                is_consuming: false,
                 name: "f".to_string(),
                 params: vec![],
                 ret: TypeName::new("Unit"),
@@ -3790,6 +3845,7 @@ mod tests {
                 ),
                 stmt_node(StmtKind::Fn(Function {
                     is_static: false,
+                    is_consuming: false,
                     name: "f".to_string(),
                     params: vec![],
                     ret: TypeName::new("Unit"),
@@ -3890,6 +3946,7 @@ mod tests {
             Ok(vec![
                 stmt_node(StmtKind::Fn(Function {
                     is_static: false,
+                    is_consuming: false,
                     name: "exit".to_string(),
                     params: vec![],
                     ret: TypeName::new("Never"),
@@ -3898,6 +3955,7 @@ mod tests {
                 })),
                 stmt_node(StmtKind::Fn(Function {
                     is_static: false,
+                    is_consuming: false,
                     name: "wait".to_string(),
                     params: vec![param(Some("for"), Some("seconds"), "Int")],
                     ret: TypeName::new("Unit"),
@@ -4545,6 +4603,7 @@ mod tests {
                     functions: vec![
                         Function {
                             is_static: false,
+                            is_consuming: false,
                             name: "score".to_string(),
                             params: vec![],
                             ret: TypeName::new("Int"),
@@ -4557,6 +4616,7 @@ mod tests {
                         },
                         Function {
                             is_static: false,
+                            is_consuming: false,
                             name: "rename".to_string(),
                             params: vec![param(Some("to"), Some("name"), "Int")],
                             ret: TypeName::new("Unit"),
@@ -4565,6 +4625,7 @@ mod tests {
                         },
                         Function {
                             is_static: true,
+                            is_consuming: false,
                             name: "make".to_string(),
                             params: vec![],
                             ret: TypeName::new("User"),
@@ -4735,6 +4796,7 @@ mod tests {
                     functions: vec![
                         Function {
                             is_static: false,
+                            is_consuming: false,
                             name: "and".to_string(),
                             params: vec![param(None, Some("rhs"), "Self")],
                             ret: TypeName::new("Bool"),
@@ -4743,6 +4805,7 @@ mod tests {
                         },
                         Function {
                             is_static: true,
+                            is_consuming: false,
                             name: "zero".to_string(),
                             params: vec![],
                             ret: TypeName::new("Self"),
@@ -4751,6 +4814,7 @@ mod tests {
                         },
                         Function {
                             is_static: false,
+                            is_consuming: false,
                             name: "reset".to_string(),
                             params: vec![param(Some("to"), Some("value"), "Int")],
                             ret: TypeName::new("Unit"),
@@ -5042,11 +5106,13 @@ mod tests {
                 aliases: vec![],
                 functions: vec![Function {
                     is_static: false,
+                    is_consuming: false,
                     name: "and".to_string(),
                     params: vec![TupleElement {
                         label: None,
                         name: Some("rhs".to_string()),
                         ty: TypeName::new("Self"),
+                        is_consuming: false,
                         span: Span::default()
                     }],
                     ret: TypeName::new("Bool"),
@@ -5094,9 +5160,136 @@ mod tests {
                 "trait T {\nalias A = Int\n}",
                 "a `trait`'s alias has no type, since each `impl` gives one",
             ),
+            (
+                "consuming fn f() {}",
+                "only an `impl` or `trait` can have a `consuming fn`",
+            ),
+            (
+                "impl Int {\nstatic consuming fn f() {}\n}",
+                "a `static fn` can't be `consuming`, since it has no `self` to consume",
+            ),
+            (
+                "trait T {\nstatic consuming fn f()\n}",
+                "a `static fn` can't be `consuming`, since it has no `self` to consume",
+            ),
+            (
+                "let pair: (x: consuming Int) = (x: 1)",
+                "only a function's parameters can be `consuming`",
+            ),
         ] {
             let errs = parse(src).unwrap_err();
             assert_eq!(errs[0].to_string(), message, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn parses_consuming_fns_and_params() {
+        assert_eq!(
+            parse(
+                "
+                impl List {
+                    consuming fn append(_ element: consuming Self.Element) -> Self {}
+                    consuming primitive fn free()
+                }
+                fn keep(list: consuming List) {}
+                "
+            ),
+            Ok(vec![
+                stmt_node(StmtKind::Impl {
+                    ty: Name::new("List"),
+                    with: None,
+                    constraints: vec![],
+                    aliases: vec![],
+                    functions: vec![
+                        Function {
+                            is_static: false,
+                            is_consuming: true,
+                            name: "append".to_string(),
+                            params: vec![TupleElement {
+                                is_consuming: true,
+                                ty: TypeName::SelfParam("Element".to_string(), Span::default()),
+                                ..param(None, Some("element"), "Unit")
+                            }],
+                            ret: TypeName::new("Self"),
+                            body: Some(vec![]),
+                            span: Span::default(),
+                        },
+                        Function {
+                            is_static: false,
+                            is_consuming: true,
+                            name: "free".to_string(),
+                            params: vec![],
+                            ret: TypeName::new("Unit"),
+                            body: None,
+                            span: Span::default(),
+                        },
+                    ],
+                }),
+                stmt_node(StmtKind::Fn(Function {
+                    is_static: false,
+                    is_consuming: false,
+                    name: "keep".to_string(),
+                    params: vec![TupleElement {
+                        is_consuming: true,
+                        ..param(Some("list"), Some("list"), "List")
+                    }],
+                    ret: TypeName::new("Unit"),
+                    body: Some(vec![]),
+                    span: Span::default(),
+                })),
+            ])
+        );
+        // `consuming` only comes before `fn` and a parameter's type.
+        for src in [
+            "impl Int {\nfn consuming() {}\n}",
+            "impl Int {\nconsuming consuming fn f() {}\n}",
+            "impl Int {\nprimitive consuming fn f()\n}",
+            "fn f(consuming x: Int) {}",
+            "let consuming = 1",
+        ] {
+            assert!(parse(src).is_err(), "{src:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn parses_unique_groups_and_choices() {
+        let unique = |stmt: Stmt| match stmt.kind {
+            StmtKind::Group { is_unique, .. } | StmtKind::Choice { is_unique, .. } => is_unique,
+            _ => panic!("{stmt:?} should be a group or choice"),
+        };
+        let parsed = parse(
+            "
+            unique group List<Element> {
+                count: Int
+            }
+            unique choice Slot {
+                empty
+            }
+            group Point {}
+            ",
+        )
+        .expect("source should parse");
+        assert_eq!(
+            parsed.into_iter().map(unique).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        assert_eq!(
+            parse_body("unique group Inner {}"),
+            Ok(vec![stmt_node(StmtKind::Group {
+                is_unique: true,
+                name: "Inner".to_string(),
+                params: vec![],
+                constraints: vec![],
+                fields: vec![],
+            })])
+        );
+        for src in [
+            "unique fn f() {}",
+            "unique primitive Int",
+            "unique let x = 1",
+            "group unique Point {}",
+        ] {
+            assert!(parse(src).is_err(), "{src:?} should not parse");
         }
     }
 

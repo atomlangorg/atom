@@ -7211,8 +7211,9 @@ fn tags_and_options_can_have_impls() {
             }}
         }}
 
+        // An option's value can be unique, so it's consumed to be held.
         impl ChoiceOption {{
-            fn make(with value: Self.Value) -> Self.Base {{
+            fn make(with value: consuming Self.Value) -> Self.Base {{
                 return self.new(value)
             }}
         }}
@@ -10753,5 +10754,885 @@ fn only_signed_integers_can_be_negated() {
             "
         ),
         ["operator `-` expects a type that implements `Negate`, found `IntU8`"]
+    );
+}
+
+/// Atom source declaring `Token`, a unique group, along with `Slot`, a choice
+/// that's unique because it can hold one, and `take`, which consumes one.
+const TOKENS: &str = "
+    unique group Token {
+        id: Int
+    }
+
+    impl Token {
+        static fn new() -> Self {
+            return Self { id: 1 }
+        }
+
+        consuming fn spend() -> Int {
+            return self.id
+        }
+    }
+
+    choice Slot {
+        full: Token
+        empty
+    }
+
+    fn take(_ token: consuming Token) {}
+";
+
+/// Checks `src` as the body of a function, after `TOKENS`.
+fn check_tokens(src: &str) -> Result<(), Vec<CheckError>> {
+    check_top(&format!("{TOKENS}\nfn body() {{\n{src}\n}}"))
+}
+
+/// The source that each error from checking `src` as the body of a function,
+/// after `TOKENS`, points at.
+fn pointed_at_tokens(src: &str) -> Vec<String> {
+    let src = format!("{TOKENS}\nfn body() {{\n{src}\n}}");
+    pointed_at_top(&src)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The error for using `name` after `by` consumed it, `when` it did.
+fn used_after_consumed(name: &str, by: &str, when: Consumption) -> CheckError {
+    CheckError::UsedAfterConsumed {
+        name: name.to_string(),
+        by: by.to_string(),
+        when,
+    }
+}
+
+#[test]
+fn consuming_fns_consume_what_they_are_called_on() {
+    let src = "
+        let a = List<Int>.new()
+        let b = a.clone().append(3)
+        let c = a.isEmpty()
+        let d = a.append(3)
+        let e = a.isEmpty()
+        ";
+    assert_eq!(
+        check_body(src),
+        Err(vec![used_after_consumed(
+            "a",
+            "`List<Int>.append`",
+            Consumption::Always
+        )])
+    );
+    assert_eq!(pointed_at_body(src), ["a"]);
+    assert_eq!(
+        messages(src),
+        ["cannot use `a` because it was consumed by `List<Int>.append`"]
+    );
+}
+
+#[test]
+fn unique_values_are_consumed_by_anything_that_takes_them() {
+    let used = |by| Err(vec![used_after_consumed("a", by, Consumption::Always)]);
+    let consumed_by = |taken: &str| format!("let a = Token.new()\n{taken}\nlet again = a.id");
+    assert_eq!(check_tokens(&consumed_by("let b = a")), used("`let b`"));
+    assert_eq!(check_tokens(&consumed_by("var b = a")), used("`var b`"));
+    assert_eq!(
+        check_tokens(&consumed_by("var b = Token.new()\nb = a")),
+        used("assigning to `b`")
+    );
+    assert_eq!(check_tokens(&consumed_by("take(a)")), used("`take`"));
+    assert_eq!(
+        check_tokens(&consumed_by("a.spend()")),
+        used("`Token.spend`")
+    );
+    assert_eq!(
+        check_tokens(&consumed_by("let pair = (a, 1)")),
+        used("building a tuple")
+    );
+    assert_eq!(
+        check_tokens(&consumed_by("let slot = Slot.full.new(a)")),
+        used("`ChoiceOption<Slot, Token>.new`")
+    );
+    // Only a function's code can construct its group, and `return` ends it.
+    let src = "
+        group Holder {
+            token: Token
+        }
+
+        impl Holder {
+            static fn holding(_ token: consuming Token) -> Self {
+                let holder = Self { token: token }
+                let again = token.id
+                return holder
+            }
+
+            consuming fn release() -> Token {
+                let token = self.token
+                return token
+                let again = token.id
+            }
+        }
+        ";
+    assert_eq!(
+        check_top(&format!("{TOKENS}{src}")),
+        Err(vec![
+            used_after_consumed("token", "constructing `Holder`", Consumption::Always),
+            used_after_consumed("token", "`return`", Consumption::Always),
+        ])
+    );
+    assert_eq!(
+        messages_top(&format!("{TOKENS}{src}"))[0],
+        "cannot use `token` because it was consumed by constructing `Holder`"
+    );
+}
+
+#[test]
+fn copyable_values_are_copied_rather_than_consumed() {
+    let src = "
+        group Point {
+            x: Int
+        }
+
+        impl Point {
+            static fn new() -> Self {
+                return Self { x: 1 }
+            }
+
+            consuming fn spend() -> Int {
+                return self.x
+            }
+        }
+
+        fn keep(_ point: consuming Point) {}
+
+        fn body(point: Point) -> Point {
+            let p = Point.new()
+            let a = p.spend()
+            keep(p)
+            let b = p
+            let c = (p, p)
+            keep(point)
+            return point
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+}
+
+#[test]
+fn borrowed_values_cannot_be_consumed() {
+    let borrowed = |name: &str, borrowed| CheckError::ConsumedBorrowed {
+        name: name.to_string(),
+        borrowed,
+    };
+    // A parameter is borrowed unless it's `consuming`, but can still be
+    // used.
+    let src = "
+        fn keep(_ token: Token) -> Token {
+            let id = token.id
+            return token
+        }
+
+        fn keepConsumed(_ token: consuming Token) -> Token {
+            return token
+        }
+        ";
+    assert_eq!(
+        check_top(&format!("{TOKENS}{src}")),
+        Err(vec![borrowed("token", Borrowed::Parameter)])
+    );
+    assert_eq!(
+        messages_top(&format!("{TOKENS}{src}")),
+        [
+            "cannot consume `token` because it's a parameter, which is borrowed unless it's \
+          declared `consuming`"
+        ]
+    );
+    // So is `self`, unless the method is a `consuming fn`.
+    let src = "
+        unique group Wallet {
+            token: Token
+        }
+
+        impl Wallet {
+            fn borrowing() -> Self {
+                return self
+            }
+
+            consuming fn given() -> Self {
+                return self
+            }
+        }
+        ";
+    assert_eq!(
+        check_top(&format!("{TOKENS}{src}")),
+        Err(vec![borrowed("self", Borrowed::SelfValue)])
+    );
+    assert_eq!(
+        messages_top(&format!("{TOKENS}{src}")),
+        ["cannot consume `self` because it's borrowed in a method that isn't a `consuming fn`"]
+    );
+    // A pattern's bindings from a borrowed value are borrowed too.
+    let src = "
+        fn first(of slot: Slot) -> Int {
+            match slot {
+                .full.new(let token) => {
+                    take(token)
+                    return token.id
+                }
+                .empty.new(_) => {
+                    return 0
+                }
+            }
+        }
+        ";
+    assert_eq!(
+        check_top(&format!("{TOKENS}{src}")),
+        Err(vec![borrowed("token", Borrowed::Part)])
+    );
+    assert_eq!(
+        messages_top(&format!("{TOKENS}{src}")),
+        ["cannot consume `token` because it's part of a borrowed value"]
+    );
+    // Top-level values can be used in any order, so they're only borrowed.
+    let src = "
+        let shared = Token.new()
+        let id = shared.id
+        let taken = shared
+        ";
+    assert_eq!(
+        check_top(&format!("{TOKENS}{src}")),
+        Err(vec![borrowed("shared", Borrowed::TopLevel)])
+    );
+    assert_eq!(
+        messages_top(&format!("{TOKENS}{src}")),
+        ["cannot consume the top-level value `shared`, since top-level values are only borrowed"]
+    );
+}
+
+#[test]
+fn consuming_part_of_a_value_consumes_all_of_it() {
+    let src = "
+        group Pair {
+            left: Token
+            right: Token
+        }
+
+        impl Pair {
+            static fn new() -> Self {
+                return Self { left: Token.new(), right: Token.new() }
+            }
+        }
+
+        fn body() {
+            let pair = Pair.new()
+            // Reading a field that isn't unique only borrows it.
+            let id = pair.left.id + pair.right.id
+            let left = pair.left
+            let right = pair.right
+        }
+        ";
+    assert_eq!(
+        check_top(&format!("{TOKENS}{src}")),
+        Err(vec![used_after_consumed(
+            "pair",
+            "`let left`",
+            Consumption::Always
+        )])
+    );
+}
+
+#[test]
+fn patterns_consume_what_they_bind_when_they_match() {
+    let pattern = "the pattern `.full.new(let token)`";
+    // Each arm of a `match` consumes what its own pattern binds.
+    let src = "
+        let slot = Slot.full.new(Token.new())
+        match slot {
+            .full.new(let token) => {
+                take(token)
+            }
+            .empty.new(_) => {}
+        }
+        let again = slot
+        ";
+    assert_eq!(
+        check_tokens(src),
+        Err(vec![used_after_consumed(
+            "slot",
+            pattern,
+            Consumption::Sometimes
+        )])
+    );
+    // Patterns that bind nothing unique only borrow it.
+    let src = "
+        let slot = Slot.full.new(Token.new())
+        match slot {
+            .full.new(_) => {}
+            .empty.new(_) => {}
+        }
+        if slot => .full.new(_) {}
+        let again = slot
+        ";
+    assert_eq!(check_tokens(src), Ok(()));
+    // An `if`'s pattern only matched in its first block.
+    let src = "
+        let slot = Slot.full.new(Token.new())
+        if slot => .full.new(let token) {
+            take(token)
+        } else {
+            let fine = slot
+        }
+        ";
+    assert_eq!(check_tokens(src), Ok(()));
+    // A `require`'s pattern matched after it.
+    let src = "
+        let slot = Slot.full.new(Token.new())
+        require slot => .full.new(let token) else {
+            let fine = slot
+            return
+        }
+        take(token)
+        let again = slot
+        ";
+    assert_eq!(
+        check_tokens(src),
+        Err(vec![used_after_consumed(
+            "slot",
+            pattern,
+            Consumption::Always
+        )])
+    );
+    let src = "
+        let pair = (left: Token.new(), right: 1)
+        (left: let token, right: _) = pair
+        let again = pair.right
+        ";
+    assert_eq!(
+        check_tokens(src),
+        Err(vec![used_after_consumed(
+            "pair",
+            "the pattern `(left: let token, right: _)`",
+            Consumption::Always
+        )])
+    );
+}
+
+#[test]
+fn values_consumed_on_some_paths_might_have_been_consumed() {
+    let src = "
+        let a = Token.new()
+        let ready = true
+        if ready {
+            take(a)
+        }
+        let again = a
+        ";
+    assert_eq!(
+        check_tokens(src),
+        Err(vec![used_after_consumed(
+            "a",
+            "`take`",
+            Consumption::Sometimes
+        )])
+    );
+    assert_eq!(pointed_at_tokens(src), ["a"]);
+    assert_eq!(
+        check_top(&format!("{TOKENS}\nfn body() {{\n{src}\n}}"))
+            .unwrap_err()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["cannot use `a` because it might have been consumed by `take`"]
+    );
+    // Paths that never finish don't reach the code after them, and a `var`
+    // can be used again once it's given a new value on every path.
+    let src = "
+        var a = Token.new()
+        let ready = true
+        if ready {
+            take(a)
+            return
+        }
+        let b = a
+        if ready {
+            a = Token.new()
+        } else {
+            a = Token.new()
+        }
+        if ready {
+            take(a)
+        } else {
+            a.spend()
+        }
+        a = Token.new()
+        let c = a
+        ";
+    assert_eq!(check_tokens(src), Ok(()));
+}
+
+#[test]
+fn loops_cannot_consume_values_from_outside_them_without_replacing_them() {
+    let earlier = |by| Err(vec![used_after_consumed("a", by, Consumption::EarlierRun)]);
+    let src = "
+        let a = Token.new()
+        loop {
+            take(a)
+        }
+        ";
+    assert_eq!(check_tokens(src), earlier("`take`"));
+    assert_eq!(pointed_at_tokens(src), ["a"]);
+    assert_eq!(
+        check_top(&format!("{TOKENS}\nfn body() {{\n{src}\n}}"))
+            .unwrap_err()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["cannot use `a` because it was consumed by `take` in an earlier run of the loop"]
+    );
+    // A run that consumes it can't be followed by another.
+    let src = "
+        let a = Token.new()
+        let ready = true
+        loop {
+            take(a)
+            if ready {
+                break
+            }
+        }
+        ";
+    assert_eq!(check_tokens(src), earlier("`take`"));
+    let src = "
+        let a = Token.new()
+        loop {
+            take(a)
+            continue
+        }
+        ";
+    assert_eq!(check_tokens(src), earlier("`take`"));
+    // An outer loop runs inner loops again.
+    let src = "
+        let a = Token.new()
+        loop {
+            inner: loop {
+                take(a)
+                break inner
+            }
+        }
+        ";
+    assert_eq!(check_tokens(src), earlier("`take`"));
+    // A `var` needs a new value on every path before the loop runs again.
+    let src = "
+        var a = Token.new()
+        let ready = true
+        loop {
+            take(a)
+            if ready {
+                a = Token.new()
+            }
+        }
+        ";
+    assert_eq!(check_tokens(src), earlier("`take`"));
+    // Values declared in the loop, and ones given new values before the
+    // next run or not used again, are fine.
+    let src = "
+        var a = Token.new()
+        let b = Token.new()
+        loop {
+            take(a)
+            a = Token.new()
+            let c = Token.new()
+            take(c)
+        }
+        loop {
+            take(b)
+            break
+        }
+        ";
+    assert_eq!(check_tokens(src), Ok(()));
+    // A `break` before a value is given a new value can leave the loop
+    // after a run that consumed it, even when it leaves a loop around it.
+    let src = "
+        var a = Token.new()
+        let ready = true
+        loop {
+            require ready else {
+                break
+            }
+            a = Token.new()
+            take(a)
+        }
+        let again = a
+        ";
+    assert_eq!(check_tokens(src), earlier("`take`"));
+    let src = "
+        var a = Token.new()
+        let ready = true
+        outer: loop {
+            inner: loop {
+                require ready else {
+                    break outer
+                }
+                a = Token.new()
+                take(a)
+            }
+        }
+        let again = a
+        ";
+    assert_eq!(check_tokens(src), earlier("`take`"));
+    // And so can a `continue` that starts a loop around it again.
+    let src = "
+        var a = Token.new()
+        let ready = true
+        outer: loop {
+            let b = a
+            a = Token.new()
+            inner: loop {
+                require ready else {
+                    continue outer
+                }
+                a = Token.new()
+                take(a)
+            }
+        }
+        ";
+    assert_eq!(check_tokens(src), earlier("`take`"));
+}
+
+#[test]
+fn consuming_fns_consume_their_receiver_after_their_arguments() {
+    assert_eq!(
+        check_body("let a = List<Int>.new()\nlet b = a.append(a.count())"),
+        Ok(())
+    );
+    // The receiver must still be there when it's called.
+    let src = "
+        let a = List<Int>.new()
+        let b = a.append(a.append(1).count())
+        ";
+    assert_eq!(
+        check_body(src),
+        Err(vec![used_after_consumed(
+            "a",
+            "`List<Int>.append`",
+            Consumption::Always
+        )])
+    );
+    assert_eq!(pointed_at_body(src), ["a"]);
+    // Other values are consumed as soon as they're evaluated.
+    let src = "
+        fn both(_ token: consuming Token, and id: Int) {}
+
+        fn body() {
+            let a = Token.new()
+            both(a, and: a.id)
+        }
+        ";
+    assert_eq!(
+        check_top(&format!("{TOKENS}{src}")),
+        Err(vec![used_after_consumed(
+            "a",
+            "`both`",
+            Consumption::Always
+        )])
+    );
+}
+
+#[test]
+fn trying_overloads_consumes_nothing() {
+    let src = "
+        group Bank {
+            total: Int
+        }
+
+        impl Bank {
+            static fn new() -> Self {
+                return Self { total: 0 }
+            }
+
+            fn deposit(_ token: consuming Token) -> Int {
+                return token.id
+            }
+
+            fn deposit(_ amount: Int) -> Int {
+                return amount
+            }
+        }
+
+        fn body() {
+            let bank = Bank.new()
+            let a = Token.new()
+            let id = bank.deposit(a)
+            let again = a
+        }
+        ";
+    assert_eq!(
+        check_top(&format!("{TOKENS}{src}")),
+        Err(vec![used_after_consumed(
+            "a",
+            "`Bank.deposit`",
+            Consumption::Always
+        )])
+    );
+}
+
+#[test]
+fn unique_types_cannot_be_generic_arguments() {
+    assert_eq!(
+        messages("let lists = List<List<Int>>.new()"),
+        [
+            "a unique type can't be a generic argument, but the `Element` of `List<List<Int>>` is \
+          `List<Int>`"
+        ]
+    );
+    assert_eq!(
+        pointed_at_body("let lists = List<List<Int>>.new()"),
+        ["List"]
+    );
+    // Arguments that are worked out count too, and so do types holding a
+    // unique type, even when they're declared after they're used.
+    assert_eq!(
+        messages("let some = Option.some.new(List<Int>.new())"),
+        [
+            "a unique type can't be a generic argument, but the `Value` of `Option<List<Int>>` is \
+          `List<Int>`"
+        ]
+    );
+    let src = "
+        group Early {
+            lists: Option<Later>
+        }
+
+        group Later {
+            numbers: List<Int>
+        }
+        ";
+    assert_eq!(
+        pointed_at_top(src),
+        ["Option"],
+        "`Later` holds a `List`, so it's unique"
+    );
+    // The type is still made, so where it's used isn't reported too.
+    assert_eq!(
+        messages("let none: Option<List<Int>> = .none.new()"),
+        [
+            "a unique type can't be a generic argument, but the `Value` of `Option<List<Int>>` is \
+          `List<Int>`"
+        ]
+    );
+    // A function that takes or returns one can't be used as a value, since
+    // it's an `Fn`.
+    assert_eq!(pointed_at_tokens("let make = Token.new"), ["Token.new"]);
+    // A choice can still hold one.
+    assert_eq!(
+        check_tokens("let slot = Slot.full.new(Token.new())\nlet empty = Slot.empty.new()"),
+        Ok(())
+    );
+}
+
+#[test]
+fn trait_fns_must_consume_what_their_trait_declares() {
+    let src = "
+        trait Spend {
+            consuming fn spend(_ other: consuming Token)
+        }
+
+        unique group Coin {
+            value: Int
+        }
+
+        impl Coin with Spend {
+            fn spend(_ other: consuming Token) {}
+        }
+
+        unique group Note {
+            value: Int
+        }
+
+        impl Note with Spend {
+            consuming fn spend(_ other: Token) {}
+        }
+
+        unique group Purse {
+            value: Int
+        }
+
+        impl Purse with Spend {
+            consuming fn spend(_ other: consuming Token) {}
+        }
+        ";
+    let mismatch = CheckError::TraitFnMismatch {
+        trait_name: "Spend".to_string(),
+        expected: "consuming fn spend(_ other: consuming Token)".to_string(),
+    };
+    assert_eq!(
+        check_top(&format!("{TOKENS}{src}")),
+        Err(vec![mismatch.clone(), mismatch])
+    );
+}
+
+#[test]
+fn calls_cannot_consume_what_they_borrow() {
+    let lent = |name: &str| Err(vec![CheckError::ConsumedWhileLent(name.to_string())]);
+    let src = |body: &str| {
+        format!(
+            "
+            {TOKENS}
+            fn both(_ token: Token, and other: consuming Token) {{}}
+
+            fn give(_ token: consuming Token) -> Token {{
+                return token
+            }}
+
+            impl Token {{
+                fn absorb(_ other: consuming Token) {{}}
+
+                consuming fn peek(at other: Token) {{}}
+            }}
+
+            // A unique type can give a trait's alias its own type.
+            impl Token with Equal {{
+                fn isEqual(to rhs: Token) -> Bool {{
+                    return self.id == rhs.id
+                }}
+            }}
+
+            fn body() {{
+                let a = Token.new()
+                {body}
+            }}
+            "
+        )
+    };
+    // The call would be given a borrowed value that it had also consumed.
+    assert_eq!(check_top(&src("both(a, and: a)")), lent("a"));
+    assert_eq!(pointed_at_top(&src("both(a, and: a)")), ["a"]);
+    assert_eq!(
+        messages_top(&src("both(a, and: a)")),
+        ["cannot consume `a` because the call it's in also borrows it"]
+    );
+    assert_eq!(check_top(&src("both(a, and: give(a))")), lent("a"));
+    assert_eq!(check_top(&src("a.absorb(a)")), lent("a"));
+    assert_eq!(check_top(&src("a.peek(at: a)")), lent("a"));
+    assert_eq!(check_top(&src("let same = a == give(a)")), lent("a"));
+    // Once a call is made, it no longer borrows anything.
+    let src = src("
+        let other = Token.new()
+        both(a, and: give(other))
+        let same = a == a
+        a.peek(at: Token.new())
+    ");
+    assert_eq!(check_top(&src), Ok(()));
+
+    // A value called with `Call` is borrowed by its `call`.
+    let src = "
+        unique group Machine {
+            id: Int
+        }
+
+        impl Machine {
+            static fn new() -> Self {
+                return Self { id: 1 }
+            }
+        }
+
+        impl Machine with Call {
+            alias Input = (machine: Machine)
+
+            fn call(input: Input) -> Int {
+                return 1
+            }
+        }
+
+        fn body() {
+            let machine = Machine.new()
+            let id = machine(machine: machine)
+        }
+        ";
+    assert_eq!(check_top(src), lent("machine"));
+}
+
+#[test]
+fn generic_primitives_treat_their_parameters_as_unique() {
+    // They can be given unique types, so their `impl`s can't copy values
+    // of their parameters' types.
+    let src = "
+        impl ChoiceOption {
+            fn copy(_ value: Self.Value) -> Self.Value {
+                return value
+            }
+        }
+
+        impl ChoiceTag {
+            static fn twice(_ value: consuming Self.Base) -> (first: Self.Base, second: Self.Base) {
+                return (first: value, second: value)
+            }
+        }
+        ";
+    assert_eq!(
+        check_top(src),
+        Err(vec![
+            CheckError::ConsumedBorrowed {
+                name: "value".to_string(),
+                borrowed: Borrowed::Parameter,
+            },
+            used_after_consumed("value", "building a tuple", Consumption::Always),
+        ])
+    );
+}
+
+#[test]
+fn types_that_are_not_unique_cannot_give_aliases_unique_types() {
+    // Generic code constrained to `Maker` could copy a `Factory`'s `Item`s,
+    // but a unique type can't be a generic argument, so a `Hoard` is fine.
+    let src = "
+        trait Maker {
+            alias Item
+
+            fn make() -> Item
+        }
+
+        group Factory {
+            size: Int
+        }
+
+        impl Factory with Maker {
+            alias Item = List<Int>
+
+            fn make() -> List<Int> {
+                return List<Int>.new()
+            }
+        }
+
+        group Workshop {
+            size: Int
+        }
+
+        impl Workshop with Maker {
+            fn make() -> List<Int> {
+                return List<Int>.new()
+            }
+        }
+
+        unique group Hoard {
+            size: Int
+        }
+
+        impl Hoard with Maker {
+            alias Item = List<Int>
+
+            fn make() -> List<Int> {
+                return List<Int>.new()
+            }
+        }
+        ";
+    assert_eq!(pointed_at_top(src), ["alias Item = List<Int>", "Maker"]);
+    assert_eq!(
+        messages_top(src),
+        [
+            "an `impl` of `Factory`, which isn't unique, can't give `Item` the unique type \
+             `List<Int>`",
+            "an `impl` of `Workshop`, which isn't unique, can't give `Item` the unique type \
+             `List<Int>`",
+        ]
     );
 }

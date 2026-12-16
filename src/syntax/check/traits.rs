@@ -22,7 +22,11 @@ use super::*;
 /// Bool`, for messages.
 pub(super) fn signature_text(function: &Function) -> String {
     let params: Vec<_> = function.params.iter().map(ToString::to_string).collect();
-    let static_ = if function.is_static { "static " } else { "" };
+    let static_ = match (function.is_static, function.is_consuming) {
+        (true, _) => "static ",
+        (false, true) => "consuming ",
+        (false, false) => "",
+    };
     let returns = if function.ret.is_unit() {
         String::new()
     } else {
@@ -94,13 +98,7 @@ impl<'a> Checker<'a> {
             for function in functions {
                 let name = format!("{type_name}.{}", function.name);
                 let full_name = checker.full_name(&name);
-                let index = checker.declare_method(
-                    owner.as_ref(),
-                    (&function.name, &function.params, &function.ret),
-                    function.span,
-                    function.is_static,
-                    full_name,
-                );
+                let index = checker.declare_method(owner.as_ref(), function, full_name);
                 indexes.push(index);
                 let kind = if function.is_static {
                     FnKind::Static(self_ty.clone())
@@ -125,9 +123,12 @@ impl<'a> Checker<'a> {
                 pending.push((checker.cx.file, body));
             }
         });
-        if let Some((with, (trait_index, aliases))) = with.zip(trait_index.zip(impl_aliases)) {
+        if let Some((with, (trait_index, alias_types))) = with.zip(trait_index.zip(impl_aliases)) {
             let implemented: Vec<_> = functions.iter().zip(&indexes).collect();
-            self.infer_impl_aliases(ty, with, trait_index, aliases, &implemented);
+            self.infer_impl_aliases(ty, with, trait_index, alias_types, &implemented);
+            if let Some(self_ty) = &self_ty {
+                self.check_alias_copyable(self_ty, with, aliases, alias_types);
+            }
         }
         let mut implemented: HashMap<_, _> = functions
             .iter()
@@ -429,6 +430,44 @@ impl<'a> Checker<'a> {
         }
         Some(index)
     }
+    /// Checks that `impl self_ty with trait_name` gives no alias a unique
+    /// type, at `alias_types` in `impl_aliases`, unless `self_ty` is unique.
+    /// Generic code constrained to the trait uses its aliases as types it
+    /// can copy, and only a type that isn't unique can be a generic
+    /// argument. A given alias is reported where it's written in `aliases`,
+    /// and an inferred one at the trait's name.
+    fn check_alias_copyable(
+        &mut self,
+        self_ty: &Type,
+        trait_name: &Name,
+        aliases: &[ast::Alias],
+        alias_types: usize,
+    ) {
+        if self.is_unique(self_ty) {
+            return;
+        }
+        let mut found: Vec<_> = self.impl_aliases[alias_types]
+            .iter()
+            .filter_map(|(&alias, ty)| match ty {
+                ImplAliasType::Known(Some(ty)) if self.is_unique(ty) => Some((alias, ty.clone())),
+                _ => None,
+            })
+            .collect();
+        // Sorted so that errors are always found in the same order.
+        found.sort_by_key(|(alias, _)| *alias);
+        for (alias, found) in found {
+            let span = aliases
+                .iter()
+                .find(|written| written.name == alias)
+                .map_or(trait_name.span, |written| written.span);
+            let error = CheckError::UniqueAlias {
+                ty: self_ty.clone(),
+                alias: alias.to_string(),
+                found,
+            };
+            self.error(span, error);
+        }
+    }
     /// Infers the types of the aliases of `impl ty with trait_name` that it
     /// doesn't give, at `aliases` in `impl_aliases`, from `functions`, each
     /// with its index into `functions`, as a generic type's arguments are
@@ -579,13 +618,7 @@ impl<'a> Checker<'a> {
             // the `impl`.
             let index = self.at_top_level(trait_file, None, |checker| {
                 checker.in_impl(self_ty.cloned(), (aliases, constraints), |checker| {
-                    checker.declare_method(
-                        owner,
-                        (&declared.name, &declared.params, &declared.ret),
-                        declared.span,
-                        declared.is_static,
-                        full_name,
-                    )
+                    checker.declare_method(owner, declared, full_name)
                 })
             });
             implemented.insert(&declared.name, index);
@@ -718,7 +751,10 @@ impl<'a> Checker<'a> {
             let declared = &trait_.functions[position];
             let (params, returns) = &trait_.signatures[position];
             let signature = self.functions[implemented].clone();
+            // Whether it consumes its receiver and arguments is part of what
+            // callers rely on, like its types.
             let same = function.is_static == declared.is_static
+                && function.is_consuming == declared.is_consuming
                 && signature.params.len() == params.len()
                 && signature
                     .params
@@ -726,7 +762,9 @@ impl<'a> Checker<'a> {
                     .zip(&declared.params)
                     .zip(params)
                     .all(|((found, declared), expected)| {
-                        found.label == declared.label && matches(self, &found.ty, expected)
+                        found.label == declared.label
+                            && found.consuming == declared.is_consuming
+                            && matches(self, &found.ty, expected)
                     })
                 && matches(self, &signature.returns, returns);
             if !same {

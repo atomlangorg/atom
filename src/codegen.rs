@@ -1772,12 +1772,12 @@ mod tests {
                 }
 
                 fn repeated(times count: Int) -> List<Self.Value> {
-                    let values = List<Self.Value>.new()
+                    var values = List<Self.Value>.new()
                     fill: loop {
                         if values.count() == count {
                             break fill
                         }
-                        values.append(self.value)
+                        values = values.append(self.value)
                     }
                     return values
                 }
@@ -5310,11 +5310,11 @@ mod tests {
             }
 
             // Appends ten times each number from `start` up to `end`.
-            fn fill(_ numbers: List<Int>, from start: Int, to end: Int) {
+            fn fill(_ numbers: consuming List<Int>, from start: Int, to end: Int) -> List<Int> {
                 if start < end {
-                    numbers.append(start * 10)
-                    fill(numbers, from: start + 1, to: end)
+                    return fill(numbers.append(start * 10), from: start + 1, to: end)
                 }
+                return numbers
             }
 
             // Whether each element from `index` on is ten times its index.
@@ -5329,10 +5329,10 @@ mod tests {
             }
 
             fn main() -> Int {
-                let numbers = List<Int>.new()
-                let a = bit(numbers.isEmpty() & numbers.count() == 0, at: 1)
+                let empty = List<Int>.new()
+                let a = bit(empty.isEmpty() & empty.count() == 0, at: 1)
                 // Enough to run out of room several times.
-                fill(numbers, from: 0, to: 50)
+                let numbers = fill(empty, from: 0, to: 50)
                 let b = bit(numbers.count() == 50 & !numbers.isEmpty(), at: 2)
                 let c = bit(holdsTens(numbers, from: 0), at: 4)
                 let d = bit(numbers.first().unwrap() == 0 & numbers.last().unwrap() == 490, at: 8)
@@ -5367,17 +5367,18 @@ mod tests {
         let src = "
             fn main() -> Int {
                 let digits = List<Int>.new()
-                let a = digits.insert(2, at: 0)
-                let b = digits.insert(5, at: 1)
-                let c = digits.insert(1, at: 0)
-                let d = digits.insert(4, at: 2)
+                (list: let one, inserted: let a) = digits.insert(2, at: 0)
+                (list: let two, inserted: let b) = one.insert(5, at: 1)
+                (list: let three, inserted: let c) = two.insert(1, at: 0)
+                (list: let four, inserted: let d) = three.insert(4, at: 2)
                 // It's full, so this needs more room.
-                let e = digits.insert(3, at: 2)
-                let f = digits.insert(6, at: 5)
-                let outside = digits.insert(9, at: 7) | digits.insert(9, at: -1)
-                let total = number(from: digits)
-                digits.deallocate()
-                if a & b & c & d & e & f & !outside {
+                (list: let five, inserted: let e) = four.insert(3, at: 2)
+                (list: let six, inserted: let f) = five.insert(6, at: 5)
+                (list: let past, inserted: let afterEnd) = six.insert(9, at: 7)
+                (list: let all, inserted: let beforeStart) = past.insert(9, at: -1)
+                let total = number(from: all)
+                all.deallocate()
+                if a & b & c & d & e & f & !afterEnd & !beforeStart {
                     return total
                 }
                 return 0
@@ -5390,23 +5391,23 @@ mod tests {
     fn lists_remove_elements_at_any_index_before_their_count() {
         let src = "
             fn main() -> Int {
-                let digits = List<Int>.new()
-                digits.append(1)
-                digits.append(2)
-                digits.append(3)
-                digits.append(4)
-                digits.append(5)
-                digits.append(6)
-                let a = digits.remove(at: 0) == Option<Int>.some.new(1)
-                let b = digits.remove(at: 2) == Option<Int>.some.new(4)
-                let c = digits.remove(at: 3) == Option<Int>.some.new(6)
+                let digits = List<Int>.new().append(1).append(2).append(3).append(4).append(5)
+                (list: let first, removed: let one) = digits.append(6).remove(at: 0)
+                (list: let second, removed: let four) = first.remove(at: 2)
+                (list: let third, removed: let six) = second.remove(at: 3)
+                (list: let fourth, removed: let afterEnd) = third.remove(at: 3)
+                (list: let fifth, removed: let beforeStart) = fourth.remove(at: -1)
+                (list: let rest, removed: let five) = fifth.removeLast()
+                (list: let empty, removed: let nothing) = List<Int>.new().removeLast()
                 let none = Option<Int>.none.new()
-                let d = digits.remove(at: 3) == none & digits.remove(at: -1) == none
-                let e = digits.removeLast() == Option<Int>.some.new(5)
-                let empty = List<Int>.new()
-                let f = empty.removeLast() == none & empty.first() == none & empty.last() == none
-                let total = number(from: digits)
-                digits.deallocate()
+                let a = one == Option<Int>.some.new(1)
+                let b = four == Option<Int>.some.new(4)
+                let c = six == Option<Int>.some.new(6)
+                let d = afterEnd == none & beforeStart == none
+                let e = five == Option<Int>.some.new(5)
+                let f = nothing == none & empty.first() == none & empty.last() == none
+                let total = number(from: rest)
+                rest.deallocate()
                 empty.deallocate()
                 if a & b & c & d & e & f {
                     return total
@@ -5421,20 +5422,19 @@ mod tests {
     fn lists_replace_elements_and_remove_them_all() {
         let src = "
             fn main() -> Int {
-                let digits = List<Int>.new()
-                digits.append(1)
-                digits.append(2)
-                digits.append(3)
+                let digits = List<Int>.new().append(1).append(2).append(3)
                 let none = Option<Int>.none.new()
-                let a = digits.replace(at: 1, with: 7) == Option<Int>.some.new(2)
-                let b = digits.replace(at: 3, with: 9) == none & digits.replace(at: -1, with: 9) == none
-                let before = number(from: digits)
-                digits.removeAll()
-                let c = digits.isEmpty() & digits.first() == none
-                digits.append(4)
-                digits.append(5)
-                let after = number(from: digits)
-                digits.deallocate()
+                (list: let changed, replaced: let two) = digits.replace(at: 1, with: 7)
+                (list: let same, replaced: let afterEnd) = changed.replace(at: 3, with: 9)
+                (list: let unchanged, replaced: let beforeStart) = same.replace(at: -1, with: 9)
+                let a = two == Option<Int>.some.new(2)
+                let b = afterEnd == none & beforeStart == none
+                let before = number(from: unchanged)
+                let emptied = unchanged.removeAll()
+                let c = emptied.isEmpty() & emptied.first() == none
+                let refilled = emptied.append(4).append(5)
+                let after = number(from: refilled)
+                refilled.deallocate()
                 if a & b & c {
                     return before * 100 + after
                 }
@@ -5445,23 +5445,21 @@ mod tests {
     }
 
     #[test]
-    fn copies_of_a_list_are_the_same_list() {
+    fn cloned_lists_have_elements_of_their_own() {
         let src = "
             fn main() -> Int {
-                let digits = List<Int>.new()
-                let same = digits
-                same.append(1)
-                digits.append(2)
-                // Enough to need more room, which both see.
-                same.append(3)
-                same.append(4)
-                same.append(5)
-                let total = number(from: digits)
-                digits.deallocate()
+                let digits = List<Int>.new().append(1).append(2)
+                let copy = digits.clone()
+                // Enough to need more room, which only the original gets.
+                let longer = digits.append(3).append(4).append(5)
+                (list: let changed, replaced: _) = copy.replace(at: 0, with: 9)
+                let total = number(from: longer) * 100 + number(from: changed)
+                longer.deallocate()
+                changed.deallocate()
                 return total
             }
             ";
-        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 12345);
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 1234592);
     }
 
     #[test]
@@ -5476,33 +5474,26 @@ mod tests {
             }
 
             fn main() -> Int {
-                let bytes = List<IntU8>.new()
-                bytes.append(1)
-                bytes.append(2)
-                bytes.append(3)
-                bytes.insert(9, at: 1)
-                let removed = bytes.remove(at: 0)
+                let bytes = List<IntU8>.new().append(1).append(2).append(3).insert(9, at: 1).list
+                (list: let fewerBytes, removed: let removed) = bytes.remove(at: 0)
 
-                let pairs = List<(small: IntU8, wide: IntS64)>.new()
-                pairs.append((small: 1, wide: -1))
-                pairs.append((small: 3, wide: -3))
-                pairs.insert((small: 2, wide: -2), at: 1)
-                let middle = pairs.remove(at: 1).unwrap()
-                let last = pairs.last().unwrap()
+                let pairs = List<(small: IntU8, wide: IntS64)>.new().append((small: 1, wide: -1))
+                let three = pairs.append((small: 3, wide: -3)).insert((small: 2, wide: -2), at: 1)
+                (list: let fewerPairs, removed: let removedPair) = three.list.remove(at: 1)
+                let middle = removedPair.unwrap()
+                let last = fewerPairs.last().unwrap()
 
-                let units = List<Unit>.new()
-                units.append(())
-                units.append(())
-                units.removeLast()
+                let units = List<Unit>.new().append(()).append(())
+                (list: let unit, removed: _) = units.removeLast()
 
-                let a = bit(removed == Option<IntU8>.some.new(1) & bytes.count() == 3, at: 1)
-                let b = bit(bytes.first().unwrap() == 9 & bytes.last().unwrap() == 3, at: 2)
+                let a = bit(removed == Option<IntU8>.some.new(1) & fewerBytes.count() == 3, at: 1)
+                let b = bit(fewerBytes.first().unwrap() == 9 & fewerBytes.last().unwrap() == 3, at: 2)
                 let c = bit(middle.small == 2 & middle.wide == -2, at: 4)
-                let d = bit(last.small == 3 & last.wide == -3 & pairs.count() == 2, at: 8)
-                let e = bit(units.count() == 1, at: 16)
-                bytes.deallocate()
-                pairs.deallocate()
-                units.deallocate()
+                let d = bit(last.small == 3 & last.wide == -3 & fewerPairs.count() == 2, at: 8)
+                let e = bit(unit.count() == 1, at: 16)
+                fewerBytes.deallocate()
+                fewerPairs.deallocate()
+                unit.deallocate()
                 return a + b + c + d + e
             }
             ";
@@ -5513,9 +5504,7 @@ mod tests {
     fn executables_use_lists() {
         let src = "
             fn main() -> Int {
-                let numbers = List<Int>.new()
-                numbers.append(40)
-                numbers.insert(2, at: 0)
+                let numbers = List<Int>.new().append(40).insert(2, at: 0).list
                 let total = numbers.first().unwrap() + numbers.last().unwrap()
                 numbers.deallocate()
                 return total

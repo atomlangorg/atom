@@ -123,6 +123,14 @@ pub enum Token<'src> {
     Trait,
     #[token("static")]
     Static,
+    /// Before `fn`, a method that consumes the value it's called on, and
+    /// before a parameter's type, a parameter that consumes its argument.
+    #[token("consuming")]
+    Consuming,
+    /// Before `group` or `choice`, a type whose values can't be copied, only
+    /// consumed.
+    #[token("unique")]
+    Unique,
     /// The value a method was called on, inside an `impl`.
     #[token("self")]
     SelfValue,
@@ -279,6 +287,8 @@ impl fmt::Display for Token<'_> {
             Self::Impl => write!(f, "impl"),
             Self::Trait => write!(f, "trait"),
             Self::Static => write!(f, "static"),
+            Self::Consuming => write!(f, "consuming"),
+            Self::Unique => write!(f, "unique"),
             Self::SelfValue => write!(f, "self"),
             Self::SelfType => write!(f, "Self"),
             Self::Ident(name) | Self::Path(name) => write!(f, "{name}"),
@@ -671,6 +681,21 @@ mod tests {
                 Token::RBrace,
                 Token::Ident("implement"),
                 Token::Ident("selfish"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_consuming_and_unique() {
+        assert_eq!(
+            lex("unique group consuming fn consumingly uniquely"),
+            vec![
+                Token::Unique,
+                Token::Group,
+                Token::Consuming,
+                Token::Fn,
+                Token::Ident("consumingly"),
+                Token::Ident("uniquely"),
             ]
         );
     }

@@ -198,12 +198,17 @@ pub struct TupleElement {
     pub label: Option<String>,
     pub name: Option<String>,
     pub ty: TypeName,
+    /// Whether it's a parameter written `x: consuming Type`, which consumes
+    /// its argument, rather than borrowing it. Only a function's parameters
+    /// can be.
+    pub is_consuming: bool,
     pub span: Span,
 }
 
 impl fmt::Display for TupleElement {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let ty = &self.ty;
+        let consuming = if self.is_consuming { "consuming " } else { "" };
+        let ty = format!("{consuming}{}", self.ty);
         match (&self.label, &self.name) {
             (Some(label), Some(name)) if label == name => write!(f, "{name}: {ty}"),
             (Some(label), Some(name)) => write!(f, "{label} {name}: {ty}"),
@@ -530,7 +535,15 @@ pub enum StmtKind {
     /// where Input == some Tuple { ... }`, so that it can only be made with
     /// arguments that meet its constraints. In its fields and every `impl` of
     /// it, the parameters they constrain implement their traits.
+    ///
+    /// `unique group Name { ... }` declares a unique type, whose values can't
+    /// be copied, only consumed, as `is_unique` says.
     Group {
+        /// Whether it's a `unique group`. A value of a unique type is
+        /// consumed by anything that takes it, such as `let`, `return` or a
+        /// `consuming fn`, after which it can't be used, so there's only
+        /// ever one of it. Types holding one are unique too.
+        is_unique: bool,
         name: String,
         /// The names of its generic parameters, if it's generic.
         params: Vec<String>,
@@ -555,8 +568,11 @@ pub enum StmtKind {
     },
     /// `choice Name { option: Type ... }`: a value that's exactly one of its
     /// options, each holding a value of its own type. Like a group, it can be
-    /// generic, as in `choice Optional<T> { ... }`, and have a `where`.
+    /// generic, as in `choice Optional<T> { ... }`, have a `where`, and be
+    /// unique, as in `unique choice Name { ... }`.
     Choice {
+        /// Whether it's a `unique choice`, as a group's `is_unique` says.
+        is_unique: bool,
         name: String,
         /// The names of its generic parameters, if it's generic.
         params: Vec<String>,
@@ -580,13 +596,17 @@ pub enum StmtKind {
 }
 
 /// `fn name(label param: Type, ...) -> Type { ... }`. In an `impl` or a
-/// `trait`, it can be a `static fn`, and in the standard library, it can be
-/// a `primitive fn`, which has no body.
+/// `trait`, it can be a `static fn` or a `consuming fn`, and in the standard
+/// library, it can be a `primitive fn`, which has no body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     /// Whether it's a `static fn`, which is called on the type itself, as in
     /// `Int.zero()`, rather than a method, which is called on a value.
     pub is_static: bool,
+    /// Whether it's a `consuming fn`, a method that consumes the value it's
+    /// called on, so a value of a unique type can't be used afterwards. Other
+    /// methods borrow it, so they can't consume it themselves.
+    pub is_consuming: bool,
     pub name: String,
     pub params: Vec<TupleElement>,
     /// The return type. `fn f()` is the same as `fn f() -> Unit`,

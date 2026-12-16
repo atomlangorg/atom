@@ -376,6 +376,57 @@ pub enum CheckError {
         trait_name: String,
         expected: String,
     },
+    /// A value of a unique type was used after `by` consumed it, which says
+    /// what did, such as `` `List<Int>.append` ``.
+    UsedAfterConsumed {
+        name: String,
+        by: String,
+        when: Consumption,
+    },
+    /// A value of a unique type was consumed where it's only borrowed.
+    ConsumedBorrowed { name: String, borrowed: Borrowed },
+    /// A value of a unique type was consumed while a call it's part of
+    /// borrows it, so the call would get a value that no longer exists.
+    ConsumedWhileLent(String),
+    /// An `impl` of `ty`, which isn't unique, gave a trait's `alias` the
+    /// unique type `found`, which generic code using `ty` could copy.
+    UniqueAlias {
+        ty: Type,
+        alias: String,
+        found: Type,
+    },
+    /// A generic type that isn't a primitive was given a unique type as its
+    /// `param`, which its generic code could copy.
+    UniqueGenericArgument {
+        ty: String,
+        param: String,
+        arg: Type,
+    },
+}
+
+/// Which paths to where a value is used consumed it first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consumption {
+    /// Every path, so it's never usable there.
+    Always,
+    /// Only some, such as only one block of an `if`.
+    Sometimes,
+    /// A path through an earlier run of the loop it's used in.
+    EarlierRun,
+}
+
+/// Why a value is borrowed, so it can't be consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Borrowed {
+    /// It's a parameter that isn't `consuming`, so the caller still has it.
+    Parameter,
+    /// It's `self` in a method that isn't a `consuming fn`.
+    SelfValue,
+    /// It's bound by a pattern from part of a borrowed value.
+    Part,
+    /// It's a top-level value, which other top-level values can use in any
+    /// order.
+    TopLevel,
 }
 
 /// What kind of member of a type something is.
@@ -891,6 +942,55 @@ impl fmt::Display for CheckError {
             } => write!(
                 f,
                 "operator `{op}` expects a type that implements `{trait_name}`, found `{found}`"
+            ),
+            Self::UsedAfterConsumed { name, by, when } => match when {
+                Consumption::Always => {
+                    write!(f, "cannot use `{name}` because it was consumed by {by}")
+                }
+                Consumption::Sometimes => write!(
+                    f,
+                    "cannot use `{name}` because it might have been consumed by {by}"
+                ),
+                Consumption::EarlierRun => write!(
+                    f,
+                    "cannot use `{name}` because it was consumed by {by} in an earlier run of \
+                     the loop"
+                ),
+            },
+            Self::ConsumedBorrowed { name, borrowed } => match borrowed {
+                Borrowed::Parameter => write!(
+                    f,
+                    "cannot consume `{name}` because it's a parameter, which is borrowed \
+                     unless it's declared `consuming`"
+                ),
+                Borrowed::SelfValue => write!(
+                    f,
+                    "cannot consume `{name}` because it's borrowed in a method that isn't a \
+                     `consuming fn`"
+                ),
+                Borrowed::Part => write!(
+                    f,
+                    "cannot consume `{name}` because it's part of a borrowed value"
+                ),
+                Borrowed::TopLevel => write!(
+                    f,
+                    "cannot consume the top-level value `{name}`, since top-level values are \
+                     only borrowed"
+                ),
+            },
+            Self::ConsumedWhileLent(name) => write!(
+                f,
+                "cannot consume `{name}` because the call it's in also borrows it"
+            ),
+            Self::UniqueAlias { ty, alias, found } => write!(
+                f,
+                "an `impl` of `{ty}`, which isn't unique, can't give `{alias}` the unique type \
+                 `{found}`"
+            ),
+            Self::UniqueGenericArgument { ty, param, arg } => write!(
+                f,
+                "a unique type can't be a generic argument, but the `{param}` of `{ty}` is \
+                 `{arg}`"
             ),
         }
     }

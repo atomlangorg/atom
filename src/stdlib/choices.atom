@@ -35,12 +35,14 @@ impl ChoiceTag with Equal {
 
 // An option of the choice `Base` that holds a `Value`, which is what naming an
 // option refers to, as in `Shape.circle`. `Value` is the type the option is
-// declared with. `new` creates the choice, as in `Shape.circle.new(3)`.
+// declared with. `new` creates the choice, as in `Shape.circle.new(3)`. It's a
+// primitive, which holds no `Base` or `Value` itself, so either can be a
+// unique type.
 primitive ChoiceOption<Base, Value> where Base == some Choice
 
 impl ChoiceOption {
-    // Creates the choice as this option, holding `value`.
-    primitive fn new(_ value: Self.Value) -> Self.Base
+    // Creates the choice as this option, holding `value`, which it consumes.
+    primitive fn new(_ value: consuming Self.Value) -> Self.Base
 
     primitive fn tag() -> ChoiceTag<Self.Base>
 }
