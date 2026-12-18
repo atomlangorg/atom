@@ -26,15 +26,15 @@
 // only freed by `deallocate`, which consumes it.
 //
 // Elements are numbered from 0, so an element's index is from 0 to one less
-// than `count`. Functions given an index outside that range give `none` or
-// `false`, without changing anything, rather than stopping the program.
+// than `count`. Functions given an index past that give `none` or `false`,
+// without changing anything, rather than stopping the program.
 group List<Element> {
     // Where its elements are.
     elements: Pointer<Element>
-    // How many elements it has, which `count` gives.
-    length: Int
+    // How many elements it has.
+    count: IntU
     // How many elements there's room for before it needs reallocating.
-    capacity: Int
+    capacity: IntU
 }
 
 // A copy would share its elements, which would be lost to the other copies
@@ -46,7 +46,7 @@ impl List {
     static fn new() -> Self {
         return Self {
             elements: Pointer<Self.Element>.allocate(count: 0),
-            length: 0,
+            count: 0,
             capacity: 0,
         }
     }
@@ -54,32 +54,26 @@ impl List {
     // A list with the same elements, in memory of its own, so changing
     // either doesn't change the other.
     fn clone() -> Self {
-        let count = IntU.new(self.length).unwrap()
-        let elements = Pointer<Self.Element>.allocate(count: count)
-        self.elements.copy(count: count, to: elements)
+        let elements = Pointer<Self.Element>.allocate(count: self.count)
+        self.elements.copy(count: self.count, to: elements)
         return Self {
             elements: elements,
-            length: self.length,
-            capacity: self.length,
+            count: self.count,
+            capacity: self.count,
         }
-    }
-
-    // How many elements it has.
-    fn count() -> Int {
-        return self.length
     }
 
     // Whether it has no elements.
     fn isEmpty() -> Bool {
-        return self.length == 0
+        return self.count == 0
     }
 
     // The element at `index`, or `none` if there isn't one.
-    fn element(at index: Int) -> Option<Self.Element> {
-        if index < 0 | index >= self.length {
+    fn element(at index: IntU) -> Option<Self.Element> {
+        if index >= self.count {
             return .none.new()
         }
-        return .some.new(self.elements.offset(by: index).read())
+        return .some.new(self.elements.offset(by: IntS.new(index).unwrap()).read())
     }
 
     // The first element, or `none` if it's empty.
@@ -89,20 +83,23 @@ impl List {
 
     // The last element, or `none` if it's empty.
     fn last() -> Option<Self.Element> {
-        return self.element(at: self.length - 1)
+        if self.isEmpty() {
+            return .none.new()
+        }
+        return self.element(at: self.count - 1)
     }
 
     // Replaces the element at `index` with `element`, giving the list along
     // with the element it replaced, or `none`, without changing anything, if
     // there isn't one.
     consuming fn replace(
-        at index: Int,
+        at index: IntU,
         with element: consuming Self.Element,
     ) -> (list: Self, replaced: Option<Self.Element>) {
-        if index < 0 | index >= self.length {
+        if index >= self.count {
             return (list: self, replaced: .none.new())
         }
-        let slot = self.elements.offset(by: index)
+        let slot = self.elements.offset(by: IntS.new(index).unwrap())
         let replaced = slot.read()
         slot.write(element)
         return (list: self, replaced: .some.new(replaced))
@@ -110,39 +107,38 @@ impl List {
 
     // Adds `element` to the end, giving the longer list.
     consuming fn append(_ element: consuming Self.Element) -> Self {
-        return self.insert(element, at: self.length).list
+        return self.insert(element, at: self.count).list
     }
 
     // Adds `element` at `index`, moving the elements from there on along by
     // one, giving the list along with `true`. `index` can also be `count`,
     // which adds it to the end. Gives `false`, without changing anything, if
-    // it's outside that range.
+    // it's past that.
     consuming fn insert(
         _ element: consuming Self.Element,
-        at index: Int,
+        at index: IntU,
     ) -> (list: Self, inserted: Bool) {
-        if index < 0 | index > self.length {
+        if index > self.count {
             return (list: self, inserted: false)
         }
         var elements = self.elements
         var capacity = self.capacity
         // Doubling the room when it's full means adding an element takes the
         // same time on average, however many there are.
-        if self.length == capacity {
+        if self.count == capacity {
             if capacity == 0 {
                 capacity = 4
             } else {
                 capacity = capacity * 2
             }
-            elements = elements.reallocate(count: IntU.new(capacity).unwrap())
+            elements = elements.reallocate(count: capacity)
         }
-        let moved = IntU.new(self.length - index).unwrap()
-        let slot = elements.offset(by: index)
-        slot.copy(count: moved, to: slot.offset(by: 1))
+        let slot = elements.offset(by: IntS.new(index).unwrap())
+        slot.copy(count: self.count - index, to: slot.offset(by: 1))
         slot.write(element)
         let list = Self {
             elements: elements,
-            length: self.length + 1,
+            count: self.count + 1,
             capacity: capacity,
         }
         return (list: list, inserted: true)
@@ -152,18 +148,17 @@ impl List {
     // one, giving the list along with the element, or `none`, without
     // changing anything, if there isn't one.
     consuming fn remove(
-        at index: Int,
+        at index: IntU,
     ) -> (list: Self, removed: Option<Self.Element>) {
-        if index < 0 | index >= self.length {
+        if index >= self.count {
             return (list: self, removed: .none.new())
         }
-        let slot = self.elements.offset(by: index)
+        let slot = self.elements.offset(by: IntS.new(index).unwrap())
         let removed = slot.read()
-        let moved = IntU.new(self.length - index - 1).unwrap()
-        slot.offset(by: 1).copy(count: moved, to: slot)
+        slot.offset(by: 1).copy(count: self.count - index - 1, to: slot)
         let list = Self {
             elements: self.elements,
-            length: self.length - 1,
+            count: self.count - 1,
             capacity: self.capacity,
         }
         return (list: list, removed: .some.new(removed))
@@ -172,7 +167,10 @@ impl List {
     // Removes the last element, giving the list along with it, or `none` if
     // it's empty.
     consuming fn removeLast() -> (list: Self, removed: Option<Self.Element>) {
-        return self.remove(at: self.length - 1)
+        if self.isEmpty() {
+            return (list: self, removed: .none.new())
+        }
+        return self.remove(at: self.count - 1)
     }
 
     // Removes every element, giving the empty list, which keeps the memory
@@ -180,7 +178,7 @@ impl List {
     consuming fn removeAll() -> Self {
         return Self {
             elements: self.elements,
-            length: 0,
+            count: 0,
             capacity: self.capacity,
         }
     }

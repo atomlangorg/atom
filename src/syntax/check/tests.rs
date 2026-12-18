@@ -11305,19 +11305,19 @@ fn loops_cannot_consume_values_from_outside_them_without_replacing_them() {
 #[test]
 fn consuming_fns_consume_their_receiver_after_their_arguments() {
     assert_eq!(
-        check_body("let a = List<Int>.new()\nlet b = a.append(a.count())"),
+        check_body("let a = List<IntU>.new()\nlet b = a.append(a.count)"),
         Ok(())
     );
     // The receiver must still be there when it's called.
     let src = "
-        let a = List<Int>.new()
-        let b = a.append(a.append(1).count())
+        let a = List<IntU>.new()
+        let b = a.append(a.append(1).count)
         ";
     assert_eq!(
         check_body(src),
         Err(vec![used_after_consumed(
             "a",
-            "`List<Int>.append`",
+            "`List<IntU>.append`",
             Consumption::Always
         )])
     );

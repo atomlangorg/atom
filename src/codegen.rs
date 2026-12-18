@@ -1771,10 +1771,10 @@ mod tests {
                     return Self { value: value }
                 }
 
-                fn repeated(times count: Int) -> List<Self.Value> {
+                fn repeated(times count: IntU) -> List<Self.Value> {
                     var values = List<Self.Value>.new()
                     fill: loop {
-                        if values.count() == count {
+                        if values.count == count {
                             break fill
                         }
                         values = values.append(self.value)
@@ -1785,7 +1785,7 @@ mod tests {
 
             fn main() -> Int {
                 let sevens = Repeater<Int>.of(7).repeated(times: 3)
-                let total = sevens.count() * 100 + sevens.last().unwrap()
+                let total = IntS.new(sevens.count).unwrap() * 100 + sevens.last().unwrap()
                 sevens.deallocate()
                 return total
             }
@@ -5310,7 +5310,7 @@ mod tests {
             }
 
             // Appends ten times each number from `start` up to `end`.
-            fn fill(_ numbers: consuming List<Int>, from start: Int, to end: Int) -> List<Int> {
+            fn fill(_ numbers: consuming List<IntU>, from start: IntU, to end: IntU) -> List<IntU> {
                 if start < end {
                     return fill(numbers.append(start * 10), from: start + 1, to: end)
                 }
@@ -5318,8 +5318,8 @@ mod tests {
             }
 
             // Whether each element from `index` on is ten times its index.
-            fn holdsTens(_ numbers: List<Int>, from index: Int) -> Bool {
-                if index == numbers.count() {
+            fn holdsTens(_ numbers: List<IntU>, from index: IntU) -> Bool {
+                if index == numbers.count {
                     return true
                 }
                 if numbers.element(at: index).unwrap() != index * 10 {
@@ -5329,15 +5329,14 @@ mod tests {
             }
 
             fn main() -> Int {
-                let empty = List<Int>.new()
-                let a = bit(empty.isEmpty() & empty.count() == 0, at: 1)
+                let empty = List<IntU>.new()
+                let a = bit(empty.isEmpty() & empty.count == 0, at: 1)
                 // Enough to run out of room several times.
                 let numbers = fill(empty, from: 0, to: 50)
-                let b = bit(numbers.count() == 50 & !numbers.isEmpty(), at: 2)
+                let b = bit(numbers.count == 50 & !numbers.isEmpty(), at: 2)
                 let c = bit(holdsTens(numbers, from: 0), at: 4)
                 let d = bit(numbers.first().unwrap() == 0 & numbers.last().unwrap() == 490, at: 8)
-                let none = Option<Int>.none.new()
-                let e = bit(numbers.element(at: 50) == none & numbers.element(at: -1) == none, at: 16)
+                let e = bit(numbers.element(at: 50) == Option<IntU>.none.new(), at: 16)
                 numbers.deallocate()
                 return a + b + c + d + e
             }
@@ -5349,11 +5348,11 @@ mod tests {
     /// gives a list's elements as the digits of a number.
     const LIST_NUMBER: &str = "
         fn number(from digits: List<Int>) -> Int {
-            return leading(digits.count(), of: digits)
+            return leading(digits.count, of: digits)
         }
 
         // The first `count` elements of `digits`, as the digits of a number.
-        fn leading(_ count: Int, of digits: List<Int>) -> Int {
+        fn leading(_ count: IntU, of digits: List<Int>) -> Int {
             if count == 0 {
                 return 0
             }
@@ -5374,11 +5373,10 @@ mod tests {
                 // It's full, so this needs more room.
                 (list: let five, inserted: let e) = four.insert(3, at: 2)
                 (list: let six, inserted: let f) = five.insert(6, at: 5)
-                (list: let past, inserted: let afterEnd) = six.insert(9, at: 7)
-                (list: let all, inserted: let beforeStart) = past.insert(9, at: -1)
+                (list: let all, inserted: let afterEnd) = six.insert(9, at: 7)
                 let total = number(from: all)
                 all.deallocate()
-                if a & b & c & d & e & f & !afterEnd & !beforeStart {
+                if a & b & c & d & e & f & !afterEnd {
                     return total
                 }
                 return 0
@@ -5396,14 +5394,13 @@ mod tests {
                 (list: let second, removed: let four) = first.remove(at: 2)
                 (list: let third, removed: let six) = second.remove(at: 3)
                 (list: let fourth, removed: let afterEnd) = third.remove(at: 3)
-                (list: let fifth, removed: let beforeStart) = fourth.remove(at: -1)
-                (list: let rest, removed: let five) = fifth.removeLast()
+                (list: let rest, removed: let five) = fourth.removeLast()
                 (list: let empty, removed: let nothing) = List<Int>.new().removeLast()
                 let none = Option<Int>.none.new()
                 let a = one == Option<Int>.some.new(1)
                 let b = four == Option<Int>.some.new(4)
                 let c = six == Option<Int>.some.new(6)
-                let d = afterEnd == none & beforeStart == none
+                let d = afterEnd == none
                 let e = five == Option<Int>.some.new(5)
                 let f = nothing == none & empty.first() == none & empty.last() == none
                 let total = number(from: rest)
@@ -5425,10 +5422,9 @@ mod tests {
                 let digits = List<Int>.new().append(1).append(2).append(3)
                 let none = Option<Int>.none.new()
                 (list: let changed, replaced: let two) = digits.replace(at: 1, with: 7)
-                (list: let same, replaced: let afterEnd) = changed.replace(at: 3, with: 9)
-                (list: let unchanged, replaced: let beforeStart) = same.replace(at: -1, with: 9)
+                (list: let unchanged, replaced: let afterEnd) = changed.replace(at: 3, with: 9)
                 let a = two == Option<Int>.some.new(2)
-                let b = afterEnd == none & beforeStart == none
+                let b = afterEnd == none
                 let before = number(from: unchanged)
                 let emptied = unchanged.removeAll()
                 let c = emptied.isEmpty() & emptied.first() == none
@@ -5486,11 +5482,11 @@ mod tests {
                 let units = List<Unit>.new().append(()).append(())
                 (list: let unit, removed: _) = units.removeLast()
 
-                let a = bit(removed == Option<IntU8>.some.new(1) & fewerBytes.count() == 3, at: 1)
+                let a = bit(removed == Option<IntU8>.some.new(1) & fewerBytes.count == 3, at: 1)
                 let b = bit(fewerBytes.first().unwrap() == 9 & fewerBytes.last().unwrap() == 3, at: 2)
                 let c = bit(middle.small == 2 & middle.wide == -2, at: 4)
-                let d = bit(last.small == 3 & last.wide == -3 & fewerPairs.count() == 2, at: 8)
-                let e = bit(unit.count() == 1, at: 16)
+                let d = bit(last.small == 3 & last.wide == -3 & fewerPairs.count == 2, at: 8)
+                let e = bit(unit.count == 1, at: 16)
                 fewerBytes.deallocate()
                 fewerPairs.deallocate()
                 unit.deallocate()

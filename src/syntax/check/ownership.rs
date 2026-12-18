@@ -39,7 +39,7 @@
 //!
 //! A `consuming fn` only consumes the value it's called on once its arguments
 //! have been evaluated, when it's called, so they can still use it, as in
-//! `list.append(list.count())`. Everything else is consumed as soon as it's
+//! `list.append(list.count)`. Everything else is consumed as soon as it's
 //! evaluated. A call borrows what it doesn't consume until it's made, so
 //! nothing can consume that in the meantime, as in `both(list, list)` where
 //! only the second parameter is `consuming`, which would give the call a
