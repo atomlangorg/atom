@@ -73,6 +73,7 @@ mod functions;
 mod imports;
 mod instantiate;
 mod overloads;
+mod ownership;
 mod patterns;
 mod stmts;
 #[cfg(test)]
@@ -80,9 +81,10 @@ mod tests;
 mod traits;
 mod types;
 
-pub use errors::{CheckError, MemberKind};
+pub use errors::{Borrowed, CheckError, Consumption, MemberKind};
 use exprs::{Member, Receiver, Typed, call, split};
 use overloads::OverloadCall;
+use ownership::{Flow, Move};
 use patterns::Space;
 use types::int_range;
 
@@ -94,7 +96,7 @@ const NO_ERRORS: &str = "the program has no errors";
 const STDLIB_PACKAGE: &str = "stdlib";
 
 /// The source of each file of the standard library, by its path within it.
-const STDLIB_FILES: [(&str, &str); 25] = [
+const STDLIB_FILES: [(&str, &str); 26] = [
     ("operators", include_str!("../../stdlib/operators.atom")),
     ("bool", include_str!("../../stdlib/bool.atom")),
     ("int", include_str!("../../stdlib/int.atom")),
@@ -113,6 +115,7 @@ const STDLIB_FILES: [(&str, &str); 25] = [
     ("exit", include_str!("../../stdlib/exit.atom")),
     ("call", include_str!("../../stdlib/call.atom")),
     ("tuple", include_str!("../../stdlib/tuple.atom")),
+    ("copy", include_str!("../../stdlib/copy.atom")),
     ("rawpointer", include_str!("../../stdlib/rawpointer.atom")),
     (
         "memorylayout",
@@ -263,6 +266,9 @@ struct Signature<'a> {
     /// functions. A method or static function is only a type's if the
     /// type's arguments meet them.
     constraints: Option<usize>,
+    /// Whether it's a `consuming fn`, which consumes the value it's called
+    /// on rather than borrowing it.
+    consuming: bool,
 }
 
 /// A function, which a call or a function used as a value refers to.
@@ -285,6 +291,10 @@ struct ParamSignature<'a> {
     span: Span,
     /// `None` if the parameter's type is unknown.
     ty: Option<Type>,
+    /// Whether it consumes its argument rather than borrowing it, as a
+    /// `consuming` parameter does, and so does an element of a tuple that
+    /// arguments build.
+    consuming: bool,
 }
 
 impl<'a> ParamSignature<'a> {
@@ -295,6 +305,7 @@ impl<'a> ParamSignature<'a> {
             name: element.name.as_deref(),
             span: element.span,
             ty,
+            consuming: element.is_consuming,
         }
     }
 }
@@ -396,6 +407,12 @@ struct TypeInfo<'a> {
     /// functions are those of the type made from the generic type with its
     /// own parameters, with the arguments standing for them.
     instance: Option<(usize, Vec<Type>)>,
+    /// Whether it opts out of `Copy`, with `impl Name with ~Copy {}`, or
+    /// stands for a parameter of a generic primitive, whose arguments needn't
+    /// be `Copy`. A type made from a generic type opts out if the generic
+    /// type does, as `Template::not_copy` says, and a type holding one that
+    /// isn't `Copy` isn't either, as `Checker::is_copy` says.
+    not_copy: bool,
 }
 
 /// What a type is made of.
@@ -461,6 +478,9 @@ struct Template<'a> {
     /// reported once. Other types made from it are made by putting their
     /// arguments in place of `stand_ins`, and share its functions.
     generic: Option<Type>,
+    /// Whether it opts out of `Copy`, so that no type made from it is
+    /// `Copy`.
+    not_copy: bool,
 }
 
 /// A trait, whose functions an `impl` with it must implement exactly.
@@ -683,6 +703,13 @@ struct FnContext<'a> {
     /// outermost. Functions nested in it have their own, so `break` and
     /// `continue` can't leave a function.
     loops: Vec<LoopContext<'a>>,
+    /// The locals that are borrowed, so they can't be consumed, and why.
+    borrowed: HashMap<usize, Borrowed>,
+    /// The locals borrowed by the calls whose operands are being checked,
+    /// which can't be consumed until those calls are made.
+    lent: Vec<usize>,
+    /// Which of its locals are consumed where the code being checked is.
+    flow: Flow,
 }
 
 /// A loop that the code being checked is inside.
@@ -693,6 +720,20 @@ struct LoopContext<'a> {
     label: Option<&'a str>,
     /// Whether a `break` leaves it, so the code after it can run.
     broken: bool,
+    /// How many locals its function had when it started, so the locals
+    /// before that are declared outside it.
+    first_local: usize,
+    /// For each local declared outside it, the first place its block uses
+    /// it before giving it a new value, along with its name, as long as it
+    /// wasn't consumed when the loop started. Its block runs again with
+    /// whatever was consumed by the end of the last run, so that's where a
+    /// local consumed in an earlier run is used.
+    exposed: HashMap<usize, (String, Span)>,
+    /// Which locals are consumed at the end of each run of its block, and at
+    /// each `continue`, which start it again.
+    repeats: Vec<Flow>,
+    /// Which locals are consumed at each `break` that leaves it.
+    breaks: Vec<Flow>,
 }
 
 /// What kind of function a body belongs to, which decides whether it has
@@ -1031,6 +1072,24 @@ impl<'a> Checker<'a> {
             self.check_not_recursive(ty.id, &ty.name, span);
         }
 
+        // Whether a type is `Copy` is known before any `impl` is declared,
+        // since an `impl` with a trait can't give its aliases types that
+        // aren't `Copy` unless its own type isn't either.
+        for file in 0..self.files.len() {
+            self.cx.file = file;
+            for stmt in self.files[file].program {
+                if let StmtKind::Impl {
+                    ty,
+                    with: Some(with),
+                    opts_out: true,
+                    ..
+                } = &stmt.kind
+                {
+                    self.opt_out(ty, with);
+                }
+            }
+        }
+
         // Functions, methods and values come after groups, since their types
         // can be groups.
         for file in 0..self.files.len() {
@@ -1063,12 +1122,16 @@ impl<'a> Checker<'a> {
                             },
                         ));
                     }
+                    // Opting out of a trait was done above, and is all it
+                    // does.
+                    StmtKind::Impl { opts_out: true, .. } => {}
                     StmtKind::Impl {
                         ty,
                         with,
                         constraints,
                         aliases,
                         functions,
+                        ..
                     } => {
                         // A generic type's `impl` is for the type made from
                         // it with its own parameters, whose functions every

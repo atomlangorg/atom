@@ -92,11 +92,13 @@ impl<'a> Checker<'a> {
                 returns: returns.clone(),
                 template: None,
                 constraints: None,
+                consuming: false,
             },
         }
     }
     /// The parameters whose arguments build the tuple `ty`, which are read
-    /// by its labels.
+    /// by its labels. The tuple holds what it's built from, so they consume
+    /// their arguments.
     pub(super) fn tuple_params(&self, ty: &Type) -> Vec<ParamSignature<'a>> {
         let elements = self.elements(ty.id).unwrap_or_default();
         elements
@@ -106,6 +108,7 @@ impl<'a> Checker<'a> {
                 name: None,
                 span: Span::default(),
                 ty: Some(element.ty.clone()),
+                consuming: true,
             })
             .collect()
     }
@@ -131,12 +134,7 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Typed {
         let signature = self.callee_signature(&callee, span);
-        let params: Vec<_> = signature
-            .params
-            .iter()
-            .map(|param| param.ty.clone())
-            .collect();
-        let checked = self.args(args, &params);
+        let checked = self.args(args, &signature.params, &name);
         self.checked_call(callee, name, signature, args, checked, span)
     }
     /// Checks a call to `callee`, as `call_callee` does, against its
@@ -307,6 +305,10 @@ impl<'a> Checker<'a> {
         let mut made = None;
         let mut found = vec![];
         let mut lowered = vec![];
+        let shown = match call {
+            GenericCall::Static(function) => format!("`{name}.{function}`"),
+            GenericCall::Member { member, method } => format!("`{name}.{member}.{method}`"),
+        };
         for (index, arg) in args.iter().enumerate() {
             if made.is_none()
                 && let Some(args) = inferred.iter().cloned().collect()
@@ -318,11 +320,13 @@ impl<'a> Checker<'a> {
                 None => None,
             };
             let Typed { ty, expr } = self.expr_as(&arg.value, expected.as_ref());
-            let param = declared
-                .params
-                .get(index)
-                .and_then(|param| param.ty.as_ref());
-            if let (Some(param), Some(ty)) = (param, &ty) {
+            let param = declared.params.get(index);
+            if param.is_some_and(|param| param.consuming) {
+                self.consume_expr(&arg.value, ty.as_ref(), &shown);
+            } else {
+                self.lend(&arg.value, ty.as_ref());
+            }
+            if let (Some(param), Some(ty)) = (param.and_then(|param| param.ty.as_ref()), &ty) {
                 self.infer(param, ty, &stand_ins, &mut inferred);
             }
             found.push(ty);
@@ -384,12 +388,16 @@ impl<'a> Checker<'a> {
         {
             return typed;
         }
+        // A `consuming fn` consumes its receiver once its arguments have been
+        // evaluated, so they can still use it.
+        let mut consumed = None;
         let (callee, name) = match self.receiver(receiver, method, expected) {
             Some(Receiver::Value(ty, lowered)) => match self.member(&ty, method) {
                 // A field followed by arguments is called, like any other
                 // value.
                 Some(Member::Field(index)) => {
                     let field_ty = self.field_type(&ty, index, span);
+                    self.lend(receiver, field_ty.as_ref());
                     let value = ir::Expr::Field {
                         receiver: Box::new(lowered),
                         group: ty.id,
@@ -407,6 +415,14 @@ impl<'a> Checker<'a> {
                     let Some(function) = self.overload(&ty, method, false, overloaded) else {
                         return Typed::UNKNOWN;
                     };
+                    // Choosing it only tries its arguments, which consumes
+                    // nothing, so this is found as if it were straight after
+                    // the receiver was evaluated.
+                    if self.functions[function.index].consuming {
+                        consumed = self.moved(receiver, Some(&ty));
+                    } else {
+                        self.lend(receiver, Some(&ty));
+                    }
                     let callee = Callee::Method {
                         function,
                         receiver: lowered,
@@ -418,7 +434,7 @@ impl<'a> Checker<'a> {
                     self.error(span, error);
                     // The arguments are still checked, so their errors are
                     // found.
-                    self.args(args, &[]);
+                    self.args(args, &[], "");
                     return Typed::UNKNOWN;
                 }
             },
@@ -446,16 +462,21 @@ impl<'a> Checker<'a> {
                 None => {
                     let error = self.no_static_function(ty, method);
                     self.error(span, error);
-                    self.args(args, &[]);
+                    self.args(args, &[], "");
                     return Typed::UNKNOWN;
                 }
             },
             None => {
-                self.args(args, &[]);
+                self.args(args, &[], "");
                 return Typed::UNKNOWN;
             }
         };
-        self.call_callee(callee, name, args, span)
+        let shown = format!("`{name}`");
+        let called = self.call_callee(callee, name, args, span);
+        if let Some(moved) = consumed {
+            self.consume(moved, &shown);
+        }
+        called
     }
     /// Checks a call, returning what's called's return type, or `None` if it
     /// can't be determined, along with what it compiles to. A function is
@@ -469,20 +490,22 @@ impl<'a> Checker<'a> {
                 self.call_callee(function, name, args, span)
             }
             Ok(Binding::Value { .. } | Binding::Global(_)) => {
-                let Typed { ty, expr } = self.expr(&Expr {
+                let value = Expr {
                     kind: ExprKind::Var(callee.clone()),
                     span: callee.span,
-                });
+                };
+                let Typed { ty, expr } = self.expr(&value);
+                self.lend(&value, ty.as_ref());
                 self.call_value(ty, expr, &name, args, span)
             }
             // The arguments are still checked, so their errors are found.
             Ok(Binding::Type(_) | Binding::Alias(_) | Binding::Trait(_) | Binding::Generic(_)) => {
-                self.args(args, &[]);
+                self.args(args, &[], "");
                 self.error(callee.span, CheckError::NotAFunction(name));
                 Typed::UNKNOWN
             }
             Err(error) => {
-                self.args(args, &[]);
+                self.args(args, &[], "");
                 self.lookup_error(callee, error);
                 Typed::UNKNOWN
             }
@@ -490,15 +513,24 @@ impl<'a> Checker<'a> {
     }
     /// Checks a call's arguments, where each is used as the parameter at the
     /// same position in `params`, returning their types, and what they
-    /// compile to if none of them have errors.
+    /// compile to if none of them have errors. An argument for a parameter
+    /// that consumes it is consumed by what's called, which is shown as
+    /// `function`, and the call borrows the others.
     pub(super) fn args(
         &mut self,
         args: &[Arg],
-        params: &[Option<Type>],
+        params: &[ParamSignature],
+        function: &str,
     ) -> (Vec<Option<Type>>, Vec<ir::Expr>) {
         let typed = args.iter().enumerate().map(|(index, arg)| {
-            let expected = params.get(index).and_then(Option::as_ref);
-            self.expr_as(&arg.value, expected)
+            let param = params.get(index);
+            let typed = self.expr_as(&arg.value, param.and_then(|param| param.ty.as_ref()));
+            if param.is_some_and(|param| param.consuming) {
+                self.consume_expr(&arg.value, typed.ty.as_ref(), &format!("`{function}`"));
+            } else if param.is_some() {
+                self.lend(&arg.value, typed.ty.as_ref());
+            }
+            typed
         });
         split(typed.collect())
     }

@@ -123,6 +123,10 @@ pub enum Token<'src> {
     Trait,
     #[token("static")]
     Static,
+    /// Before `fn`, a method that consumes the value it's called on, and
+    /// before a parameter's type, a parameter that consumes its argument.
+    #[token("consuming")]
+    Consuming,
     /// The value a method was called on, inside an `impl`.
     #[token("self")]
     SelfValue,
@@ -146,6 +150,10 @@ pub enum Token<'src> {
     Slash,
     #[token("!")]
     Bang,
+    /// Before a trait in an `impl`, as in `impl List with ~Copy {}`, opts
+    /// the type out of it.
+    #[token("~")]
+    Tilde,
     #[token("&")]
     Amp,
     #[token("|")]
@@ -279,6 +287,7 @@ impl fmt::Display for Token<'_> {
             Self::Impl => write!(f, "impl"),
             Self::Trait => write!(f, "trait"),
             Self::Static => write!(f, "static"),
+            Self::Consuming => write!(f, "consuming"),
             Self::SelfValue => write!(f, "self"),
             Self::SelfType => write!(f, "Self"),
             Self::Ident(name) | Self::Path(name) => write!(f, "{name}"),
@@ -287,6 +296,7 @@ impl fmt::Display for Token<'_> {
             Self::Star => write!(f, "*"),
             Self::Slash => write!(f, "/"),
             Self::Bang => write!(f, "!"),
+            Self::Tilde => write!(f, "~"),
             Self::Amp => write!(f, "&"),
             Self::Pipe => write!(f, "|"),
             Self::DotAmp => write!(f, ".&"),
@@ -671,6 +681,23 @@ mod tests {
                 Token::RBrace,
                 Token::Ident("implement"),
                 Token::Ident("selfish"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_consuming_and_opting_out() {
+        assert_eq!(
+            lex("consuming fn consumingly with ~Copy !~"),
+            vec![
+                Token::Consuming,
+                Token::Fn,
+                Token::Ident("consumingly"),
+                Token::Ident("with"),
+                Token::Tilde,
+                Token::Ident("Copy"),
+                Token::Bang,
+                Token::Tilde,
             ]
         );
     }

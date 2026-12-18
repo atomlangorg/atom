@@ -22,7 +22,11 @@ use super::*;
 /// Bool`, for messages.
 pub(super) fn signature_text(function: &Function) -> String {
     let params: Vec<_> = function.params.iter().map(ToString::to_string).collect();
-    let static_ = if function.is_static { "static " } else { "" };
+    let static_ = match (function.is_static, function.is_consuming) {
+        (true, _) => "static ",
+        (false, true) => "consuming ",
+        (false, false) => "",
+    };
     let returns = if function.ret.is_unit() {
         String::new()
     } else {
@@ -68,6 +72,12 @@ impl<'a> Checker<'a> {
                 self.error(with.span, error);
             }
         }
+        // Every type implements `Copy` unless it opts out.
+        if let Some(with) = with
+            && trait_index == Some(self.std_trait("Copy"))
+        {
+            self.error(with.span, CheckError::ImplementedCopy);
+        }
         if with.is_none() {
             for alias in aliases {
                 let name = alias.name.clone();
@@ -94,13 +104,7 @@ impl<'a> Checker<'a> {
             for function in functions {
                 let name = format!("{type_name}.{}", function.name);
                 let full_name = checker.full_name(&name);
-                let index = checker.declare_method(
-                    owner.as_ref(),
-                    (&function.name, &function.params, &function.ret),
-                    function.span,
-                    function.is_static,
-                    full_name,
-                );
+                let index = checker.declare_method(owner.as_ref(), function, full_name);
                 indexes.push(index);
                 let kind = if function.is_static {
                     FnKind::Static(self_ty.clone())
@@ -125,9 +129,16 @@ impl<'a> Checker<'a> {
                 pending.push((checker.cx.file, body));
             }
         });
-        if let Some((with, (trait_index, aliases))) = with.zip(trait_index.zip(impl_aliases)) {
+        if let Some((with, (trait_index, alias_types))) = with.zip(trait_index.zip(impl_aliases)) {
             let implemented: Vec<_> = functions.iter().zip(&indexes).collect();
-            self.infer_impl_aliases(ty, with, trait_index, aliases, &implemented);
+            self.infer_impl_aliases(ty, with, trait_index, alias_types, &implemented);
+            // An alias can be a parameter that the `impl` constrains to
+            // `Copy`.
+            if let Some(self_ty) = &self_ty {
+                self.in_impl(Some(self_ty.clone()), (None, constraints), |checker| {
+                    checker.check_alias_copyable(self_ty, with, aliases, alias_types);
+                });
+            }
         }
         let mut implemented: HashMap<_, _> = functions
             .iter()
@@ -429,6 +440,44 @@ impl<'a> Checker<'a> {
         }
         Some(index)
     }
+    /// Checks that `impl self_ty with trait_name` gives every alias a `Copy`
+    /// type, at `alias_types` in `impl_aliases`, unless `self_ty` isn't
+    /// `Copy` either. Generic code constrained to the trait uses its aliases
+    /// as types it can copy, and only a `Copy` type can be a generic
+    /// argument. A given alias is reported where it's written in `aliases`,
+    /// and an inferred one at the trait's name.
+    fn check_alias_copyable(
+        &mut self,
+        self_ty: &Type,
+        trait_name: &Name,
+        aliases: &[ast::Alias],
+        alias_types: usize,
+    ) {
+        if !self.is_copy(self_ty) {
+            return;
+        }
+        let mut found: Vec<_> = self.impl_aliases[alias_types]
+            .iter()
+            .filter_map(|(&alias, ty)| match ty {
+                ImplAliasType::Known(Some(ty)) if !self.is_copy(ty) => Some((alias, ty.clone())),
+                _ => None,
+            })
+            .collect();
+        // Sorted so that errors are always found in the same order.
+        found.sort_by_key(|(alias, _)| *alias);
+        for (alias, found) in found {
+            let span = aliases
+                .iter()
+                .find(|written| written.name == alias)
+                .map_or(trait_name.span, |written| written.span);
+            let error = CheckError::NotCopyAlias {
+                ty: self_ty.clone(),
+                alias: alias.to_string(),
+                found,
+            };
+            self.error(span, error);
+        }
+    }
     /// Infers the types of the aliases of `impl ty with trait_name` that it
     /// doesn't give, at `aliases` in `impl_aliases`, from `functions`, each
     /// with its index into `functions`, as a generic type's arguments are
@@ -579,13 +628,7 @@ impl<'a> Checker<'a> {
             // the `impl`.
             let index = self.at_top_level(trait_file, None, |checker| {
                 checker.in_impl(self_ty.cloned(), (aliases, constraints), |checker| {
-                    checker.declare_method(
-                        owner,
-                        (&declared.name, &declared.params, &declared.ret),
-                        declared.span,
-                        declared.is_static,
-                        full_name,
-                    )
+                    checker.declare_method(owner, declared, full_name)
                 })
             });
             implemented.insert(&declared.name, index);
@@ -608,6 +651,42 @@ impl<'a> Checker<'a> {
             }
         }
         pending
+    }
+    /// Opts the type that `ty` names out of `Copy`, for `impl ty with
+    /// ~trait_name {}`, which can only opt out of `Copy`. Only the file
+    /// declaring the type can, so whether it's `Copy` never depends on which
+    /// files are checked, and a generic type opts out every type made from
+    /// it.
+    pub(super) fn opt_out(&mut self, ty: &Name, trait_name: &Name) {
+        let Some(trait_index) = self.resolve_trait(trait_name) else {
+            return;
+        };
+        if trait_index != self.std_trait("Copy") {
+            let error = CheckError::OptedOutOfTrait(trait_name.to_string());
+            self.error(trait_name.span, error);
+            return;
+        }
+        let (file, template, id) = match self.lookup_binding(ty) {
+            Ok(Binding::Generic(template)) => (self.templates[template].file, Some(template), None),
+            Ok(Binding::Alias(_)) => {
+                self.error(ty.span, CheckError::OptedOutAlias(ty.to_string()));
+                return;
+            }
+            _ => match self.resolve_named_type(ty) {
+                Some(found) => (self.types[found.id].file, None, Some(found.id)),
+                None => return,
+            },
+        };
+        if file != self.cx.file {
+            self.error(ty.span, CheckError::OptedOutElsewhere(ty.to_string()));
+            return;
+        }
+        if let Some(template) = template {
+            self.templates[template].not_copy = true;
+        }
+        if let Some(id) = id {
+            self.types[id].not_copy = true;
+        }
     }
     /// Finds the trait called `name`, returning its index into `traits`.
     pub(super) fn resolve_trait(&mut self, name: &Name) -> Option<usize> {
@@ -718,7 +797,10 @@ impl<'a> Checker<'a> {
             let declared = &trait_.functions[position];
             let (params, returns) = &trait_.signatures[position];
             let signature = self.functions[implemented].clone();
+            // Whether it consumes its receiver and arguments is part of what
+            // callers rely on, like its types.
             let same = function.is_static == declared.is_static
+                && function.is_consuming == declared.is_consuming
                 && signature.params.len() == params.len()
                 && signature
                     .params
@@ -726,7 +808,9 @@ impl<'a> Checker<'a> {
                     .zip(&declared.params)
                     .zip(params)
                     .all(|((found, declared), expected)| {
-                        found.label == declared.label && matches(self, &found.ty, expected)
+                        found.label == declared.label
+                            && found.consuming == declared.is_consuming
+                            && matches(self, &found.ty, expected)
                     })
                 && matches(self, &signature.returns, returns);
             if !same {

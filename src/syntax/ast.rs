@@ -198,12 +198,17 @@ pub struct TupleElement {
     pub label: Option<String>,
     pub name: Option<String>,
     pub ty: TypeName,
+    /// Whether it's a parameter written `x: consuming Type`, which consumes
+    /// its argument, rather than borrowing it. Only a function's parameters
+    /// can be.
+    pub is_consuming: bool,
     pub span: Span,
 }
 
 impl fmt::Display for TupleElement {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let ty = &self.ty;
+        let consuming = if self.is_consuming { "consuming " } else { "" };
+        let ty = format!("{consuming}{}", self.ty);
         match (&self.label, &self.name) {
             (Some(label), Some(name)) if label == name => write!(f, "{name}: {ty}"),
             (Some(label), Some(name)) => write!(f, "{label} {name}: {ty}"),
@@ -497,9 +502,17 @@ pub enum StmtKind {
     /// Self.T == some Equal<Rhs = Self.T> { ... }` or `impl ChoiceOption
     /// where Self.Value == Unit { ... }`, so that it's only for the types
     /// made from a generic type whose arguments meet its constraints.
+    ///
+    /// `impl Type with ~Copy {}` opts a type out of `Copy`, which every
+    /// other type implements, as `opts_out` says.
     Impl {
         ty: Name,
         with: Option<Name>,
+        /// Whether it's `with ~Trait`, which opts `ty` out of the trait
+        /// rather than implementing it, so it has no `where`, aliases or
+        /// functions. Only `Copy` can be opted out of, since every type
+        /// implements it unless it does.
+        opts_out: bool,
         /// Its `where` clause's constraints, separated by commas.
         constraints: Vec<Constraint>,
         /// `alias Name = Type`, giving the type of one of the trait's aliases.
@@ -580,13 +593,18 @@ pub enum StmtKind {
 }
 
 /// `fn name(label param: Type, ...) -> Type { ... }`. In an `impl` or a
-/// `trait`, it can be a `static fn`, and in the standard library, it can be
-/// a `primitive fn`, which has no body.
+/// `trait`, it can be a `static fn` or a `consuming fn`, and in the standard
+/// library, it can be a `primitive fn`, which has no body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     /// Whether it's a `static fn`, which is called on the type itself, as in
     /// `Int.zero()`, rather than a method, which is called on a value.
     pub is_static: bool,
+    /// Whether it's a `consuming fn`, a method that consumes the value it's
+    /// called on, so a value of a type that isn't `Copy` can't be used
+    /// afterwards. Other methods borrow it, so they can't consume it
+    /// themselves.
+    pub is_consuming: bool,
     pub name: String,
     pub params: Vec<TupleElement>,
     /// The return type. `fn f()` is the same as `fn f() -> Unit`,
