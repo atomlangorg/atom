@@ -96,7 +96,7 @@ const NO_ERRORS: &str = "the program has no errors";
 const STDLIB_PACKAGE: &str = "stdlib";
 
 /// The source of each file of the standard library, by its path within it.
-const STDLIB_FILES: [(&str, &str); 25] = [
+const STDLIB_FILES: [(&str, &str); 26] = [
     ("operators", include_str!("../../stdlib/operators.atom")),
     ("bool", include_str!("../../stdlib/bool.atom")),
     ("int", include_str!("../../stdlib/int.atom")),
@@ -115,6 +115,7 @@ const STDLIB_FILES: [(&str, &str); 25] = [
     ("exit", include_str!("../../stdlib/exit.atom")),
     ("call", include_str!("../../stdlib/call.atom")),
     ("tuple", include_str!("../../stdlib/tuple.atom")),
+    ("copy", include_str!("../../stdlib/copy.atom")),
     ("rawpointer", include_str!("../../stdlib/rawpointer.atom")),
     (
         "memorylayout",
@@ -406,10 +407,12 @@ struct TypeInfo<'a> {
     /// functions are those of the type made from the generic type with its
     /// own parameters, with the arguments standing for them.
     instance: Option<(usize, Vec<Type>)>,
-    /// Whether it's declared a `unique group` or `unique choice`, or made
-    /// from a generic one. A type holding a unique type is unique too, which
-    /// `Checker::is_unique` says.
-    unique: bool,
+    /// Whether it opts out of `Copy`, with `impl Name with ~Copy {}`, or
+    /// stands for a parameter of a generic primitive, whose arguments needn't
+    /// be `Copy`. A type made from a generic type opts out if the generic
+    /// type does, as `Template::not_copy` says, and a type holding one that
+    /// isn't `Copy` isn't either, as `Checker::is_copy` says.
+    not_copy: bool,
 }
 
 /// What a type is made of.
@@ -475,6 +478,9 @@ struct Template<'a> {
     /// reported once. Other types made from it are made by putting their
     /// arguments in place of `stand_ins`, and share its functions.
     generic: Option<Type>,
+    /// Whether it opts out of `Copy`, so that no type made from it is
+    /// `Copy`.
+    not_copy: bool,
 }
 
 /// A trait, whose functions an `impl` with it must implement exactly.
@@ -1066,6 +1072,24 @@ impl<'a> Checker<'a> {
             self.check_not_recursive(ty.id, &ty.name, span);
         }
 
+        // Whether a type is `Copy` is known before any `impl` is declared,
+        // since an `impl` with a trait can't give its aliases types that
+        // aren't `Copy` unless its own type isn't either.
+        for file in 0..self.files.len() {
+            self.cx.file = file;
+            for stmt in self.files[file].program {
+                if let StmtKind::Impl {
+                    ty,
+                    with: Some(with),
+                    opts_out: true,
+                    ..
+                } = &stmt.kind
+                {
+                    self.opt_out(ty, with);
+                }
+            }
+        }
+
         // Functions, methods and values come after groups, since their types
         // can be groups.
         for file in 0..self.files.len() {
@@ -1098,12 +1122,16 @@ impl<'a> Checker<'a> {
                             },
                         ));
                     }
+                    // Opting out of a trait was done above, and is all it
+                    // does.
+                    StmtKind::Impl { opts_out: true, .. } => {}
                     StmtKind::Impl {
                         ty,
                         with,
                         constraints,
                         aliases,
                         functions,
+                        ..
                     } => {
                         // A generic type's `impl` is for the type made from
                         // it with its own parameters, whose functions every

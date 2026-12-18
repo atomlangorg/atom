@@ -7211,7 +7211,8 @@ fn tags_and_options_can_have_impls() {
             }}
         }}
 
-        // An option's value can be unique, so it's consumed to be held.
+        // An option's value might not be `Copy`, so it's consumed to be
+        // held.
         impl ChoiceOption {{
             fn make(with value: consuming Self.Value) -> Self.Base {{
                 return self.new(value)
@@ -10757,12 +10758,15 @@ fn only_signed_integers_can_be_negated() {
     );
 }
 
-/// Atom source declaring `Token`, a unique group, along with `Slot`, a choice
-/// that's unique because it can hold one, and `take`, which consumes one.
+/// Atom source declaring `Token`, a group that isn't `Copy`, along with
+/// `Slot`, a choice that isn't `Copy` because it can hold one, and `take`,
+/// which consumes one.
 const TOKENS: &str = "
-    unique group Token {
+    group Token {
         id: Int
     }
+
+    impl Token with ~Copy {}
 
     impl Token {
         static fn new() -> Self {
@@ -10831,7 +10835,7 @@ fn consuming_fns_consume_what_they_are_called_on() {
 }
 
 #[test]
-fn unique_values_are_consumed_by_anything_that_takes_them() {
+fn values_that_are_not_copy_are_consumed_by_anything_that_takes_them() {
     let used = |by| Err(vec![used_after_consumed("a", by, Consumption::Always)]);
     let consumed_by = |taken: &str| format!("let a = Token.new()\n{taken}\nlet again = a.id");
     assert_eq!(check_tokens(&consumed_by("let b = a")), used("`let b`"));
@@ -10949,7 +10953,7 @@ fn borrowed_values_cannot_be_consumed() {
     );
     // So is `self`, unless the method is a `consuming fn`.
     let src = "
-        unique group Wallet {
+        group Wallet {
             token: Token
         }
 
@@ -11025,7 +11029,7 @@ fn consuming_part_of_a_value_consumes_all_of_it() {
 
         fn body() {
             let pair = Pair.new()
-            // Reading a field that isn't unique only borrows it.
+            // Reading a field that's `Copy` only borrows it.
             let id = pair.left.id + pair.right.id
             let left = pair.left
             let right = pair.right
@@ -11063,7 +11067,7 @@ fn patterns_consume_what_they_bind_when_they_match() {
             Consumption::Sometimes
         )])
     );
-    // Patterns that bind nothing unique only borrow it.
+    // Patterns that only bind `Copy` values only borrow it.
     let src = "
         let slot = Slot.full.new(Token.new())
         match slot {
@@ -11376,12 +11380,12 @@ fn trying_overloads_consumes_nothing() {
 }
 
 #[test]
-fn unique_types_cannot_be_generic_arguments() {
+fn generic_arguments_must_be_copy() {
     assert_eq!(
         messages("let lists = List<List<Int>>.new()"),
         [
-            "a unique type can't be a generic argument, but the `Element` of `List<List<Int>>` is \
-          `List<Int>`"
+            "a generic argument must be `Copy`, but the `Element` of `List<List<Int>>` is \
+          `List<Int>`, which isn't"
         ]
     );
     assert_eq!(
@@ -11389,12 +11393,12 @@ fn unique_types_cannot_be_generic_arguments() {
         ["List"]
     );
     // Arguments that are worked out count too, and so do types holding a
-    // unique type, even when they're declared after they're used.
+    // type that isn't `Copy`, even when they're declared after they're used.
     assert_eq!(
         messages("let some = Option.some.new(List<Int>.new())"),
         [
-            "a unique type can't be a generic argument, but the `Value` of `Option<List<Int>>` is \
-          `List<Int>`"
+            "a generic argument must be `Copy`, but the `Value` of `Option<List<Int>>` is \
+          `List<Int>`, which isn't"
         ]
     );
     let src = "
@@ -11409,14 +11413,14 @@ fn unique_types_cannot_be_generic_arguments() {
     assert_eq!(
         pointed_at_top(src),
         ["Option"],
-        "`Later` holds a `List`, so it's unique"
+        "`Later` holds a `List`, so it isn't `Copy`"
     );
     // The type is still made, so where it's used isn't reported too.
     assert_eq!(
         messages("let none: Option<List<Int>> = .none.new()"),
         [
-            "a unique type can't be a generic argument, but the `Value` of `Option<List<Int>>` is \
-          `List<Int>`"
+            "a generic argument must be `Copy`, but the `Value` of `Option<List<Int>>` is \
+          `List<Int>`, which isn't"
         ]
     );
     // A function that takes or returns one can't be used as a value, since
@@ -11436,25 +11440,31 @@ fn trait_fns_must_consume_what_their_trait_declares() {
             consuming fn spend(_ other: consuming Token)
         }
 
-        unique group Coin {
+        group Coin {
             value: Int
         }
+
+        impl Coin with ~Copy {}
 
         impl Coin with Spend {
             fn spend(_ other: consuming Token) {}
         }
 
-        unique group Note {
+        group Note {
             value: Int
         }
+
+        impl Note with ~Copy {}
 
         impl Note with Spend {
             consuming fn spend(_ other: Token) {}
         }
 
-        unique group Purse {
+        group Purse {
             value: Int
         }
+
+        impl Purse with ~Copy {}
 
         impl Purse with Spend {
             consuming fn spend(_ other: consuming Token) {}
@@ -11489,7 +11499,7 @@ fn calls_cannot_consume_what_they_borrow() {
                 consuming fn peek(at other: Token) {{}}
             }}
 
-            // A unique type can give a trait's alias its own type.
+            // A type that isn't `Copy` can give a trait's alias its own type.
             impl Token with Equal {{
                 fn isEqual(to rhs: Token) -> Bool {{
                     return self.id == rhs.id
@@ -11525,9 +11535,11 @@ fn calls_cannot_consume_what_they_borrow() {
 
     // A value called with `Call` is borrowed by its `call`.
     let src = "
-        unique group Machine {
+        group Machine {
             id: Int
         }
+
+        impl Machine with ~Copy {}
 
         impl Machine {
             static fn new() -> Self {
@@ -11552,9 +11564,9 @@ fn calls_cannot_consume_what_they_borrow() {
 }
 
 #[test]
-fn generic_primitives_treat_their_parameters_as_unique() {
-    // They can be given unique types, so their `impl`s can't copy values
-    // of their parameters' types.
+fn generic_primitives_treat_their_parameters_as_not_copy() {
+    // They can be given types that aren't `Copy`, so their `impl`s can't
+    // copy values of their parameters' types.
     let src = "
         impl ChoiceOption {
             fn copy(_ value: Self.Value) -> Self.Value {
@@ -11581,9 +11593,10 @@ fn generic_primitives_treat_their_parameters_as_unique() {
 }
 
 #[test]
-fn types_that_are_not_unique_cannot_give_aliases_unique_types() {
+fn copy_types_cannot_give_aliases_types_that_are_not_copy() {
     // Generic code constrained to `Maker` could copy a `Factory`'s `Item`s,
-    // but a unique type can't be a generic argument, so a `Hoard` is fine.
+    // but only a `Copy` type can be a generic argument, so a `Hoard` is
+    // fine.
     let src = "
         trait Maker {
             alias Item
@@ -11613,9 +11626,11 @@ fn types_that_are_not_unique_cannot_give_aliases_unique_types() {
             }
         }
 
-        unique group Hoard {
+        group Hoard {
             size: Int
         }
+
+        impl Hoard with ~Copy {}
 
         impl Hoard with Maker {
             alias Item = List<Int>
@@ -11629,10 +11644,202 @@ fn types_that_are_not_unique_cannot_give_aliases_unique_types() {
     assert_eq!(
         messages_top(src),
         [
-            "an `impl` of `Factory`, which isn't unique, can't give `Item` the unique type \
-             `List<Int>`",
-            "an `impl` of `Workshop`, which isn't unique, can't give `Item` the unique type \
-             `List<Int>`",
+            "an `impl` of `Factory`, which is `Copy`, can't give `Item` the type `List<Int>`, \
+             which isn't",
+            "an `impl` of `Workshop`, which is `Copy`, can't give `Item` the type `List<Int>`, \
+             which isn't",
+        ]
+    );
+}
+
+#[test]
+fn types_opt_out_of_copy_with_an_impl() {
+    // Opting out can come before the type, and a generic type opts out every
+    // type made from it.
+    let src = "
+        impl Stack with ~Copy {}
+
+        group Stack<Element> {
+            top: Element
+        }
+
+        impl Stack {
+            static fn of(_ top: Self.Element) -> Self {
+                return Self { top: top }
+            }
+        }
+
+        fn body() {
+            let a = Stack.of(1)
+            let b = a
+            let c = a.top
+        }
+        ";
+    assert_eq!(
+        check_top(src),
+        Err(vec![used_after_consumed(
+            "a",
+            "`let b`",
+            Consumption::Always
+        )])
+    );
+    // Whether a type is `Copy` is known before any `impl` is declared, even
+    // one written before the type opts out.
+    let src = "
+        trait Maker {
+            alias Item
+
+            fn make() -> Item
+        }
+
+        group Factory {
+            size: Int
+        }
+
+        impl Factory with Maker {
+            alias Item = Coin
+
+            fn make() -> Coin {
+                return Coin.new()
+            }
+        }
+
+        group Coin {
+            value: Int
+        }
+
+        impl Coin {
+            static fn new() -> Self {
+                return Self { value: 1 }
+            }
+        }
+
+        impl Coin with ~Copy {}
+        ";
+    assert_eq!(
+        messages_top(src),
+        ["an `impl` of `Factory`, which is `Copy`, can't give `Item` the type `Coin`, which isn't"]
+    );
+}
+
+#[test]
+fn only_copy_can_be_opted_out_of_and_not_implemented() {
+    let src = "
+        group Coin {
+            value: Int
+        }
+
+        impl Coin with Copy {}
+
+        impl Coin with ~Equal {}
+        ";
+    assert_eq!(
+        check_top(src),
+        Err(vec![
+            CheckError::ImplementedCopy,
+            CheckError::OptedOutOfTrait("Equal".to_string()),
+        ])
+    );
+    assert_eq!(pointed_at_top(src), ["Copy", "Equal"]);
+    assert_eq!(
+        messages_top(src),
+        [
+            "`Copy` can't be implemented, since every type implements it unless it opts out, as \
+             in `impl Name with ~Copy {}`",
+            "only `Copy` can be opted out of, not `Equal`",
+        ]
+    );
+}
+
+#[test]
+fn only_the_file_declaring_a_type_can_opt_it_out_of_copy() {
+    // Otherwise, whether it's `Copy` would depend on which files are
+    // checked, and the standard library couldn't copy its own types.
+    assert_eq!(
+        file_messages(&[
+            (
+                "/main",
+                "
+                use /other
+
+                alias Money = other::Coin
+
+                impl other::Coin with ~Copy {}
+
+                impl Bool with ~Copy {}
+
+                impl Money with ~Copy {}
+
+                impl Unknown with ~Copy {}
+                ",
+            ),
+            ("/other", "group Coin {}"),
+        ]),
+        [
+            "/main: `other::Coin` can only opt out of `Copy` in the file declaring it",
+            "/main: `Bool` can only opt out of `Copy` in the file declaring it",
+            "/main: `Money` is an alias, so it can't opt out of `Copy`, but the type it's for \
+             can, in the file declaring it",
+            "/main: unknown type `Unknown`",
+        ]
+    );
+}
+
+#[test]
+fn types_constrained_to_copy_can_be_copied() {
+    // A generic primitive's parameters aren't `Copy` unless an `impl`
+    // constrains them to it, in which case it's only for `Copy` arguments.
+    let src = format!(
+        "
+        {TOKENS}
+        choice Amount {{
+            exact: Int
+            unknown
+        }}
+
+        impl ChoiceOption where Self.Value == some Copy {{
+            fn twice(_ value: Self.Value) -> (first: Self.Value, second: Self.Value) {{
+                return (first: value, second: value)
+            }}
+        }}
+
+        trait Maker {{
+            alias Item
+
+            fn make(from value: Item) -> Item
+        }}
+
+        impl ChoiceOption with Maker where Self.Value == some Copy {{
+            fn make(from value: Self.Value) -> Self.Value {{
+                return value
+            }}
+        }}
+
+        impl ChoiceTag with Maker {{
+            fn make(from value: Self.Base) -> Self.Base {{
+                return value
+            }}
+        }}
+
+        fn body() {{
+            let numbers = Amount.exact.twice(1)
+            let tokens = Slot.full.twice(Token.new())
+        }}
+        "
+    );
+    assert_eq!(
+        pointed_at_top(&src),
+        ["Maker", "value", "Slot.full.twice(Token.new())"]
+    );
+    assert_eq!(
+        messages_top(&src),
+        [
+            "an `impl` of `ChoiceTag<Base>`, which is `Copy`, can't give `Item` the type `Base`, \
+             which isn't",
+            "cannot consume `value` because it's a parameter, which is borrowed unless it's \
+             declared `consuming`",
+            "`ChoiceOption<Slot, Token>` only has `twice` where `Self.Value == some Copy`, but \
+             its `Value` is `Token`",
         ]
     );
 }

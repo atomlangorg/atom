@@ -48,10 +48,10 @@ impl<'a> Checker<'a> {
         self.templates[template].constraints = constraints;
     }
     /// Checks that the arguments of `unchecked` meet its generic type's
-    /// constraints, reporting the first they don't, and that none are
-    /// unique. Returns whether they meet them. A unique argument doesn't
-    /// stop the type being made, since its values are the same, so its uses
-    /// aren't reported too.
+    /// constraints, reporting the first they don't, and that they're
+    /// `Copy`. Returns whether they meet them. An argument that isn't `Copy`
+    /// doesn't stop the type being made, since its values are the same, so
+    /// its uses aren't reported too.
     pub(super) fn check_instance(&mut self, unchecked: UncheckedInstance) -> bool {
         let UncheckedInstance {
             file,
@@ -60,10 +60,10 @@ impl<'a> Checker<'a> {
             args,
             constraints,
         } = unchecked;
-        if let Some(error) = self.unique_arg(template, &args) {
+        let outer = std::mem::replace(&mut self.cx.constraints, constraints);
+        if let Some(error) = self.not_copy_arg(template, &args) {
             self.error_in(file, name.span, error);
         }
-        let outer = std::mem::replace(&mut self.cx.constraints, constraints);
         let unmet = self
             .unmet_constraint(self.templates[template].constraints, &args)
             .map(|(decl, param)| {
@@ -84,10 +84,10 @@ impl<'a> Checker<'a> {
         false
     }
     /// The error for making a type from the generic type at `template` in
-    /// `templates` with `args`, if one of them is unique. Only a generic
+    /// `templates` with `args`, if one of them isn't `Copy`. Only a generic
     /// primitive can be given one, since it holds no values of its
     /// arguments, and the compiler implements its functions.
-    pub(super) fn unique_arg(&self, template: usize, args: &[Type]) -> Option<CheckError> {
+    pub(super) fn not_copy_arg(&self, template: usize, args: &[Type]) -> Option<CheckError> {
         let Template { params, stmt, .. } = &self.templates[template];
         if matches!(stmt.kind, StmtKind::Primitive { .. }) {
             return None;
@@ -95,8 +95,8 @@ impl<'a> Checker<'a> {
         let (param, arg) = params
             .iter()
             .zip(args)
-            .find(|(_, arg)| self.is_unique(arg))?;
-        Some(CheckError::UniqueGenericArgument {
+            .find(|(_, arg)| !self.is_copy(arg))?;
+        Some(CheckError::NotCopyGenericArgument {
             ty: self.instance_name(template, args),
             param: param.clone(),
             arg: arg.clone(),

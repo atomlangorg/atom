@@ -769,26 +769,21 @@ where
         })
         .boxed();
 
-    // Like a block, one field per line. It can be a `unique group`.
-    let group_ = just(Token::Unique)
-        .or_not()
-        .then_ignore(just(Token::Group))
-        .then(type_ident.clone())
+    // Like a block, one field per line.
+    let group_ = just(Token::Group)
+        .ignore_then(type_ident.clone())
         .then(type_params.clone())
         .map_with(|head, e| (head, Span::from(e.span())))
         .then(braced_lines(field))
-        .map(
-            |((((unique, name), (params, constraints)), span), fields)| Stmt {
-                kind: StmtKind::Group {
-                    is_unique: unique.is_some(),
-                    name,
-                    params,
-                    constraints,
-                    fields,
-                },
-                span,
+        .map(|(((name, (params, constraints)), span), fields)| Stmt {
+            kind: StmtKind::Group {
+                name,
+                params,
+                constraints,
+                fields,
             },
-        );
+            span,
+        });
 
     // `alias Name = Type`, or `alias Name` in a `trait`.
     let any_alias = just(Token::Alias)
@@ -822,27 +817,21 @@ where
             }
         });
 
-    // Laid out like a group, with one option per line, and like a group, it
-    // can be a `unique choice`.
-    let choice_ = just(Token::Unique)
-        .or_not()
-        .then_ignore(just(Token::Choice))
-        .then(type_ident.clone())
+    // Laid out like a group, with one option per line.
+    let choice_ = just(Token::Choice)
+        .ignore_then(type_ident.clone())
         .then(type_params.clone())
         .map_with(|head, e| (head, Span::from(e.span())))
         .then(braced_lines(option))
-        .map(
-            |((((unique, name), (params, constraints)), span), options)| Stmt {
-                kind: StmtKind::Choice {
-                    is_unique: unique.is_some(),
-                    name,
-                    params,
-                    constraints,
-                    options,
-                },
-                span,
+        .map(|(((name, (params, constraints)), span), options)| Stmt {
+            kind: StmtKind::Choice {
+                name,
+                params,
+                constraints,
+                options,
             },
-        );
+            span,
+        });
 
     // Written like a tuple type, as in `(to value: Int)`.
     let params = comma_list(param, Token::LParen, Token::RParen);
@@ -1124,23 +1113,42 @@ where
         .or(function_in(Place::Impl).map(Member::Function));
     // `with` is only special here, so it can still be a label. Only a named
     // type can have an `impl`, and only a trait can follow
-    // `with`.
+    // `with`. `with ~Trait` opts the type out of the trait, which is all it
+    // does, so it has nothing else.
     let impl_ = just(Token::Impl)
         .ignore_then(type_path.clone().labelled("type"))
         .then(
             just(Token::Ident("with"))
-                .ignore_then(type_path.clone().labelled("trait"))
+                .ignore_then(just(Token::Tilde).or_not())
+                .then(type_path.clone().labelled("trait"))
                 .or_not(),
         )
         .then(where_.clone())
         .map_with(|head, e| (head, Span::from(e.span())))
         .then(braced_lines(impl_member))
-        .map(|((((ty, with), constraints), span), members)| {
+        .validate(|((((ty, with), constraints), span), members), e, emitter| {
+            let (opts_out, with) = match with {
+                Some((tilde, with)) => (tilde.is_some(), Some(with)),
+                None => (false, None),
+            };
+            if opts_out && !constraints.is_empty() {
+                emitter.emit(Rich::custom(
+                    e.span(),
+                    "an `impl` that opts out of a trait can't have a `where`",
+                ));
+            }
+            if opts_out && !members.is_empty() {
+                emitter.emit(Rich::custom(
+                    e.span(),
+                    "an `impl` that opts out of a trait can't have aliases or functions",
+                ));
+            }
             let (aliases, functions) = split(members);
             Stmt {
                 kind: StmtKind::Impl {
                     ty,
                     with,
+                    opts_out,
                     constraints,
                     aliases,
                     functions,
@@ -1755,7 +1763,6 @@ mod tests {
             parse("choice Optional<T> {\nnone: Unit\nsome: T\n}\ngroup Pair<A, B> {}"),
             Ok(vec![
                 stmt_node(StmtKind::Choice {
-                    is_unique: false,
                     name: "Optional".to_string(),
                     params: vec!["T".to_string()],
                     constraints: vec![],
@@ -1765,7 +1772,6 @@ mod tests {
                     ],
                 }),
                 stmt_node(StmtKind::Group {
-                    is_unique: false,
                     name: "Pair".to_string(),
                     params: vec!["A".to_string(), "B".to_string()],
                     constraints: vec![],
@@ -3314,7 +3320,6 @@ mod tests {
 
     fn group_(name: &str, fields: Vec<Field>) -> Stmt {
         stmt_node(StmtKind::Group {
-            is_unique: false,
             name: name.to_string(),
             params: vec![],
             constraints: vec![],
@@ -3446,7 +3451,6 @@ mod tests {
 
     fn choice_(name: &str, options: Vec<ChoiceOption>) -> Stmt {
         stmt_node(StmtKind::Choice {
-            is_unique: false,
             name: name.to_string(),
             params: vec![],
             constraints: vec![],
@@ -4598,6 +4602,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("User"),
                     with: None,
+                    opts_out: false,
                     constraints: vec![],
                     aliases: vec![],
                     functions: vec![
@@ -4641,6 +4646,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: qualified("user", "User"),
                     with: None,
+                    opts_out: false,
                     constraints: vec![],
                     aliases: vec![],
                     functions: vec![],
@@ -4841,6 +4847,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Custom"),
                     with: Some(Name::new("And")),
+                    opts_out: false,
                     constraints: vec![],
                     aliases: vec![],
                     functions: vec![],
@@ -4848,6 +4855,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Int"),
                     with: Some(qualified("logic", "And")),
+                    opts_out: false,
                     constraints: vec![],
                     aliases: vec![],
                     functions: vec![],
@@ -4880,6 +4888,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Pair"),
                     with: Some(Name::new("Equal")),
+                    opts_out: false,
                     constraints: vec![
                         constraint(param("A"), Name::new("Equal"), vec![rhs]),
                         constraint(param("B"), qualified("other", "Compare"), vec![]),
@@ -4890,6 +4899,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Pair"),
                     with: None,
+                    opts_out: false,
                     constraints: vec![constraint(param("A"), Name::new("Add"), vec![])],
                     aliases: vec![],
                     functions: vec![],
@@ -4911,6 +4921,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Pair"),
                     with: None,
+                    opts_out: false,
                     constraints: vec![
                         equal(param("A"), TypeName::new("Unit")),
                         equal(
@@ -4927,6 +4938,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Pair"),
                     with: None,
+                    opts_out: false,
                     constraints: vec![
                         equal(param("A"), TypeName::new("Int")),
                         constraint(param("B"), Name::new("Equal"), vec![]),
@@ -5102,6 +5114,7 @@ mod tests {
             Ok(vec![stmt_node(StmtKind::Impl {
                 ty: Name::new("Bool"),
                 with: Some(Name::new("And")),
+                opts_out: false,
                 constraints: vec![],
                 aliases: vec![],
                 functions: vec![Function {
@@ -5198,6 +5211,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("List"),
                     with: None,
+                    opts_out: false,
                     constraints: vec![],
                     aliases: vec![],
                     functions: vec![
@@ -5252,43 +5266,48 @@ mod tests {
     }
 
     #[test]
-    fn parses_unique_groups_and_choices() {
-        let unique = |stmt: Stmt| match stmt.kind {
-            StmtKind::Group { is_unique, .. } | StmtKind::Choice { is_unique, .. } => is_unique,
-            _ => panic!("{stmt:?} should be a group or choice"),
-        };
-        let parsed = parse(
-            "
-            unique group List<Element> {
-                count: Int
-            }
-            unique choice Slot {
-                empty
-            }
-            group Point {}
-            ",
-        )
-        .expect("source should parse");
+    fn parses_opting_out_of_traits() {
         assert_eq!(
-            parsed.into_iter().map(unique).collect::<Vec<_>>(),
-            [true, true, false]
+            parse("impl List with ~Copy {}\nimpl List with Copy {}"),
+            Ok(vec![
+                stmt_node(StmtKind::Impl {
+                    ty: Name::new("List"),
+                    with: Some(Name::new("Copy")),
+                    opts_out: true,
+                    constraints: vec![],
+                    aliases: vec![],
+                    functions: vec![],
+                }),
+                stmt_node(StmtKind::Impl {
+                    ty: Name::new("List"),
+                    with: Some(Name::new("Copy")),
+                    opts_out: false,
+                    constraints: vec![],
+                    aliases: vec![],
+                    functions: vec![],
+                }),
+            ])
         );
-        assert_eq!(
-            parse_body("unique group Inner {}"),
-            Ok(vec![stmt_node(StmtKind::Group {
-                is_unique: true,
-                name: "Inner".to_string(),
-                params: vec![],
-                constraints: vec![],
-                fields: vec![],
-            })])
-        );
-        for src in [
-            "unique fn f() {}",
-            "unique primitive Int",
-            "unique let x = 1",
-            "group unique Point {}",
+        // Opting out is all it does.
+        for (src, message) in [
+            (
+                "impl List with ~Copy where Self.Element == Int {}",
+                "an `impl` that opts out of a trait can't have a `where`",
+            ),
+            (
+                "impl List with ~Copy {\nfn f() {}\n}",
+                "an `impl` that opts out of a trait can't have aliases or functions",
+            ),
+            (
+                "impl List with ~Copy {\nalias T = Int\n}",
+                "an `impl` that opts out of a trait can't have aliases or functions",
+            ),
         ] {
+            let errs = parse(src).unwrap_err();
+            assert_eq!(errs[0].to_string(), message, "{src:?}");
+        }
+        // `~` only comes before the trait.
+        for src in ["impl ~List {}", "impl List ~with Copy {}", "let x = ~1"] {
             assert!(parse(src).is_err(), "{src:?} should not parse");
         }
     }

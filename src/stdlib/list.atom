@@ -18,8 +18,8 @@
 // `List<Int>.new()`. Its elements are next to each other in memory allocated
 // with `Pointer`, which is reallocated with more room whenever it's full.
 //
-// It's unique, so there's only ever one of a list: anything that takes it,
-// such as `let`, consumes it, after which it can't be used. Its functions
+// It isn't `Copy`, so there's only ever one of a list: anything that takes
+// it, such as `let`, consumes it, after which it can't be used. Its functions
 // that change it are `consuming fn`s, which give back the changed list, as in
 // `let longer = list.append(3)`, so it reuses its memory rather than copying
 // it. `clone` gives a list with elements of its own instead. Its memory is
@@ -28,7 +28,7 @@
 // Elements are numbered from 0, so an element's index is from 0 to one less
 // than `count`. Functions given an index outside that range give `none` or
 // `false`, without changing anything, rather than stopping the program.
-unique group List<Element> {
+group List<Element> {
     // Where its elements are.
     elements: Pointer<Element>
     // How many elements it has, which `count` gives.
@@ -36,6 +36,10 @@ unique group List<Element> {
     // How many elements there's room for before it needs reallocating.
     capacity: Int
 }
+
+// A copy would share its elements, which would be lost to the other copies
+// when one of them reallocated or deallocated them.
+impl List with ~Copy {}
 
 impl List {
     // A list with no elements.

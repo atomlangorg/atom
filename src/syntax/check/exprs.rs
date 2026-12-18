@@ -636,7 +636,12 @@ impl<'a> Checker<'a> {
     ///
     /// The standard library's `Tuple` is implemented by every tuple, and
     /// its `Choice` by every choice, and nothing else, without an `impl`.
+    /// Its `Copy` is implemented by every type that doesn't opt out, as
+    /// `is_copy` says.
     pub(super) fn implements(&self, ty: &Type, trait_index: usize) -> bool {
+        if trait_index == self.std_trait("Copy") {
+            return self.is_copy(ty);
+        }
         if self.constraint_on(ty, trait_index).is_some() {
             return true;
         }

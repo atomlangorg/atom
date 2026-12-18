@@ -502,9 +502,17 @@ pub enum StmtKind {
     /// Self.T == some Equal<Rhs = Self.T> { ... }` or `impl ChoiceOption
     /// where Self.Value == Unit { ... }`, so that it's only for the types
     /// made from a generic type whose arguments meet its constraints.
+    ///
+    /// `impl Type with ~Copy {}` opts a type out of `Copy`, which every
+    /// other type implements, as `opts_out` says.
     Impl {
         ty: Name,
         with: Option<Name>,
+        /// Whether it's `with ~Trait`, which opts `ty` out of the trait
+        /// rather than implementing it, so it has no `where`, aliases or
+        /// functions. Only `Copy` can be opted out of, since every type
+        /// implements it unless it does.
+        opts_out: bool,
         /// Its `where` clause's constraints, separated by commas.
         constraints: Vec<Constraint>,
         /// `alias Name = Type`, giving the type of one of the trait's aliases.
@@ -535,15 +543,7 @@ pub enum StmtKind {
     /// where Input == some Tuple { ... }`, so that it can only be made with
     /// arguments that meet its constraints. In its fields and every `impl` of
     /// it, the parameters they constrain implement their traits.
-    ///
-    /// `unique group Name { ... }` declares a unique type, whose values can't
-    /// be copied, only consumed, as `is_unique` says.
     Group {
-        /// Whether it's a `unique group`. A value of a unique type is
-        /// consumed by anything that takes it, such as `let`, `return` or a
-        /// `consuming fn`, after which it can't be used, so there's only
-        /// ever one of it. Types holding one are unique too.
-        is_unique: bool,
         name: String,
         /// The names of its generic parameters, if it's generic.
         params: Vec<String>,
@@ -568,11 +568,8 @@ pub enum StmtKind {
     },
     /// `choice Name { option: Type ... }`: a value that's exactly one of its
     /// options, each holding a value of its own type. Like a group, it can be
-    /// generic, as in `choice Optional<T> { ... }`, have a `where`, and be
-    /// unique, as in `unique choice Name { ... }`.
+    /// generic, as in `choice Optional<T> { ... }`, and have a `where`.
     Choice {
-        /// Whether it's a `unique choice`, as a group's `is_unique` says.
-        is_unique: bool,
         name: String,
         /// The names of its generic parameters, if it's generic.
         params: Vec<String>,
@@ -604,8 +601,9 @@ pub struct Function {
     /// `Int.zero()`, rather than a method, which is called on a value.
     pub is_static: bool,
     /// Whether it's a `consuming fn`, a method that consumes the value it's
-    /// called on, so a value of a unique type can't be used afterwards. Other
-    /// methods borrow it, so they can't consume it themselves.
+    /// called on, so a value of a type that isn't `Copy` can't be used
+    /// afterwards. Other methods borrow it, so they can't consume it
+    /// themselves.
     pub is_consuming: bool,
     pub name: String,
     pub params: Vec<TupleElement>,

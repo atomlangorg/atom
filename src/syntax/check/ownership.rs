@@ -14,26 +14,28 @@
  * limitations under the License.
  */
 
-//! Unique types, whose values can't be copied, only consumed, so there's only
-//! ever one of each.
+//! Types that aren't `Copy`, whose values can't be copied, only consumed, so
+//! there's only ever one of each.
 //!
-//! A type is unique if it's declared a `unique group` or `unique choice`, or
-//! holds a unique type as a field, an option's value or a tuple's element. A
-//! value of one is consumed by anything that takes it: `let` and `var`,
-//! assigning it, `return`, building a group or tuple with it, passing it to a
-//! `consuming` parameter, calling a `consuming fn` on it, or matching it with
-//! a pattern that binds a unique part of it. A local can't be used once it's
-//! been consumed on any path to where it's used, until a `var` is given a new
-//! value. Consuming part of a local, such as a field, consumes all of it.
+//! Every type is `Copy` unless it opts out, as in `impl List with ~Copy {}`,
+//! which only the file declaring it can do, or holds a type that isn't
+//! `Copy` as a field, an option's value or a tuple's element. A value of a
+//! type that isn't `Copy` is consumed by anything that takes it: `let` and
+//! `var`, assigning it, `return`, building a group or tuple with it, passing
+//! it to a `consuming` parameter, calling a `consuming fn` on it, or matching
+//! it with a pattern that binds a part of it that isn't `Copy`. A local
+//! can't be used once it's been consumed on any path to where it's used,
+//! until a `var` is given a new value. Consuming part of a local, such as a
+//! field, consumes all of it.
 //!
 //! Everything else borrows a value, such as calling a method on it that isn't
 //! a `consuming fn`, passing it to a parameter that isn't `consuming`, or
-//! reading a field of it whose type isn't unique. A parameter that isn't
-//! `consuming`, and `self` in a method that isn't a `consuming fn`, are
-//! borrowed from the caller, which still has them, so they can't be consumed,
-//! and neither can what a pattern binds from them. Nor can top-level values,
-//! which other top-level values use in any order. Values of other types are
-//! copied, so nothing about them is tracked, and consuming them copies them.
+//! reading a field of it that's `Copy`. A parameter that isn't `consuming`,
+//! and `self` in a method that isn't a `consuming fn`, are borrowed from the
+//! caller, which still has them, so they can't be consumed, and neither can
+//! what a pattern binds from them. Nor can top-level values, which other
+//! top-level values use in any order. Values of `Copy` types are copied, so
+//! nothing about them is tracked, and consuming them copies them.
 //!
 //! A `consuming fn` only consumes the value it's called on once its arguments
 //! have been evaluated, when it's called, so they can still use it, as in
@@ -44,12 +46,13 @@
 //! borrowed list that it had also consumed.
 //!
 //! A generic type's code is checked once, and can freely copy values of its
-//! parameters' types, so a unique type can't be a generic argument, except to
-//! a generic primitive, such as `ChoiceOption`, which holds no values of its
-//! arguments, and whose `impl`s treat its parameters as unique. For the same
-//! reason, an `impl` of a type that isn't unique can't give a trait's alias a
-//! unique type, since generic code constrained to the trait can copy values
-//! of its aliases' types.
+//! parameters' types, so only a `Copy` type can be a generic argument, except
+//! to a generic primitive, such as `ChoiceOption`, which holds no values of
+//! its arguments, and whose `impl`s treat its parameters as not `Copy`,
+//! unless they constrain them to it. For the same reason, an `impl` of a
+//! `Copy` type can't give a trait's alias a type that isn't `Copy`, since
+//! generic code constrained to the trait can copy values of its aliases'
+//! types.
 
 use super::*;
 
@@ -127,21 +130,32 @@ pub(super) struct Move {
 }
 
 impl<'a> Checker<'a> {
-    /// Whether values of `ty` can't be copied, since it's unique or holds a
-    /// unique type.
-    pub(super) fn is_unique(&self, ty: &Type) -> bool {
+    /// Whether values of `ty` can be copied, which they can unless it opts
+    /// out of `Copy`, or holds a type that does. A parameter the code being
+    /// checked constrains to `Copy` can be copied even if its type doesn't
+    /// have to be.
+    pub(super) fn is_copy(&self, ty: &Type) -> bool {
+        let copy = self.std_trait("Copy");
         let mut seen = HashSet::new();
-        let mut unvisited = vec![ty.id];
-        while let Some(id) = unvisited.pop() {
-            if !seen.insert(id) {
+        let mut unvisited = vec![ty.clone()];
+        while let Some(ty) = unvisited.pop() {
+            if !seen.insert(ty.id) || self.constraint_on(&ty, copy).is_some() {
                 continue;
             }
-            if self.types[id].unique {
-                return true;
+            let not_copy = match &self.types[ty.id].instance {
+                Some((template, _)) => self.templates[*template].not_copy,
+                None => self.types[ty.id].not_copy,
+            };
+            if not_copy {
+                return false;
             }
-            unvisited.extend(self.contained_types(id));
+            unvisited.extend(self.contained_types(ty.id).into_iter().map(|id| Type {
+                id,
+                name: String::new(),
+                parts: None,
+            }));
         }
-        false
+        true
     }
     /// The local or top-level value that `expr` is, or is part of through its
     /// fields, or `None` if it's a new value, such as the result of a call.
@@ -165,11 +179,11 @@ impl<'a> Checker<'a> {
             _ => None,
         }
     }
-    /// The value that `expr`, of type `ty`, is about to consume, if it's
-    /// unique and part of a local or top-level value, which must be found
+    /// The value that `expr`, of type `ty`, is about to consume, if it isn't
+    /// `Copy` and is part of a local or top-level value, which must be found
     /// straight after `expr` is evaluated.
     pub(super) fn moved(&mut self, expr: &Expr, ty: Option<&Type>) -> Option<Move> {
-        if !ty.is_some_and(|ty| self.is_unique(ty)) {
+        if ty.is_none_or(|ty| self.is_copy(ty)) {
             return None;
         }
         let root = self.root(expr)?;
@@ -225,7 +239,7 @@ impl<'a> Checker<'a> {
         }
     }
     /// Consumes `expr`, of type `ty`, with what's shown as `by`, straight
-    /// after it's evaluated, if it's unique and part of a local or
+    /// after it's evaluated, if it isn't `Copy` and is part of a local or
     /// top-level value.
     pub(super) fn consume_expr(&mut self, expr: &Expr, ty: Option<&Type>, by: &str) {
         if let Some(moved) = self.moved(expr, ty) {
@@ -233,10 +247,10 @@ impl<'a> Checker<'a> {
         }
     }
     /// Records that the call whose operands are being checked borrows
-    /// `expr`, of type `ty`, if it's unique and part of a local, so nothing
-    /// can consume it until the call is made.
+    /// `expr`, of type `ty`, if it isn't `Copy` and is part of a local, so
+    /// nothing can consume it until the call is made.
     pub(super) fn lend(&mut self, expr: &Expr, ty: Option<&Type>) {
-        if !ty.is_some_and(|ty| self.is_unique(ty)) {
+        if ty.is_none_or(|ty| self.is_copy(ty)) {
             return;
         }
         if let Some(Root::Local { local, .. }) = self.root(expr)
@@ -344,10 +358,10 @@ impl<'a> Checker<'a> {
     }
     /// What matching `value` with `pattern` consumes when it matches, along
     /// with how that's shown, where the values the pattern binds are the
-    /// locals from `first` on. If it binds a unique part of a local, it
-    /// consumes the local, unless the local is borrowed, in which case its
-    /// bindings are borrowed too. Patterns only borrow other values, and a
-    /// new value isn't anywhere else to consume.
+    /// locals from `first` on. If it binds a part of a local that isn't
+    /// `Copy`, it consumes the local, unless the local is borrowed, in which
+    /// case its bindings are borrowed too. Patterns only borrow other
+    /// values, and a new value isn't anywhere else to consume.
     pub(super) fn pattern_move(
         &mut self,
         value: &Expr,
@@ -359,7 +373,7 @@ impl<'a> Checker<'a> {
             .flatten()
             .cloned()
             .collect();
-        if !bound.iter().any(|ty| self.is_unique(ty)) {
+        if bound.iter().all(|ty| self.is_copy(ty)) {
             return None;
         }
         let root = self.root(value)?;

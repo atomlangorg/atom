@@ -72,6 +72,12 @@ impl<'a> Checker<'a> {
                 self.error(with.span, error);
             }
         }
+        // Every type implements `Copy` unless it opts out.
+        if let Some(with) = with
+            && trait_index == Some(self.std_trait("Copy"))
+        {
+            self.error(with.span, CheckError::ImplementedCopy);
+        }
         if with.is_none() {
             for alias in aliases {
                 let name = alias.name.clone();
@@ -126,8 +132,12 @@ impl<'a> Checker<'a> {
         if let Some((with, (trait_index, alias_types))) = with.zip(trait_index.zip(impl_aliases)) {
             let implemented: Vec<_> = functions.iter().zip(&indexes).collect();
             self.infer_impl_aliases(ty, with, trait_index, alias_types, &implemented);
+            // An alias can be a parameter that the `impl` constrains to
+            // `Copy`.
             if let Some(self_ty) = &self_ty {
-                self.check_alias_copyable(self_ty, with, aliases, alias_types);
+                self.in_impl(Some(self_ty.clone()), (None, constraints), |checker| {
+                    checker.check_alias_copyable(self_ty, with, aliases, alias_types);
+                });
             }
         }
         let mut implemented: HashMap<_, _> = functions
@@ -430,10 +440,10 @@ impl<'a> Checker<'a> {
         }
         Some(index)
     }
-    /// Checks that `impl self_ty with trait_name` gives no alias a unique
-    /// type, at `alias_types` in `impl_aliases`, unless `self_ty` is unique.
-    /// Generic code constrained to the trait uses its aliases as types it
-    /// can copy, and only a type that isn't unique can be a generic
+    /// Checks that `impl self_ty with trait_name` gives every alias a `Copy`
+    /// type, at `alias_types` in `impl_aliases`, unless `self_ty` isn't
+    /// `Copy` either. Generic code constrained to the trait uses its aliases
+    /// as types it can copy, and only a `Copy` type can be a generic
     /// argument. A given alias is reported where it's written in `aliases`,
     /// and an inferred one at the trait's name.
     fn check_alias_copyable(
@@ -443,13 +453,13 @@ impl<'a> Checker<'a> {
         aliases: &[ast::Alias],
         alias_types: usize,
     ) {
-        if self.is_unique(self_ty) {
+        if !self.is_copy(self_ty) {
             return;
         }
         let mut found: Vec<_> = self.impl_aliases[alias_types]
             .iter()
             .filter_map(|(&alias, ty)| match ty {
-                ImplAliasType::Known(Some(ty)) if self.is_unique(ty) => Some((alias, ty.clone())),
+                ImplAliasType::Known(Some(ty)) if !self.is_copy(ty) => Some((alias, ty.clone())),
                 _ => None,
             })
             .collect();
@@ -460,7 +470,7 @@ impl<'a> Checker<'a> {
                 .iter()
                 .find(|written| written.name == alias)
                 .map_or(trait_name.span, |written| written.span);
-            let error = CheckError::UniqueAlias {
+            let error = CheckError::NotCopyAlias {
                 ty: self_ty.clone(),
                 alias: alias.to_string(),
                 found,
@@ -641,6 +651,42 @@ impl<'a> Checker<'a> {
             }
         }
         pending
+    }
+    /// Opts the type that `ty` names out of `Copy`, for `impl ty with
+    /// ~trait_name {}`, which can only opt out of `Copy`. Only the file
+    /// declaring the type can, so whether it's `Copy` never depends on which
+    /// files are checked, and a generic type opts out every type made from
+    /// it.
+    pub(super) fn opt_out(&mut self, ty: &Name, trait_name: &Name) {
+        let Some(trait_index) = self.resolve_trait(trait_name) else {
+            return;
+        };
+        if trait_index != self.std_trait("Copy") {
+            let error = CheckError::OptedOutOfTrait(trait_name.to_string());
+            self.error(trait_name.span, error);
+            return;
+        }
+        let (file, template, id) = match self.lookup_binding(ty) {
+            Ok(Binding::Generic(template)) => (self.templates[template].file, Some(template), None),
+            Ok(Binding::Alias(_)) => {
+                self.error(ty.span, CheckError::OptedOutAlias(ty.to_string()));
+                return;
+            }
+            _ => match self.resolve_named_type(ty) {
+                Some(found) => (self.types[found.id].file, None, Some(found.id)),
+                None => return,
+            },
+        };
+        if file != self.cx.file {
+            self.error(ty.span, CheckError::OptedOutElsewhere(ty.to_string()));
+            return;
+        }
+        if let Some(template) = template {
+            self.templates[template].not_copy = true;
+        }
+        if let Some(id) = id {
+            self.types[id].not_copy = true;
+        }
     }
     /// Finds the trait called `name`, returning its index into `traits`.
     pub(super) fn resolve_trait(&mut self, name: &Name) -> Option<usize> {

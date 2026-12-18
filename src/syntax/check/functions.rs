@@ -435,9 +435,9 @@ impl<'a> Checker<'a> {
         let Some(ty) = self.function_type(&function, span) else {
             return Typed::UNKNOWN;
         };
-        // An `Fn` is generic, so it can't take or return a unique type.
+        // An `Fn` is generic, so it can only take and return `Copy` types.
         if let Some((_, args)) = self.found_args(&ty)
-            && let Some(error) = self.unique_arg(self.std_template("Fn"), &args)
+            && let Some(error) = self.not_copy_arg(self.std_template("Fn"), &args)
         {
             self.error(span, error);
             return Typed::UNKNOWN;
