@@ -383,6 +383,15 @@ pub enum CheckError {
         by: String,
         when: Consumption,
     },
+    /// A value of a type that isn't `Copy`, part of the local `whole`, was
+    /// used after `whole` was consumed by what `by` says, or given a new
+    /// value if that's `None`, on the paths `when` says.
+    UsedAfterWholeConsumed {
+        name: String,
+        whole: String,
+        by: Option<String>,
+        when: Consumption,
+    },
     /// A value of a type that isn't `Copy` was consumed where it's only
     /// borrowed.
     ConsumedBorrowed { name: String, borrowed: Borrowed },
@@ -963,6 +972,33 @@ impl fmt::Display for CheckError {
                      the loop"
                 ),
             },
+            Self::UsedAfterWholeConsumed {
+                name,
+                whole,
+                by,
+                when,
+            } => {
+                let what = match by {
+                    Some(by) => format!("consumed by {by}"),
+                    None => "given a new value".to_string(),
+                };
+                match when {
+                    Consumption::Always => write!(
+                        f,
+                        "cannot use `{name}` because it's part of `{whole}`, which was {what}"
+                    ),
+                    Consumption::Sometimes => write!(
+                        f,
+                        "cannot use `{name}` because it's part of `{whole}`, which might have \
+                         been {what}"
+                    ),
+                    Consumption::EarlierRun => write!(
+                        f,
+                        "cannot use `{name}` because it's part of `{whole}`, which was {what} in \
+                         an earlier run of the loop"
+                    ),
+                }
+            }
             Self::ConsumedBorrowed { name, borrowed } => match borrowed {
                 Borrowed::Parameter => write!(
                     f,

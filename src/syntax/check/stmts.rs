@@ -80,7 +80,7 @@ impl<'a> Checker<'a> {
         let (file, name, type_name, value) = (global.file, global.name, global.ty, global.value);
         self.globals[index].state = LazyType::Checking;
         let start = self.errors.len();
-        let Typed { ty, expr } = self.at_top_level(file, None, |checker| {
+        let (Typed { ty, expr }, _) = self.at_top_level(file, None, |checker| {
             checker.decl_type((Mutability::Let, name), type_name, value)
         });
         // It's only checked once, so its errors are kept even if it's
@@ -94,13 +94,15 @@ impl<'a> Checker<'a> {
     }
     /// Checks a `let` or `var` declaration's value, which consumes it,
     /// returning the type it's declared with, along with what the value
-    /// compiles to.
+    /// compiles to. A `let` in a function only borrows a value that's part
+    /// of a local, such as a field, rather than consuming it, so that local
+    /// is returned too, to make it part of that once it's declared.
     pub(super) fn decl_type(
         &mut self,
         (mutability, name): (Mutability, &str),
         type_name: Option<&TypeName>,
         value: &Expr,
-    ) -> Typed {
+    ) -> (Typed, Option<Root>) {
         // Checked before it's declared, so that `let x = x` refers to an
         // earlier `x`. The value takes its type from the explicit type, if
         // there is one.
@@ -110,7 +112,14 @@ impl<'a> Checker<'a> {
             Mutability::Let => "let",
             Mutability::Var => "var",
         };
-        self.consume_expr(value, found.as_ref(), &format!("`{keyword} {name}`"));
+        // A `var` can be changed, so it needs a value of its own.
+        let part_of = match mutability {
+            Mutability::Let if self.cx.current_fn.is_some() && !is_whole(value) => self.root(value),
+            _ => None,
+        };
+        if part_of.is_none() {
+            self.consume_expr(value, found.as_ref(), &format!("`{keyword} {name}`"));
+        }
 
         // An explicit type takes precedence over the value's type, so later
         // uses are checked against what the programmer wrote.
@@ -121,7 +130,7 @@ impl<'a> Checker<'a> {
             }
             None => found,
         };
-        Typed { ty, expr }
+        (Typed { ty, expr }, part_of)
     }
     /// Checks `stmts` in a new scope, so their declarations aren't visible
     /// afterwards, returning what they compile to, and whether they never
@@ -174,10 +183,11 @@ impl<'a> Checker<'a> {
                 ty: type_name,
                 value,
             } => {
-                let (Typed { ty, expr }, never) = self.evaluating(|checker| {
+                let ((Typed { ty, expr }, part_of), never) = self.evaluating(|checker| {
                     checker.decl_type((*mutability, name), type_name.as_ref(), value)
                 });
                 let local = self.declare_local(name, stmt.span, *mutability, ty);
+                self.bind_parts(part_of, local);
                 (Some(ir::Stmt::Assign { local, value: expr }), never)
             }
             StmtKind::Assign { name, value } => {
@@ -237,13 +247,10 @@ impl<'a> Checker<'a> {
             } => {
                 // The values the condition binds are only visible in the
                 // first block, which is the only one where its pattern
-                // matched, and so consumed what it consumes.
+                // matched.
                 self.cx.scopes.push(HashMap::new());
-                let (cond, never, matched) = self.condition(cond, "if");
+                let (cond, never) = self.condition(cond, "if");
                 let before = self.flow();
-                if let Some((moved, by)) = matched {
-                    self.consume(moved, &by);
-                }
                 let (then_block, then_returns) = self.stmts(then_block);
                 self.cx.scopes.pop();
                 let then_flow = self.set_flow(before.clone());
@@ -265,14 +272,11 @@ impl<'a> Checker<'a> {
                 // The `else` block never finishes, so what it consumes is
                 // never consumed after it.
                 self.cx.scopes.push(HashMap::new());
-                let (cond, never, matched) = self.condition(cond, "require");
+                let (cond, never) = self.condition(cond, "require");
                 let bindings = self.cx.scopes.pop().expect("pushed above");
                 let before = self.flow();
                 let (else_block, else_returns) = self.block(else_block);
                 self.set_flow(before);
-                if let Some((moved, by)) = matched {
-                    self.consume(moved, &by);
-                }
                 // Once the condition is known to be `Never`, the `else` block
                 // can never run, so it doesn't matter whether it finishes.
                 if !never && !else_returns {
@@ -477,15 +481,15 @@ impl<'a> Checker<'a> {
     /// Checks the condition of the statement starting with `keyword`, which
     /// is either a `Bool`, or a value and a pattern, which doesn't have to
     /// match every value it could be. The values the pattern binds are
-    /// declared in the current scope. Returns what it compiles to, or `None`
-    /// if its pattern has an error or its value's type is unknown, along with
-    /// whether it evaluates a `Never`, and what its pattern consumes where it
-    /// matches, as `Checker::pattern_move` says.
+    /// declared in the current scope, as parts of what the value is part of.
+    /// Returns what it compiles to, or `None` if its pattern has an error or
+    /// its value's type is unknown, along with whether it evaluates a
+    /// `Never`.
     pub(super) fn condition(
         &mut self,
         cond: &'a Condition,
         keyword: &'static str,
-    ) -> (Option<CheckedCondition>, bool, Option<(Move, String)>) {
+    ) -> (Option<CheckedCondition>, bool) {
         match cond {
             Condition::Bool(cond) => {
                 let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.expr(cond));
@@ -494,13 +498,14 @@ impl<'a> Checker<'a> {
                 {
                     self.error(cond.span, CheckError::ConditionNotBool { keyword, found });
                 }
-                (Some(CheckedCondition::Bool(expr)), never, None)
+                (Some(CheckedCondition::Bool(expr)), never)
             }
             Condition::Match { value, pattern } => {
                 let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.expr(value));
+                let root = self.root(value);
                 let first = self.local_count();
                 let (checked, _) = self.pattern(pattern, ty.as_ref());
-                let matched = self.pattern_move(value, first, pattern);
+                self.bind_parts(root, first);
                 let lowered = ty
                     .zip(checked)
                     .map(|(ty, pattern)| CheckedCondition::Match {
@@ -508,7 +513,7 @@ impl<'a> Checker<'a> {
                         ty: ty.id,
                         pattern,
                     });
-                (lowered, never, matched)
+                (lowered, never)
             }
         }
     }
@@ -540,11 +545,12 @@ impl<'a> Checker<'a> {
         arms: &'a [MatchArm],
     ) -> (Option<ir::Stmt>, bool) {
         let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.expr(value));
+        let root = self.root(value);
         let mut lowered = vec![];
         let mut spaces = vec![];
         let mut returns = true;
-        // Each arm starts with what was consumed before the `match`, and
-        // consumes what its pattern does.
+        // Each arm starts with what was consumed before the `match`. Its
+        // pattern's bindings are parts of what the value is part of.
         let before = self.flow();
         let mut paths = vec![];
         for arm in arms {
@@ -555,9 +561,7 @@ impl<'a> Checker<'a> {
             self.set_flow(before.clone());
             let first = self.local_count();
             let (pattern, space) = self.pattern(&arm.pattern, ty.as_ref());
-            if let Some((moved, by)) = self.pattern_move(value, first, &arm.pattern) {
-                self.consume(moved, &by);
-            }
+            self.bind_parts(root.clone(), first);
             let (body, arm_returns) = self.stmts(&arm.body);
             self.cx.scopes.pop();
             paths.push((self.flow(), arm_returns));
@@ -596,11 +600,10 @@ impl<'a> Checker<'a> {
         value: &Expr,
     ) -> (Option<ir::Stmt>, bool) {
         let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.expr(value));
+        let root = self.root(value);
         let first = self.local_count();
         let destructured = self.destructured(pattern, ty, expr);
-        if let Some((moved, by)) = self.pattern_move(value, first, pattern) {
-            self.consume(moved, &by);
-        }
+        self.bind_parts(root, first);
         (destructured, never)
     }
     /// Checks `pattern = value`, where `value` has the type `ty` and compiles

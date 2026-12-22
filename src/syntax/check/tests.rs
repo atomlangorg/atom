@@ -11031,24 +11031,161 @@ fn consuming_part_of_a_value_consumes_all_of_it() {
             let pair = Pair.new()
             // Reading a field that's `Copy` only borrows it.
             let id = pair.left.id + pair.right.id
-            let left = pair.left
-            let right = pair.right
+            take(pair.left)
+            take(pair.right)
         }
         ";
     assert_eq!(
         check_top(&format!("{TOKENS}{src}")),
         Err(vec![used_after_consumed(
             "pair",
-            "`let left`",
+            "`take`",
             Consumption::Always
         )])
     );
 }
 
 #[test]
-fn patterns_consume_what_they_bind_when_they_match() {
-    let pattern = "the pattern `.full.new(let token)`";
-    // Each arm of a `match` consumes what its own pattern binds.
+fn lets_borrow_what_their_values_are_part_of_until_they_are_consumed() {
+    let pair = "
+        group Pair {
+            left: Token
+            right: Token
+        }
+
+        impl Pair {
+            static fn new() -> Self {
+                return Self { left: Token.new(), right: Token.new() }
+            }
+        }
+        ";
+    let src = |body: &str| format!("{TOKENS}{pair}\nfn body() {{\n{body}\n}}");
+    // Each is part of `pair`, which can still be used, so they only borrow it.
+    let body = "
+        let pair = Pair.new()
+        let left = pair.left
+        let right = pair.right
+        let id = left.id + right.id + pair.left.id
+        let again = pair
+        ";
+    assert_eq!(check_top(&src(body)), Ok(()));
+    // Consuming one consumes all of `pair`, so the other can't be used.
+    let body = "
+        let pair = Pair.new()
+        let left = pair.left
+        let right = pair.right
+        take(left)
+        let id = right.id
+        ";
+    assert_eq!(
+        check_top(&src(body)),
+        Err(vec![CheckError::UsedAfterWholeConsumed {
+            name: "right".to_string(),
+            whole: "pair".to_string(),
+            by: Some("`take`".to_string()),
+            when: Consumption::Always,
+        }])
+    );
+    assert_eq!(
+        messages_top(&src(body)),
+        ["cannot use `right` because it's part of `pair`, which was consumed by `take`"]
+    );
+    // Nor can they once `pair` is consumed, or given a new value.
+    let body = "
+        var pair = Pair.new()
+        let left = pair.left
+        let right = pair.right
+        let ready = true
+        if ready {
+            take(pair.left)
+        }
+        let id = left.id
+        pair = Pair.new()
+        let again = right.id
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        [
+            "cannot use `left` because it's part of `pair`, which might have been consumed by \
+             `take`",
+            "cannot use `right` because it's part of `pair`, which was given a new value",
+        ]
+    );
+    // A `var` can be changed, so it consumes what it's given. So does a `let`
+    // of a whole local.
+    let body = "
+        let pair = Pair.new()
+        var left = pair.left
+        let right = pair.right
+        ";
+    assert_eq!(
+        check_top(&src(body)),
+        Err(vec![used_after_consumed(
+            "pair",
+            "`var left`",
+            Consumption::Always
+        )])
+    );
+    let body = "
+        let pair = Pair.new()
+        let left = pair.left
+        let owned = left
+        let id = pair.right.id
+        ";
+    assert_eq!(
+        check_top(&src(body)),
+        Err(vec![used_after_consumed(
+            "pair",
+            "`let owned`",
+            Consumption::Always
+        )])
+    );
+    // A call can't consume part of what it borrows.
+    let body = "
+        let pair = Pair.new()
+        let left = pair.left
+        both(left, and: pair.left)
+        ";
+    let both = "fn both(_ token: Token, and other: consuming Token) {}";
+    assert_eq!(
+        check_top(&format!("{}\n{both}", src(body))),
+        Err(vec![CheckError::ConsumedWhileLent("pair".to_string())])
+    );
+    // Using one in a loop after a run consumed what it's part of uses it
+    // after that.
+    let body = "
+        let pair = Pair.new()
+        let left = pair.left
+        loop {
+            let id = left.id
+            take(pair.right)
+        }
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        [
+            "cannot use `left` because it's part of `pair`, which was consumed by `take` in an \
+             earlier run of the loop",
+            "cannot use `pair` because it was consumed by `take` in an earlier run of the loop",
+        ]
+    );
+}
+
+#[test]
+fn patterns_bind_parts_of_what_they_match() {
+    // Binding part of a value only borrows it, until what's bound is
+    // consumed.
+    let src = "
+        let slot = Slot.full.new(Token.new())
+        match slot {
+            .full.new(let token) => {
+                let id = token.id
+            }
+            .empty.new(_) => {}
+        }
+        let again = slot
+        ";
+    assert_eq!(check_tokens(src), Ok(()));
     let src = "
         let slot = Slot.full.new(Token.new())
         match slot {
@@ -11063,7 +11200,7 @@ fn patterns_consume_what_they_bind_when_they_match() {
         check_tokens(src),
         Err(vec![used_after_consumed(
             "slot",
-            pattern,
+            "`take`",
             Consumption::Sometimes
         )])
     );
@@ -11102,20 +11239,26 @@ fn patterns_consume_what_they_bind_when_they_match() {
         check_tokens(src),
         Err(vec![used_after_consumed(
             "slot",
-            pattern,
+            "`take`",
             Consumption::Always
         )])
     );
+    // A pattern's bindings don't overlap, so consuming one leaves the others,
+    // even while a call borrows them.
     let src = "
-        let pair = (left: Token.new(), right: 1)
-        (left: let token, right: _) = pair
-        let again = pair.right
+        let pair = (left: Token.new(), right: Token.new())
+        (left: let left, right: let right) = pair
+        let id = pair.left.id
+        both(left, and: right)
+        take(left)
+        let again = pair.left
         ";
+    let src = &format!("{src}\n}}\nfn both(_ token: Token, and other: consuming Token) {{");
     assert_eq!(
         check_tokens(src),
         Err(vec![used_after_consumed(
             "pair",
-            "the pattern `(left: let token, right: _)`",
+            "`both`",
             Consumption::Always
         )])
     );
@@ -11874,17 +12017,33 @@ fn list_elements_are_part_of_the_list() {
         let longer = numbers.append(2)
         ";
     assert_eq!(check_body(src), Ok(()));
+    // So does giving it a name, until the list changes.
+    let src = "
+        var lists = List<List<Int>>.new().append(List<Int>.new())
+        let inner = lists.first().unwrap()
+        let count = lists.count + inner.count
+        lists = lists.append(List<Int>.new())
+        let again = inner.count
+        ";
+    assert_eq!(
+        messages(src),
+        [
+            "cannot use `inner` because it's part of `lists`, which was consumed by \
+             `List<List<Int>>.append`"
+        ]
+    );
     // Consuming an element consumes the list, like consuming a field.
     let src = "
         let lists = List<List<Int>>.new()
         let inner = lists.first().unwrap()
+        let longer = inner.append(1)
         let count = lists.count
         ";
     assert_eq!(
         check_body(src),
         Err(vec![used_after_consumed(
             "lists",
-            "`let inner`",
+            "`List<Int>.append`",
             Consumption::Always
         )])
     );
@@ -11907,19 +12066,26 @@ fn list_elements_are_part_of_the_list() {
     // A borrowed list's elements are borrowed too.
     let src = "
         fn count(of lists: List<List<Int>>) -> IntU {
-            return lists.first().unwrap().count
+            let inner = lists.first().unwrap()
+            return inner.count
         }
 
         fn taken(from lists: List<List<Int>>) -> List<Int> {
             return lists.first().unwrap()
         }
+
+        fn named(from lists: List<List<Int>>) -> List<Int> {
+            let inner = lists.first().unwrap()
+            return inner
+        }
         ";
-    assert_eq!(pointed_at_top(src), ["lists.first().unwrap()"]);
+    assert_eq!(pointed_at_top(src), ["lists.first().unwrap()", "inner"]);
     assert_eq!(
         messages_top(src),
         [
             "cannot consume `lists` because it's a parameter, which is borrowed unless it's \
-             declared `consuming`"
+             declared `consuming`",
+            "cannot consume `inner` because it's part of a borrowed value",
         ]
     );
     // Copying a list would copy its elements.
@@ -12013,6 +12179,11 @@ fn methods_return_part_of_self_with_borrowing() {
 
             fn whole() -> borrowing Self {{
                 return self
+            }}
+
+            fn named() -> borrowing Token {{
+                let token = self.token
+                return token
             }}
 
             fn other(_ wallet: Wallet) -> borrowing Token {{

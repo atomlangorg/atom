@@ -28,10 +28,11 @@
 // Its elements can be of a type that isn't `Copy` either, such as in
 // `List<List<Int>>`. `element`, `first` and `last` give an element as part
 // of the list, like a field: using it borrows the list, as in
-// `lists.first().unwrap().count`, so the list can still be used afterwards,
-// and consuming it consumes the list, unless it's `Copy`, in which case it's
-// copied. Taking an element out with `remove` keeps the list instead. A list
-// of elements that aren't `Copy` has no `clone`.
+// `lists.first().unwrap().count` or `let inner = lists.first().unwrap()`,
+// so the list can still be used afterwards, and consuming it consumes the
+// list, unless it's `Copy`, in which case it's copied. Taking an element out
+// with `remove` keeps the list instead. A list of elements that aren't
+// `Copy` has no `clone`.
 //
 // Elements are numbered from 0, so an element's index is from 0 to one less
 // than `count`. Functions given an index past that give `none` or `false`,

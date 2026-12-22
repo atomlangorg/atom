@@ -84,7 +84,7 @@ mod types;
 pub use errors::{Borrowed, CheckError, Consumption, MemberKind};
 use exprs::{Member, Receiver, Typed, call, split};
 use overloads::OverloadCall;
-use ownership::{Flow, Move};
+use ownership::{Flow, Part, Root, is_whole};
 use patterns::Space;
 use types::int_range;
 
@@ -712,10 +712,9 @@ struct FnContext<'a> {
     returns_borrowed: bool,
     /// The locals that are borrowed, so they can't be consumed, and why.
     borrowed: HashMap<usize, Borrowed>,
-    /// For each local bound by a pattern from part of a borrowed local, the
-    /// parameter or `self` it's part of, or nothing if it's part of a
-    /// top-level value.
-    parts_of: HashMap<usize, usize>,
+    /// The locals bound by `let`s and patterns from part of another local,
+    /// by their indexes. A part of a borrowed value is also in `borrowed`.
+    parts: HashMap<usize, Part>,
     /// The locals borrowed by the calls whose operands are being checked,
     /// which can't be consumed until those calls are made.
     lent: Vec<usize>,

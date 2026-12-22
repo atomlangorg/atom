@@ -22,8 +22,7 @@
 //! `Copy` as a field, an option's value or a tuple's element. A value of a
 //! type that isn't `Copy` is consumed by anything that takes it: `let` and
 //! `var`, assigning it, `return`, building a group or tuple with it, passing
-//! it to a `consuming` parameter, calling a `consuming fn` on it, or matching
-//! it with a pattern that binds a part of it that isn't `Copy`. A local
+//! it to a `consuming` parameter, or calling a `consuming fn` on it. A local
 //! can't be used once it's been consumed on any path to where it's used,
 //! until a `var` is given a new value. Consuming part of a local, such as a
 //! field, consumes all of it.
@@ -33,9 +32,18 @@
 //! reading a field of it that's `Copy`. A parameter that isn't `consuming`,
 //! and `self` in a method that isn't a `consuming fn`, are borrowed from the
 //! caller, which still has them, so they can't be consumed, and neither can
-//! what a pattern binds from them. Nor can top-level values, which other
-//! top-level values use in any order. Values of `Copy` types are copied, so
-//! nothing about them is tracked, and consuming them copies them.
+//! their parts. Nor can top-level values, which other top-level values use
+//! in any order. Values of `Copy` types are copied, so nothing about them is
+//! tracked, and consuming them copies them.
+//!
+//! A `let` of part of a local, as in `let members = team.members`, and what
+//! a pattern binds from one, are parts of it rather than values of their
+//! own, so they only borrow it, and it can still be used. Consuming one
+//! consumes the local, as consuming its part would, and so its other parts,
+//! apart from those bound by the same pattern, which don't overlap. And once
+//! the local is consumed or given a new value, its parts can't be used. A
+//! `let` of a whole local still consumes it, and so does a `var`, which can
+//! be changed, so it needs a value of its own.
 //!
 //! A `consuming fn` only consumes the value it's called on once its arguments
 //! have been evaluated, when it's called, so they can still use it, as in
@@ -86,9 +94,61 @@ pub(super) struct Flow {
 /// What consumed a local, and on which paths.
 #[derive(Debug, Clone)]
 struct Consumed {
-    /// What consumed it, as messages show it, such as `` `List<Int>.append` ``.
-    by: String,
+    why: Ended,
     when: Consumption,
+}
+
+/// Why a local can't be used any more.
+#[derive(Debug, Clone)]
+enum Ended {
+    /// It was consumed by what's shown, as messages show it, such as
+    /// `` `List<Int>.append` ``.
+    Consumed(String),
+    /// It's part of the local `whole`, which was consumed by what's shown,
+    /// or given a new value if that's `None`.
+    Whole { whole: String, by: Option<String> },
+}
+
+impl Consumed {
+    /// Ended on every path, as `why` says.
+    fn always(why: Ended) -> Self {
+        Self {
+            why,
+            when: Consumption::Always,
+        }
+    }
+    /// The error for using `name` after it was ended this way, on the paths
+    /// `when` says.
+    fn used(&self, name: String, when: Consumption) -> CheckError {
+        match &self.why {
+            Ended::Consumed(by) => CheckError::UsedAfterConsumed {
+                name,
+                by: by.clone(),
+                when,
+            },
+            Ended::Whole { whole, by } => CheckError::UsedAfterWholeConsumed {
+                name,
+                whole: whole.clone(),
+                by: by.clone(),
+                when,
+            },
+        }
+    }
+}
+
+/// A local that a `let` or a pattern bound from part of another local,
+/// which it borrows rather than consuming. Consuming it consumes the other
+/// local instead, and so the other local's other parts, unless the other
+/// local is borrowed, in which case it can't be consumed.
+#[derive(Debug, Clone)]
+pub(super) struct Part {
+    /// The local it's part of, which isn't part of another.
+    of: usize,
+    /// What that's called, for messages.
+    whole: String,
+    /// The first local bound along with it, by the same `let` or pattern,
+    /// which only binds parts that don't overlap.
+    group: usize,
 }
 
 impl Flow {
@@ -111,6 +171,29 @@ impl Flow {
             ours.retain(|local| theirs.contains(local));
         }
         self
+    }
+    /// Records that `local` is ended on every path as `consumed` says, unless
+    /// it already was.
+    fn end(&mut self, local: usize, consumed: Consumed) {
+        match self.consumed.entry(local) {
+            Entry::Occupied(earlier) if earlier.get().when == Consumption::Always => {}
+            Entry::Occupied(mut earlier) => {
+                earlier.insert(consumed);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(consumed);
+            }
+        }
+    }
+}
+
+/// Whether `expr` is a whole local or top-level value, rather than part of
+/// one.
+pub(super) fn is_whole(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Var(_) | ExprKind::SelfValue => true,
+        ExprKind::Paren(value) => is_whole(value),
+        _ => false,
     }
 }
 
@@ -240,26 +323,74 @@ impl<'a> Checker<'a> {
             self.error(moved.span, CheckError::ConsumedBorrowed { name, borrowed });
             return;
         }
-        if function.lent.contains(&local) {
+        let part = function.parts.get(&local).cloned();
+        if self.lent_overlaps(local, part.as_ref()) {
             self.error(moved.span, CheckError::ConsumedWhileLent(name));
             return;
         }
-        let consumed = Consumed {
-            by: by.to_string(),
-            when: Consumption::Always,
+        let flow = &mut self.function().flow;
+        let consumed = Consumed::always(Ended::Consumed(by.to_string()));
+        let earlier = flow.consumed.insert(local, consumed.clone());
+        // Consuming part of a local consumes the local, along with its other
+        // parts, apart from those bound along with this one, which don't
+        // overlap it.
+        let (whole, group) = match part {
+            Some(part) => {
+                flow.end(part.of, consumed);
+                (part.of, Some(part.group))
+            }
+            None => (local, None),
         };
+        self.end_parts(whole, group, Some(by));
         // It was consumed after it was evaluated, such as by another of a
         // call's arguments, so the value being consumed may no longer exist.
-        if let Some(earlier) = function.flow.consumed.insert(local, consumed)
+        if let Some(earlier) = earlier
             && moved.live
         {
-            let error = CheckError::UsedAfterConsumed {
-                name,
-                by: earlier.by,
-                when: earlier.when,
-            };
-            self.error(moved.span, error);
+            self.error(moved.span, earlier.used(name, earlier.when));
         }
+    }
+    /// Ends the parts of the local `whole` that `let`s and patterns bound,
+    /// apart from those bound by `group`, since `whole` was consumed by what
+    /// `by` shows, or given a new value if that's `None`.
+    fn end_parts(&mut self, whole: usize, group: Option<usize>, by: Option<&str>) {
+        let function = self.function();
+        let parts = function
+            .parts
+            .iter()
+            .filter(|(_, part)| part.of == whole && Some(part.group) != group);
+        let ended: Vec<_> = parts
+            .map(|(&local, part)| (local, part.whole.clone()))
+            .collect();
+        for (local, whole) in ended {
+            let by = by.map(str::to_string);
+            let consumed = Consumed::always(Ended::Whole { whole, by });
+            function.flow.end(local, consumed);
+        }
+    }
+    /// Whether the calls being checked borrow anything that overlaps
+    /// `local`, which is `part` of another local if that's given: `local`
+    /// itself, and either the local it's part of and that local's parts not
+    /// bound along with it, or its own parts.
+    fn lent_overlaps(&self, local: usize, part: Option<&Part>) -> bool {
+        let function = self
+            .cx
+            .current_fn
+            .as_ref()
+            .expect("only functions have locals");
+        function.lent.iter().any(|lent| {
+            let other = function.parts.get(lent);
+            *lent == local
+                || match part {
+                    Some(part) => {
+                        *lent == part.of
+                            || other.is_some_and(|other| {
+                                other.of == part.of && other.group != part.group
+                            })
+                    }
+                    None => other.is_some_and(|other| other.of == local),
+                }
+        })
     }
     /// Consumes `expr`, of type `ty`, with what's shown as `by`, straight
     /// after it's evaluated, if it isn't `Copy` and is part of a local or
@@ -314,11 +445,7 @@ impl<'a> Checker<'a> {
             return;
         };
         if let Some(consumed) = function.flow.consumed.get(&local) {
-            let error = CheckError::UsedAfterConsumed {
-                name: name.to_string(),
-                by: consumed.by.clone(),
-                when: consumed.when,
-            };
+            let error = consumed.used(name.to_string(), consumed.when);
             self.error(span, error);
             return;
         }
@@ -335,13 +462,15 @@ impl<'a> Checker<'a> {
         }
     }
     /// Records that `local` has been given a new value, so it can be used
-    /// again even if it was consumed.
+    /// again even if it was consumed. Its parts are part of the value it had
+    /// before, so they can't be.
     pub(super) fn reassign(&mut self, local: usize) {
         let flow = &mut self.function().flow;
         flow.consumed.remove(&local);
         for reassigned in &mut flow.reassigned {
             reassigned.insert(local);
         }
+        self.end_parts(local, None, None);
     }
     /// The function whose body is being checked.
     fn function(&mut self) -> &mut FnContext<'a> {
@@ -372,17 +501,47 @@ impl<'a> Checker<'a> {
             .reduce(Flow::join);
         self.set_flow(joined.unwrap_or(before));
     }
-    /// Marks every local from `first` on as part of a borrowed value: the
-    /// local `of`, or a top-level value if that's `None`.
-    fn borrow_locals(&mut self, first: usize, of: Option<usize>) {
-        let function = self.function();
-        // Part of a part of a value is part of that value.
-        let of = of.map(|of| function.parts_of.get(&of).copied().unwrap_or(of));
-        for local in first..function.locals.len() {
-            function.borrowed.insert(local, Borrowed::Part);
-            if let Some(of) = of {
-                function.parts_of.insert(local, of);
+    /// Makes the locals from `first` on, which a `let` or a pattern bound
+    /// from a value that's part of `root`, found before they were declared,
+    /// parts of `root` too, unless they're `Copy`. So they borrow it rather
+    /// than consuming it, and can't be consumed if it's borrowed. A new
+    /// value, without a root, is theirs.
+    pub(super) fn bind_parts(&mut self, root: Option<Root>, first: usize) {
+        let locals = self.function().locals[first..].to_vec();
+        let bound: Vec<_> = (first..)
+            .zip(locals)
+            .filter(|(_, ty)| ty.as_ref().is_some_and(|ty| !self.is_copy(ty)))
+            .map(|(local, _)| local)
+            .collect();
+        let (local, name) = match root {
+            Some(Root::Local { local, name }) if !bound.is_empty() => (local, name),
+            Some(Root::Global(_)) => {
+                let function = self.function();
+                for local in bound {
+                    function.borrowed.insert(local, Borrowed::Part);
+                }
+                return;
             }
+            _ => return,
+        };
+        let function = self.function();
+        let borrowed = function.borrowed.contains_key(&local);
+        // Part of a part of a local is part of that local.
+        let (of, whole) = match function.parts.get(&local) {
+            Some(part) => (part.of, part.whole.clone()),
+            None => (local, name),
+        };
+        for local in bound {
+            if borrowed {
+                function.borrowed.insert(local, Borrowed::Part);
+            }
+            let whole = whole.clone();
+            let part = Part {
+                of,
+                whole,
+                group: first,
+            };
+            function.parts.insert(local, part);
         }
     }
     /// Checks `value`, of type `ty`, returned by a method that returns
@@ -398,7 +557,7 @@ impl<'a> Checker<'a> {
         let name = match &moved.root {
             Root::Local { local, name } => {
                 let function = self.function();
-                if *function.parts_of.get(local).unwrap_or(local) == SELF {
+                if function.parts.get(local).map_or(*local, |part| part.of) == SELF {
                     return;
                 }
                 if !function.borrowed.contains_key(local) {
@@ -410,45 +569,6 @@ impl<'a> Checker<'a> {
             Root::Global(name) => name.clone(),
         };
         self.error(moved.span, CheckError::ReturnedBorrowed(name));
-    }
-    /// What matching `value` with `pattern` consumes when it matches, along
-    /// with how that's shown, where the values the pattern binds are the
-    /// locals from `first` on. If it binds a part of a local that isn't
-    /// `Copy`, it consumes the local, unless the local is borrowed, in which
-    /// case its bindings are borrowed too. Patterns only borrow other
-    /// values, and a new value isn't anywhere else to consume.
-    pub(super) fn pattern_move(
-        &mut self,
-        value: &Expr,
-        first: usize,
-        pattern: &Pattern,
-    ) -> Option<(Move, String)> {
-        let bound: Vec<_> = self.function().locals[first..]
-            .iter()
-            .flatten()
-            .cloned()
-            .collect();
-        if bound.iter().all(|ty| self.is_copy(ty)) {
-            return None;
-        }
-        let root = self.root(value)?;
-        let local = match &root {
-            Root::Local { local, .. } => *local,
-            Root::Global(_) => {
-                self.borrow_locals(first, None);
-                return None;
-            }
-        };
-        if self.function().borrowed.contains_key(&local) {
-            self.borrow_locals(first, Some(local));
-            return None;
-        }
-        let moved = Move {
-            root,
-            span: value.span,
-            live: self.consumed(local).is_none(),
-        };
-        Some((moved, format!("the pattern `{pattern}`")))
     }
     /// Starts checking the block of a loop, returning which locals were
     /// consumed before it, for `end_loop`.
@@ -483,12 +603,7 @@ impl<'a> Checker<'a> {
         repeated.sort_by_key(|(local, _)| *local);
         for (local, consumed) in &repeated {
             if let Some((name, span)) = loop_.exposed.remove(local) {
-                let error = CheckError::UsedAfterConsumed {
-                    name,
-                    by: consumed.by.clone(),
-                    when: Consumption::EarlierRun,
-                };
-                self.error(span, error);
+                self.error(span, consumed.used(name, Consumption::EarlierRun));
             }
         }
         // So can a `break` or `continue` of a loop around it, which leaves it
@@ -497,7 +612,7 @@ impl<'a> Checker<'a> {
             for (local, consumed) in &repeated {
                 if !flow.reassigned[depth].contains(local) {
                     flow.consumed.entry(*local).or_insert_with(|| Consumed {
-                        by: consumed.by.clone(),
+                        why: consumed.why.clone(),
                         when: Consumption::EarlierRun,
                     });
                 }
