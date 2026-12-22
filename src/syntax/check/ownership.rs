@@ -41,9 +41,13 @@
 //! own, so they only borrow it, and it can still be used. Consuming one
 //! consumes the local, as consuming its part would, and so its other parts,
 //! apart from those bound by the same pattern, which don't overlap. And once
-//! the local is consumed or given a new value, its parts can't be used. A
-//! `let` of a whole local still consumes it, and so does a `var`, which can
-//! be changed, so it needs a value of its own.
+//! the local is consumed or given a new value, its parts can't be used,
+//! except to copy a `Copy` value out of their own fields, as in
+//! `members.count`, which they hold themselves, so it can't have changed or
+//! gone. Anything else could use what they point to, which whatever has the
+//! local now could have changed or freed. A `let` of a whole local still
+//! consumes it, and so does a `var`, which can be changed, so it needs a
+//! value of its own.
 //!
 //! A `consuming fn` only consumes the value it's called on once its arguments
 //! have been evaluated, when it's called, so they can still use it, as in
@@ -116,6 +120,11 @@ impl Consumed {
             why,
             when: Consumption::Always,
         }
+    }
+    /// Whether it's a part whose whole was consumed or given a new value,
+    /// rather than consumed itself.
+    fn whole_ended(&self) -> bool {
+        matches!(self.why, Ended::Whole { .. })
     }
     /// The error for using `name` after it was ended this way, on the paths
     /// `when` says.
@@ -444,7 +453,10 @@ impl<'a> Checker<'a> {
         let Some(function) = self.cx.current_fn.as_mut() else {
             return;
         };
-        if let Some(consumed) = function.flow.consumed.get(&local) {
+        let copying_out = function.copying_out == Some(local);
+        if let Some(consumed) = function.flow.consumed.get(&local)
+            && !(copying_out && consumed.whole_ended())
+        {
             let error = consumed.used(name.to_string(), consumed.when);
             self.error(span, error);
             return;
@@ -454,11 +466,82 @@ impl<'a> Checker<'a> {
         let reassigned = &function.flow.reassigned;
         for (index, outer) in function.loops.iter_mut().enumerate() {
             if local < outer.first_local && !reassigned[index].contains(&local) {
-                outer
-                    .exposed
-                    .entry(local)
+                let uses = match copying_out {
+                    true => &mut outer.copied,
+                    false => &mut outer.exposed,
+                };
+                uses.entry(local)
                     .or_insert_with(|| (name.to_string(), span));
             }
+        }
+    }
+    /// Checks the receiver of a read of its field `field` with `check`. If
+    /// it's a part, as `bind_parts` says, or a field of one, as `pair.left`
+    /// is in `pair.left.id`, and that reads a `Copy` value, the value is
+    /// held by the part itself, so it's copied out without using what the
+    /// part is part of, which can have been consumed or given a new value.
+    pub(super) fn reading_field<T>(
+        &mut self,
+        receiver: &Expr,
+        field: &str,
+        check: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some(local) = self.copied_out(receiver, field) else {
+            return check(self);
+        };
+        let outer = self.function().copying_out.replace(local);
+        let checked = check(self);
+        self.function().copying_out = outer;
+        checked
+    }
+    /// The part that reading `field` of `receiver` copies a `Copy` value out
+    /// of, if it does, as `reading_field` says.
+    fn copied_out(&mut self, receiver: &Expr, field: &str) -> Option<usize> {
+        let mut base = receiver;
+        while let ExprKind::Field {
+            receiver: value, ..
+        }
+        | ExprKind::Paren(value) = &base.kind
+        {
+            base = value;
+        }
+        let ExprKind::Var(name) = &base.kind else {
+            return None;
+        };
+        let Ok(Binding::Value { local, .. }) = self.lookup(name) else {
+            return None;
+        };
+        if !self.cx.current_fn.as_ref()?.parts.contains_key(&local) {
+            return None;
+        }
+        // Its type is found without reporting its errors, which checking it
+        // reports.
+        let (ty, _) = self.trial(|checker| {
+            let ty = checker.field_path_type(receiver)?;
+            let Some(Member::Field(index)) = checker.member(&ty, field) else {
+                return None;
+            };
+            checker.field_type(&ty, index, receiver.span)
+        });
+        ty.filter(|ty| self.is_copy(ty)).map(|_| local)
+    }
+    /// The type of `expr`, a local or a field of one, or `None` if it's
+    /// unknown or something else.
+    fn field_path_type(&mut self, expr: &Expr) -> Option<Type> {
+        match &expr.kind {
+            ExprKind::Var(name) => match self.lookup(name) {
+                Ok(Binding::Value { ty, .. }) => ty,
+                _ => None,
+            },
+            ExprKind::Paren(value) => self.field_path_type(value),
+            ExprKind::Field { receiver, field } => {
+                let ty = self.field_path_type(receiver)?;
+                let Some(Member::Field(index)) = self.member(&ty, field) else {
+                    return None;
+                };
+                self.field_type(&ty, index, expr.span)
+            }
+            _ => None,
         }
     }
     /// Records that `local` has been given a new value, so it can be used
@@ -602,7 +685,15 @@ impl<'a> Checker<'a> {
         // Sorted so that errors are always found in the same order.
         repeated.sort_by_key(|(local, _)| *local);
         for (local, consumed) in &repeated {
-            if let Some((name, span)) = loop_.exposed.remove(local) {
+            // Copying a `Copy` value out of a part is fine once what it's
+            // part of has gone.
+            let copied = loop_.copied.remove(local);
+            let copied = copied.filter(|_| !consumed.whole_ended());
+            let first = [loop_.exposed.remove(local), copied]
+                .into_iter()
+                .flatten()
+                .min_by_key(|(_, span)| span.start);
+            if let Some((name, span)) = first {
                 self.error(span, consumed.used(name, Consumption::EarlierRun));
             }
         }

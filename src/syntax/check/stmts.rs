@@ -304,6 +304,7 @@ impl<'a> Checker<'a> {
                     broken: false,
                     first_local,
                     exposed: HashMap::new(),
+                    copied: HashMap::new(),
                     repeats: vec![],
                     breaks: vec![],
                 });

@@ -776,7 +776,10 @@ impl<'a> Checker<'a> {
         if let Some(inferred) = self.inferred_member(receiver, field, expected, span) {
             return inferred;
         }
-        let Some(receiver) = self.receiver(receiver, field, expected) else {
+        let checked = self.reading_field(receiver, field, |checker| {
+            checker.receiver(receiver, field, expected)
+        });
+        let Some(receiver) = checked else {
             return Typed::UNKNOWN;
         };
         let error = match receiver {

@@ -715,6 +715,10 @@ struct FnContext<'a> {
     /// The locals bound by `let`s and patterns from part of another local,
     /// by their indexes. A part of a borrowed value is also in `borrowed`.
     parts: HashMap<usize, Part>,
+    /// The part that the field read being checked copies a `Copy` value out
+    /// of, which it holds itself, so it can be read even once what it's
+    /// part of has been consumed or given a new value.
+    copying_out: Option<usize>,
     /// The locals borrowed by the calls whose operands are being checked,
     /// which can't be consumed until those calls are made.
     lent: Vec<usize>,
@@ -739,6 +743,10 @@ struct LoopContext<'a> {
     /// whatever was consumed by the end of the last run, so that's where a
     /// local consumed in an earlier run is used.
     exposed: HashMap<usize, (String, Span)>,
+    /// Like `exposed`, the first place its block only copies a `Copy` value
+    /// out of a part's own fields, which is only a use if the part itself
+    /// was consumed, rather than what it's part of.
+    copied: HashMap<usize, (String, Span)>,
     /// Which locals are consumed at the end of each run of its block, and at
     /// each `continue`, which start it again.
     repeats: Vec<Flow>,

@@ -11059,7 +11059,9 @@ fn lets_borrow_what_their_values_are_part_of_until_they_are_consumed() {
             }
         }
         ";
-    let src = |body: &str| format!("{TOKENS}{pair}\nfn body() {{\n{body}\n}}");
+    let src = |body: &str| {
+        format!("{TOKENS}{pair}\nfn look(at token: Token) {{}}\nfn body() {{\n{body}\n}}")
+    };
     // Each is part of `pair`, which can still be used, so they only borrow it.
     let body = "
         let pair = Pair.new()
@@ -11069,13 +11071,15 @@ fn lets_borrow_what_their_values_are_part_of_until_they_are_consumed() {
         let again = pair
         ";
     assert_eq!(check_top(&src(body)), Ok(()));
-    // Consuming one consumes all of `pair`, so the other can't be used.
+    // Consuming one consumes all of `pair`, so the other can't be used,
+    // except to copy what it holds itself out of it.
     let body = "
         let pair = Pair.new()
         let left = pair.left
         let right = pair.right
         take(left)
         let id = right.id
+        look(at: right)
         ";
     assert_eq!(
         check_top(&src(body)),
@@ -11099,9 +11103,10 @@ fn lets_borrow_what_their_values_are_part_of_until_they_are_consumed() {
         if ready {
             take(pair.left)
         }
-        let id = left.id
+        look(at: left)
         pair = Pair.new()
-        let again = right.id
+        look(at: right)
+        let id = left.id + right.id
         ";
     assert_eq!(
         messages_top(&src(body)),
@@ -11152,12 +11157,13 @@ fn lets_borrow_what_their_values_are_part_of_until_they_are_consumed() {
         Err(vec![CheckError::ConsumedWhileLent("pair".to_string())])
     );
     // Using one in a loop after a run consumed what it's part of uses it
-    // after that.
+    // after that, unless it only copies what it holds out of it.
     let body = "
         let pair = Pair.new()
         let left = pair.left
         loop {
             let id = left.id
+            look(at: left)
             take(pair.right)
         }
         ";
@@ -11168,6 +11174,100 @@ fn lets_borrow_what_their_values_are_part_of_until_they_are_consumed() {
              earlier run of the loop",
             "cannot use `pair` because it was consumed by `take` in an earlier run of the loop",
         ]
+    );
+    assert_eq!(pointed_at_top(&src(body))[0], "left");
+}
+
+#[test]
+fn parts_keep_copies_of_their_fields_once_their_whole_is_gone() {
+    let src = |body: &str| {
+        format!(
+            "
+            {TOKENS}
+            group Pair {{
+                left: Token
+                right: Token
+            }}
+
+            impl Pair {{
+                static fn new() -> Self {{
+                    return Self {{ left: Token.new(), right: Token.new() }}
+                }}
+            }}
+
+            group Pairs {{
+                first: Pair
+                second: Pair
+            }}
+
+            impl Pairs {{
+                static fn new() -> Self {{
+                    return Self {{ first: Pair.new(), second: Pair.new() }}
+                }}
+            }}
+
+            fn body() {{
+                {body}
+            }}
+            "
+        )
+    };
+    // A part holds its fields itself, so reading the `Copy` ones only reads
+    // the part, even through fields that aren't `Copy`, and in a loop.
+    let body = "
+        var pairs = Pairs.new()
+        let first = pairs.first
+        take(pairs.second.left)
+        let id = first.left.id + (first).right.id
+        pairs = Pairs.new()
+        loop {
+            let again = first.left.id
+            take(pairs.second.right)
+            pairs = Pairs.new()
+        }
+        ";
+    assert_eq!(check_top(&src(body)), Ok(()));
+    // But not once the part itself has been consumed.
+    let body = "
+        let pairs = Pairs.new()
+        let first = pairs.first
+        take(first.left)
+        let id = first.right.id
+        ";
+    assert_eq!(
+        check_top(&src(body)),
+        Err(vec![used_after_consumed(
+            "first",
+            "`take`",
+            Consumption::Always
+        )])
+    );
+    let body = "
+        let pairs = Pairs.new()
+        let first = pairs.first
+        loop {
+            let id = first.right.id
+            take(first.left)
+        }
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        ["cannot use `first` because it was consumed by `take` in an earlier run of the loop"]
+    );
+    assert_eq!(pointed_at_top(&src(body)), ["first"]);
+    // Nor a local that was consumed itself.
+    let body = "
+        let pair = Pair.new()
+        take(pair.left)
+        let id = pair.right.id
+        ";
+    assert_eq!(
+        check_top(&src(body)),
+        Err(vec![used_after_consumed(
+            "pair",
+            "`take`",
+            Consumption::Always
+        )])
     );
 }
 
@@ -12017,13 +12117,15 @@ fn list_elements_are_part_of_the_list() {
         let longer = numbers.append(2)
         ";
     assert_eq!(check_body(src), Ok(()));
-    // So does giving it a name, until the list changes.
+    // So does giving it a name, until the list changes, after which only
+    // what it holds itself can be copied out of it.
     let src = "
         var lists = List<List<Int>>.new().append(List<Int>.new())
         let inner = lists.first().unwrap()
         let count = lists.count + inner.count
         lists = lists.append(List<Int>.new())
         let again = inner.count
+        let first = inner.first()
         ";
     assert_eq!(
         messages(src),

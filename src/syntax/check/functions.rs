@@ -172,6 +172,7 @@ impl<'a> Checker<'a> {
             loops: vec![],
             borrowed: HashMap::new(),
             parts: HashMap::new(),
+            copying_out: None,
             lent: vec![],
             flow: Flow::default(),
         });

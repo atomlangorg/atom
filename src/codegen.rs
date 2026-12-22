@@ -5506,16 +5506,16 @@ mod tests {
     #[test]
     fn lists_can_hold_lists() {
         // Reading an element, or naming it with `let`, only borrows the list,
-        // which can still be changed afterwards. Taking out a list that isn't
-        // the last one keeps the others, and taking the last one consumes
-        // them.
+        // which can still be changed afterwards, keeping what the named
+        // element holds itself. Taking out a list that isn't the last one
+        // keeps the others, and taking the last one consumes them.
         let src = "
             fn main() -> Int {
                 var lists = List<List<Int>>.new()
                 lists = lists.append(List<Int>.new().append(1).append(2))
                 let two = lists.element(at: 0).unwrap().element(at: 1).unwrap()
-                lists = lists.append(List<Int>.new().append(3).append(two + 2))
                 let inner = lists.first().unwrap()
+                lists = lists.append(List<Int>.new().append(3).append(two + 2))
                 let counted = inner.count + lists.last().unwrap().count == 4
                 (list: let rest, removed: let removed) = lists.remove(at: 0)
                 let first = removed.unwrap()
