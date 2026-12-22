@@ -5536,6 +5536,27 @@ mod tests {
     }
 
     #[test]
+    fn lists_keep_their_elements_when_they_grow() {
+        // An element taken from a list is still there once the list grows,
+        // even after it moves its elements to more memory, which happens on
+        // adding the fifth.
+        let src = "
+            fn main() -> Int {
+                var lists = List<List<Int>>.new().append(List<Int>.new().append(1).append(2))
+                let inner = lists.first().unwrap()
+                lists = lists.append(List<Int>.new())
+                lists = lists.insert(List<Int>.new(), at: 0).list
+                lists = lists.append(List<Int>.new()).append(List<Int>.new())
+                if lists.count == 5 {
+                    return inner.first().unwrap() * 100 + number(from: inner)
+                }
+                return 0
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 112);
+    }
+
+    #[test]
     fn executables_use_lists() {
         let src = "
             fn main() -> Int {

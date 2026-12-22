@@ -101,6 +101,18 @@ fn unit_type(span: Span) -> TypeName {
     })
 }
 
+/// What's wrong with `element`'s modifier, where it can only be `consuming`
+/// if `consuming`, and `keeping` if `keeping`, if anything.
+fn modifier_error(element: &TupleElement, consuming: bool, keeping: bool) -> Option<&'static str> {
+    if element.is_consuming && !consuming {
+        return Some("only a function's parameters can be `consuming`");
+    }
+    if element.is_keeping && !keeping {
+        return Some("only an element of the tuple a function returns can be `keeping`");
+    }
+    None
+}
+
 /// A line in an `impl` or `trait`, which are collected into its aliases and
 /// functions.
 enum Member {
@@ -154,6 +166,14 @@ impl Place {
             ),
             _ if function.is_consuming && function.returns_borrowed => Some(
                 "a `consuming fn` can't return `borrowing`, since it consumes `self` rather than borrowing it",
+            ),
+            // What it returns holds what it consumes, and only a `consuming
+            // fn` consumes `self`.
+            _ if function.keeps().is_some() && !function.is_consuming => Some(
+                "only a `consuming fn` can return `keeping`, since what it returns holds what it consumes",
+            ),
+            _ if function.keeps_more_than_once() => Some(
+                "a return type can only be `keeping` once, since that holds everything the function consumed",
             ),
             Self::Trait if is_primitive => Some("a `trait` can't have a `primitive fn`"),
             Self::Trait => None,
@@ -374,16 +394,18 @@ where
     //
     // Only a function's parameter can be `consuming`, which is written before
     // its type, as in `_ list: consuming List<Int>`, so it takes its argument
-    // rather than borrowing it.
+    // rather than borrowing it. Only an element of the tuple a function
+    // returns can be `keeping`, written the same way.
     let label_or_blank = ident.map(Some).or(just(Token::Underscore).to(None));
+    let modifier = just(Token::Consuming).or(just(Token::Keeping));
     let any_element = label_or_blank
         .clone()
         .then(label_or_blank.or_not())
         .then_ignore(just(Token::Colon))
-        .then(just(Token::Consuming).or_not())
+        .then(modifier.or_not())
         .then(type_name.clone())
         .try_map(
-            |(((label, name), consuming), ty), span| match (label, name) {
+            |(((label, name), modifier), ty), span| match (label, name) {
                 (None, Some(None)) => Err(Rich::custom(
                     span,
                     "`_ _` is written `_`, since neither has a name",
@@ -392,24 +414,28 @@ where
                     name: name.unwrap_or_else(|| label.clone()),
                     label,
                     ty,
-                    is_consuming: consuming.is_some(),
+                    is_consuming: modifier == Some(Token::Consuming),
+                    is_keeping: modifier == Some(Token::Keeping),
                     span: Span::from(span),
                 }),
             },
         )
         .boxed();
-    let param = any_element.clone();
-    let element = any_element
-        .validate(|element, e, emitter| {
-            if element.is_consuming {
-                emitter.emit(Rich::custom(
-                    e.span(),
-                    "only a function's parameters can be `consuming`",
-                ));
-            }
-            element
-        })
-        .boxed();
+    // Each place an element can be allows only some modifiers.
+    let allowing = |consuming: bool, keeping: bool| {
+        any_element
+            .clone()
+            .validate(move |element, e, emitter| {
+                if let Some(message) = modifier_error(&element, consuming, keeping) {
+                    emitter.emit(Rich::custom(e.span(), message));
+                }
+                element
+            })
+            .boxed()
+    };
+    let param = allowing(true, false);
+    let returned_element = allowing(false, true);
+    let element = allowing(false, false);
     let self_param = just(Token::SelfType)
         .ignore_then(just(Token::Dot))
         .ignore_then(ident)
@@ -848,19 +874,21 @@ where
     let params = comma_list(param, Token::LParen, Token::RParen);
 
     // `fn name(params) -> Type`, or `fn name(params)`, which returns `Unit`.
-    // A return type can be `borrowing`, written before it, as in `->
-    // borrowing Option<Int>`.
+    // A return type can be `borrowing` or `keeping`, written before it, as in
+    // `-> borrowing Option<Int>`, and an element of a tuple it returns can be
+    // `keeping` instead, as in `-> (list: keeping Self, inserted: Bool)`.
+    let returned_tuple = comma_list(returned_element, Token::LParen, Token::RParen);
     let returns = just(Token::Arrow)
-        .ignore_then(just(Token::Borrowing).or_not())
-        .then(type_name.clone());
+        .ignore_then(just(Token::Borrowing).or(just(Token::Keeping)).or_not())
+        .then(returned_tuple.map(TypeName::Tuple).or(type_name.clone()));
     let signature = just(Token::Fn)
         .ignore_then(ident)
         .then(params)
         .then(returns.or_not())
         .map_with(|((name, params), returns), e| {
             let span = Span::from(e.span());
-            let (borrowing, ret) = returns.unwrap_or_else(|| (None, unit_type(span)));
-            (name, params, ret, borrowing.is_some(), span)
+            let (modifier, ret) = returns.unwrap_or_else(|| (None, unit_type(span)));
+            (name, params, ret, modifier, span)
         })
         .boxed();
 
@@ -969,14 +997,15 @@ where
             .then(signature.clone())
             .then(body)
             .map(|((((is_static, consuming), primitive), signature), body)| {
-                let (name, params, ret, returns_borrowed, span) = signature;
+                let (name, params, ret, modifier, span) = signature;
                 let function = Function {
                     is_static: is_static.is_some(),
                     is_consuming: consuming.is_some(),
                     name,
                     params,
                     ret,
-                    returns_borrowed,
+                    returns_borrowed: modifier == Some(Token::Borrowing),
+                    returns_kept: modifier == Some(Token::Keeping),
                     body,
                     span,
                 };
@@ -1241,6 +1270,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::syntax::ast::Keeps;
 
     /// Parses `src` with every span empty, like the ASTs these tests expect,
     /// so that they're compared by what they say rather than where it's
@@ -1742,6 +1772,7 @@ mod tests {
             name: name.map(str::to_string),
             ty,
             is_consuming: false,
+            is_keeping: false,
             span: Span::default(),
         };
         assert_eq!(
@@ -1824,6 +1855,7 @@ mod tests {
                             name: Some("x".to_string()),
                             ty: TypeName::new("Int"),
                             is_consuming: false,
+                            is_keeping: false,
                             span: Span::default(),
                         }])],
                     ),
@@ -3030,6 +3062,7 @@ mod tests {
             name: name.map(str::to_string),
             ty: TypeName::new(ty),
             is_consuming: false,
+            is_keeping: false,
             span: Span::default(),
         }
     }
@@ -3066,6 +3099,7 @@ mod tests {
                 params: vec![param(Some("to"), Some("value"), "Int")],
                 ret: TypeName::new("Int"),
                 returns_borrowed: false,
+                returns_kept: false,
                 body: Some(vec![stmt_node(StmtKind::Return(Some(expr_node(
                     ExprKind::Binary(var("value"), BinOp::Add, int(5),)
                 ))))]),
@@ -3093,6 +3127,7 @@ mod tests {
                 ],
                 ret: TypeName::new("Unit"),
                 returns_borrowed: false,
+                returns_kept: false,
                 body: Some(vec![]),
                 span: Span::default(),
             }))])
@@ -3122,6 +3157,7 @@ mod tests {
                 params: vec![],
                 ret: TypeName::new("Unit"),
                 returns_borrowed: false,
+                returns_kept: false,
                 body: Some(vec![
                     assign("count", expr_node(ExprKind::Int(0))),
                     stmt_node(StmtKind::Return(None))
@@ -3410,6 +3446,7 @@ mod tests {
                 params: vec![],
                 ret: TypeName::new("Unit"),
                 returns_borrowed: false,
+                returns_kept: false,
                 body: Some(vec![group_("Inner", vec![])]),
                 span: Span::default(),
             }))])
@@ -3513,6 +3550,7 @@ mod tests {
                                 name: Some("width".to_string()),
                                 ty: TypeName::new("Int"),
                                 is_consuming: false,
+                                is_keeping: false,
                                 span: Span::default(),
                             },
                             TupleElement {
@@ -3520,6 +3558,7 @@ mod tests {
                                 name: Some("height".to_string()),
                                 ty: TypeName::new("Int"),
                                 is_consuming: false,
+                                is_keeping: false,
                                 span: Span::default(),
                             },
                         ]),
@@ -3588,6 +3627,7 @@ mod tests {
                                 name: Some("first".to_string()),
                                 ty: TypeName::new("Int"),
                                 is_consuming: false,
+                                is_keeping: false,
                                 span: Span::default(),
                             },
                             TupleElement {
@@ -3595,6 +3635,7 @@ mod tests {
                                 name: Some("second".to_string()),
                                 ty: TypeName::new("Int"),
                                 is_consuming: false,
+                                is_keeping: false,
                                 span: Span::default(),
                             },
                         ]),
@@ -3621,6 +3662,7 @@ mod tests {
                 params: vec![],
                 ret: TypeName::new("Unit"),
                 returns_borrowed: false,
+                returns_kept: false,
                 body: Some(vec![choice_("Inner", vec![])]),
                 span: Span::default(),
             }))])
@@ -3875,6 +3917,7 @@ mod tests {
                     params: vec![],
                     ret: TypeName::new("Unit"),
                     returns_borrowed: false,
+                    returns_kept: false,
                     body: Some(vec![]),
                     span: Span::default(),
                 })),
@@ -3977,6 +4020,7 @@ mod tests {
                     params: vec![],
                     ret: TypeName::new("Never"),
                     returns_borrowed: false,
+                    returns_kept: false,
                     body: None,
                     span: Span::default(),
                 })),
@@ -3987,6 +4031,7 @@ mod tests {
                     params: vec![param(Some("for"), Some("seconds"), "Int")],
                     ret: TypeName::new("Unit"),
                     returns_borrowed: false,
+                    returns_kept: false,
                     body: None,
                     span: Span::default(),
                 })),
@@ -4637,6 +4682,7 @@ mod tests {
                             params: vec![],
                             ret: TypeName::new("Int"),
                             returns_borrowed: false,
+                            returns_kept: false,
                             body: Some(vec![stmt_node(StmtKind::Return(Some(method_call(
                                 expr_node(ExprKind::SelfValue),
                                 "base",
@@ -4651,6 +4697,7 @@ mod tests {
                             params: vec![param(Some("to"), Some("name"), "Int")],
                             ret: TypeName::new("Unit"),
                             returns_borrowed: false,
+                            returns_kept: false,
                             body: Some(vec![]),
                             span: Span::default(),
                         },
@@ -4661,6 +4708,7 @@ mod tests {
                             params: vec![],
                             ret: TypeName::new("User"),
                             returns_borrowed: false,
+                            returns_kept: false,
                             body: Some(vec![stmt_node(StmtKind::Return(Some(method_call(
                                 *var("User"),
                                 "make",
@@ -4834,6 +4882,7 @@ mod tests {
                             params: vec![param(None, Some("rhs"), "Self")],
                             ret: TypeName::new("Bool"),
                             returns_borrowed: false,
+                            returns_kept: false,
                             body: None,
                             span: Span::default()
                         },
@@ -4844,6 +4893,7 @@ mod tests {
                             params: vec![],
                             ret: TypeName::new("Self"),
                             returns_borrowed: false,
+                            returns_kept: false,
                             body: None,
                             span: Span::default()
                         },
@@ -4854,6 +4904,7 @@ mod tests {
                             params: vec![param(Some("to"), Some("value"), "Int")],
                             ret: TypeName::new("Unit"),
                             returns_borrowed: false,
+                            returns_kept: false,
                             body: None,
                             span: Span::default()
                         },
@@ -5156,10 +5207,12 @@ mod tests {
                         name: Some("rhs".to_string()),
                         ty: TypeName::new("Self"),
                         is_consuming: false,
+                        is_keeping: false,
                         span: Span::default()
                     }],
                     ret: TypeName::new("Bool"),
                     returns_borrowed: false,
+                    returns_kept: false,
                     body: None,
                     span: Span::default(),
                 }],
@@ -5234,6 +5287,42 @@ mod tests {
                 "a `consuming fn` can't return `borrowing`, since it consumes `self` rather than \
                  borrowing it",
             ),
+            (
+                "impl Int {\nfn f() -> keeping Int {}\n}",
+                "only a `consuming fn` can return `keeping`, since what it returns holds what it \
+                 consumes",
+            ),
+            (
+                "fn f() -> (a: keeping Int) {}",
+                "only a `consuming fn` can return `keeping`, since what it returns holds what it \
+                 consumes",
+            ),
+            (
+                "impl Int {\nconsuming fn f() -> (a: keeping Int, b: keeping Int) {}\n}",
+                "a return type can only be `keeping` once, since that holds everything the \
+                 function consumed",
+            ),
+            (
+                "impl Int {\nconsuming fn f() -> keeping (a: keeping Int) {}\n}",
+                "a return type can only be `keeping` once, since that holds everything the \
+                 function consumed",
+            ),
+            (
+                "impl Int {\nconsuming fn f(a: keeping Int) {}\n}",
+                "only an element of the tuple a function returns can be `keeping`",
+            ),
+            (
+                "impl Int {\nconsuming fn f() -> (a: (b: keeping Int)) {}\n}",
+                "only an element of the tuple a function returns can be `keeping`",
+            ),
+            (
+                "impl Int {\nconsuming fn f() -> (a: consuming Int) {}\n}",
+                "only a function's parameters can be `consuming`",
+            ),
+            (
+                "let pair: (x: keeping Int) = (x: 1)",
+                "only an element of the tuple a function returns can be `keeping`",
+            ),
         ] {
             let errs = parse(src).unwrap_err();
             assert_eq!(errs[0].to_string(), message, "{src:?}");
@@ -5266,11 +5355,13 @@ mod tests {
                             name: "append".to_string(),
                             params: vec![TupleElement {
                                 is_consuming: true,
+                                is_keeping: false,
                                 ty: TypeName::SelfParam("Element".to_string(), Span::default()),
                                 ..param(None, Some("element"), "Unit")
                             }],
                             ret: TypeName::new("Self"),
                             returns_borrowed: false,
+                            returns_kept: false,
                             body: Some(vec![]),
                             span: Span::default(),
                         },
@@ -5281,6 +5372,7 @@ mod tests {
                             params: vec![],
                             ret: TypeName::new("Unit"),
                             returns_borrowed: false,
+                            returns_kept: false,
                             body: None,
                             span: Span::default(),
                         },
@@ -5292,10 +5384,12 @@ mod tests {
                     name: "keep".to_string(),
                     params: vec![TupleElement {
                         is_consuming: true,
+                        is_keeping: false,
                         ..param(Some("list"), Some("list"), "List")
                     }],
                     ret: TypeName::new("Unit"),
                     returns_borrowed: false,
+                    returns_kept: false,
                     body: Some(vec![]),
                     span: Span::default(),
                 })),
@@ -5308,6 +5402,40 @@ mod tests {
             "impl Int {\nprimitive consuming fn f()\n}",
             "fn f(consuming x: Int) {}",
             "let consuming = 1",
+        ] {
+            assert!(parse(src).is_err(), "{src:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn parses_keeping_return_types() {
+        let program = parse(
+            "
+            impl List {
+                consuming fn append() -> keeping Self {}
+                consuming fn insert() -> (list: keeping Self, inserted: Bool) {}
+            }
+            ",
+        );
+        let Ok(program) = program else {
+            panic!("should parse: {program:?}");
+        };
+        let StmtKind::Impl { functions, .. } = &program[0].kind else {
+            panic!("expected an impl");
+        };
+        assert!(functions[0].returns_kept);
+        assert_eq!(functions[0].keeps(), Some(Keeps::Whole));
+        assert!(!functions[1].returns_kept);
+        assert_eq!(functions[1].keeps(), Some(Keeps::Element(0)));
+        assert_eq!(
+            functions[1].ret.to_string(),
+            "(list: keeping Self, inserted: Bool)"
+        );
+        // `keeping` only comes before a return type or one of its elements.
+        for src in [
+            "impl Int {\nkeeping fn f() -> Int {}\n}",
+            "impl Int {\nconsuming fn f() keeping -> Int {}\n}",
+            "let keeping = 1",
         ] {
             assert!(parse(src).is_err(), "{src:?} should not parse");
         }
@@ -5336,6 +5464,7 @@ mod tests {
                     params: vec![],
                     ret: TypeName::SelfParam("Element".to_string(), Span::default()),
                     returns_borrowed: true,
+                    returns_kept: false,
                     body: Some(vec![]),
                     span: Span::default(),
                 }],

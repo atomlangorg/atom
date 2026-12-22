@@ -384,6 +384,7 @@ impl<'a> Checker<'a> {
                 constraints: Some(index),
                 consuming: declared.is_consuming,
                 returns_borrowed: declared.returns_borrowed,
+                keeps: declared.keeps(),
             });
             self.lowered_functions.push(None);
             let function = self.functions.len() - 1;

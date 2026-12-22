@@ -81,6 +81,7 @@ impl<'a> Checker<'a> {
                         name: name.clone(),
                         ty: TypeName::new(&element.ty.name),
                         is_consuming: false,
+                        is_keeping: false,
                         span: Span::default(),
                     };
                     element.to_string()

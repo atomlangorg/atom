@@ -27,12 +27,12 @@ pub(super) fn signature_text(function: &Function) -> String {
         (false, true) => "consuming ",
         (false, false) => "",
     };
-    let borrowing = if function.returns_borrowed {
-        "borrowing "
-    } else {
-        ""
+    let borrowing = match (function.returns_borrowed, function.returns_kept) {
+        (true, _) => "borrowing ",
+        (false, true) => "keeping ",
+        (false, false) => "",
     };
-    let returns = if function.ret.is_unit() && !function.returns_borrowed {
+    let returns = if function.ret.is_unit() && borrowing.is_empty() {
         String::new()
     } else {
         format!(" -> {borrowing}{}", function.ret)
@@ -763,6 +763,7 @@ impl<'a> Checker<'a> {
             let same = function.is_static == declared.is_static
                 && function.is_consuming == declared.is_consuming
                 && function.returns_borrowed == declared.returns_borrowed
+                && function.keeps() == declared.keeps()
                 && signature.params.len() == params.len()
                 && signature
                     .params

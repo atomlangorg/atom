@@ -327,18 +327,19 @@ fn signature_text(name: &str, signature: &Signature, unit: &Type) -> String {
                 name: param.name.map(str::to_string),
                 ty: TypeName::new(ty),
                 is_consuming: param.consuming,
+                is_keeping: false,
                 span: Span::default(),
             };
             element.to_string()
         })
         .collect();
-    let borrowing = if signature.returns_borrowed {
-        "borrowing "
-    } else {
-        ""
+    let borrowing = match (signature.returns_borrowed, signature.keeps) {
+        (true, _) => "borrowing ",
+        (false, Some(Keeps::Whole)) => "keeping ",
+        (false, _) => "",
     };
     let returns = match &signature.returns {
-        Some(returns) if returns != unit || signature.returns_borrowed => {
+        Some(returns) if returns != unit || !borrowing.is_empty() => {
             format!(" -> {borrowing}{returns}")
         }
         _ => String::new(),

@@ -12117,13 +12117,13 @@ fn list_elements_are_part_of_the_list() {
         let longer = numbers.append(2)
         ";
     assert_eq!(check_body(src), Ok(()));
-    // So does giving it a name, until the list changes, after which only
-    // what it holds itself can be copied out of it.
+    // So does giving it a name, until the list gives it away, after which
+    // only what it holds itself can be copied out of it.
     let src = "
         var lists = List<List<Int>>.new().append(List<Int>.new())
         let inner = lists.first().unwrap()
         let count = lists.count + inner.count
-        lists = lists.append(List<Int>.new())
+        lists = lists.remove(at: 0).list
         let again = inner.count
         let first = inner.first()
         ";
@@ -12131,7 +12131,7 @@ fn list_elements_are_part_of_the_list() {
         messages(src),
         [
             "cannot use `inner` because it's part of `lists`, which was consumed by \
-             `List<List<Int>>.append`"
+             `List<List<Int>>.remove`"
         ]
     );
     // Consuming an element consumes the list, like consuming a field.
@@ -12366,5 +12366,177 @@ fn traits_say_whether_methods_return_borrowing() {
                 borrowed: Borrowed::SelfValue,
             },
         ])
+    );
+}
+
+#[test]
+fn values_that_keep_what_they_consume_keep_its_parts() {
+    let src = |body: &str| {
+        format!(
+            "
+            fn takeLists(_ lists: consuming List<List<Int>>) {{}}
+
+            fn body() {{
+                var lists = List<List<Int>>.new().append(List<Int>.new().append(3))
+                let inner = lists.first().unwrap()
+                {body}
+            }}
+            "
+        )
+    };
+    // `append` and `insert` keep the list's elements, so what's part of the
+    // list is part of what they give, and moving it keeps it too.
+    let body = "
+        lists = lists.append(List<Int>.new())
+        lists = lists.insert(List<Int>.new(), at: 0).list
+        let longer = lists.append(List<Int>.new())
+        (list: let longest, inserted: let inserted) = longer.insert(List<Int>.new(), at: 0)
+        var moved = longest
+        let first = inner.first()
+        moved = moved.append(List<Int>.new())
+        let again = inner.first()
+        ";
+    assert_eq!(check_top(&src(body)), Ok(()));
+    let body = "
+        loop {
+            let first = inner.first()
+            lists = lists.append(List<Int>.new())
+        }
+        ";
+    assert_eq!(check_top(&src(body)), Ok(()));
+    // Until what holds it consumes it without keeping it.
+    let body = "
+        let longer = lists.append(List<Int>.new())
+        let first = inner.first()
+        longer.deallocate()
+        let again = inner.first()
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        [
+            "cannot use `inner` because it's part of `longer`, which was consumed by \
+             `List<List<Int>>.deallocate`"
+        ]
+    );
+    // And consuming it consumes what holds it.
+    let body = "
+        let longer = lists.append(List<Int>.new())
+        let owned = inner
+        let count = longer.count
+        ";
+    assert_eq!(
+        check_top(&src(body)),
+        Err(vec![used_after_consumed(
+            "longer",
+            "`let owned`",
+            Consumption::Always
+        )])
+    );
+    // What's kept is only held by a local, so it ends if it's used another
+    // way, or isn't what holds it.
+    for body in [
+        "takeLists(lists.append(List<Int>.new()))\nlet first = inner.first()",
+        "let inserted = lists.insert(List<Int>.new(), at: 0).inserted\nlet first = inner.first()",
+    ] {
+        assert_eq!(
+            messages_top(&src(body)),
+            [format!(
+                "cannot use `inner` because it's part of `lists`, which was consumed by \
+                 `List<List<Int>>.{}`",
+                if body.contains("append") {
+                    "append"
+                } else {
+                    "insert"
+                }
+            )]
+        );
+    }
+    // A part of different locals on each path can't be used where they
+    // meet.
+    let body = "
+        var other = List<List<Int>>.new()
+        let ready = true
+        if ready {
+            other = lists.append(List<Int>.new())
+        }
+        let first = inner.first()
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        [
+            "cannot use `inner` because it's part of `lists`, which might have been consumed by \
+             `List<List<Int>>.append`"
+        ]
+    );
+    let body = "
+        var other = List<List<Int>>.new()
+        let ready = true
+        if ready {
+            other = lists.append(List<Int>.new())
+        } else {
+            takeLists(lists)
+        }
+        let first = inner.first()
+        ";
+    assert_eq!(messages_top(&src(body)).len(), 1);
+}
+
+#[test]
+fn any_consuming_fn_can_promise_to_keep_what_it_consumes() {
+    let src = "
+        group Shelf {
+            items: List<List<Int>>
+        }
+
+        impl Shelf {
+            static fn new() -> Self {
+                return Self { items: List<List<Int>>.new() }
+            }
+
+            consuming fn kept() -> keeping Self {
+                return self
+            }
+
+            consuming fn given() -> Self {
+                return self
+            }
+        }
+
+        fn body() {
+            var shelf = Shelf.new()
+            let items = shelf.items
+            shelf = shelf.kept()
+            let count = items.count
+            let first = items.first()
+            shelf = shelf.given()
+            let again = items.first()
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        ["cannot use `items` because it's part of `shelf`, which was consumed by `Shelf.given`"]
+    );
+    // Whether it keeps what it consumes is part of what a trait says.
+    let src = "
+        trait Grow {
+            consuming fn grown() -> keeping Self
+        }
+
+        group Shelf {
+            items: List<Int>
+        }
+
+        impl Shelf with Grow {
+            consuming fn grown() -> Self {
+                return self
+            }
+        }
+        ";
+    assert_eq!(
+        check_top(src),
+        Err(vec![CheckError::TraitFnMismatch {
+            trait_name: "Grow".to_string(),
+            expected: "consuming fn grown() -> keeping Self".to_string(),
+        }])
     );
 }

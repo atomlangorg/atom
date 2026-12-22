@@ -202,13 +202,21 @@ pub struct TupleElement {
     /// its argument, rather than borrowing it. Only a function's parameters
     /// can be.
     pub is_consuming: bool,
+    /// Whether it's written `list: keeping Type`, in the tuple a `consuming
+    /// fn` returns, so it holds everything the function consumed, as
+    /// `Function::returns_kept` says of a whole return type.
+    pub is_keeping: bool,
     pub span: Span,
 }
 
 impl fmt::Display for TupleElement {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let consuming = if self.is_consuming { "consuming " } else { "" };
-        let ty = format!("{consuming}{}", self.ty);
+        let modifier = match (self.is_consuming, self.is_keeping) {
+            (true, _) => "consuming ",
+            (false, true) => "keeping ",
+            (false, false) => "",
+        };
+        let ty = format!("{modifier}{}", self.ty);
         match (&self.label, &self.name) {
             (Some(label), Some(name)) if label == name => write!(f, "{name}: {ty}"),
             (Some(label), Some(name)) => write!(f, "{label} {name}: {ty}"),
@@ -615,6 +623,14 @@ pub struct Function {
     /// called it on, like a field, rather than a value of its own. Only a
     /// method that borrows `self` can.
     pub returns_borrowed: bool,
+    /// Whether the return type is written `-> keeping Type`, so what it
+    /// returns holds everything that was part of `self`, which it consumes,
+    /// without having freed or changed any of it. So values that were part of
+    /// `self` are part of what it returns instead. Only a `consuming fn` can
+    /// return one, or one element of a tuple it returns can be `keeping`
+    /// instead. Nothing checks that it does, so it must make sure of it,
+    /// like code using `Pointer`.
+    pub returns_kept: bool,
     /// `None` for a `primitive fn`, which the compiler implements itself.
     /// In a `trait`, it's the default implementation, which an `impl` uses
     /// unless it implements the function itself, or `None` if every `impl`
@@ -622,6 +638,43 @@ pub struct Function {
     pub body: Option<Block>,
     /// Its signature, without its body.
     pub span: Span,
+}
+
+impl Function {
+    /// What holds everything it consumes, if it returns `keeping`: all of
+    /// what it returns, or the element at an index of the tuple it returns.
+    pub fn keeps(&self) -> Option<Keeps> {
+        if self.returns_kept {
+            return Some(Keeps::Whole);
+        }
+        let TypeName::Tuple(elements) = &self.ret else {
+            return None;
+        };
+        elements
+            .iter()
+            .position(|element| element.is_keeping)
+            .map(Keeps::Element)
+    }
+
+    /// Whether it says it returns `keeping` more than once, which can only be
+    /// said once.
+    pub fn keeps_more_than_once(&self) -> bool {
+        let elements = match &self.ret {
+            TypeName::Tuple(elements) => elements.as_slice(),
+            _ => &[],
+        };
+        let kept = elements.iter().filter(|element| element.is_keeping).count();
+        kept + usize::from(self.returns_kept) > 1
+    }
+}
+
+/// What holds everything a `consuming fn` that returns `keeping` consumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keeps {
+    /// All of what it returns.
+    Whole,
+    /// The element at this index of the tuple it returns.
+    Element(usize),
 }
 
 /// `alias Name = Type`: another name for a type, or in a `trait`, `alias

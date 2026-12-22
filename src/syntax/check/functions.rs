@@ -27,7 +27,7 @@ impl<'a> Checker<'a> {
         params: &'a [TupleElement],
         ret: &TypeName,
     ) -> usize {
-        let index = self.signature(params, ret, self.full_name(name), (false, false));
+        let index = self.signature(params, ret, self.full_name(name), (false, false, None));
         self.declare(name, span, Binding::Function(index));
         index
     }
@@ -51,7 +51,8 @@ impl<'a> Checker<'a> {
             ..
         } = function;
         let (is_static, span) = (*is_static, *span);
-        let index = self.signature(params, ret, full_name, (*is_consuming, *returns_borrowed));
+        let ownership = (*is_consuming, *returns_borrowed, function.keeps());
+        let index = self.signature(params, ret, full_name, ownership);
         let Some(owner) = owner else {
             return index;
         };
@@ -105,15 +106,15 @@ impl<'a> Checker<'a> {
         index
     }
     /// Resolves the parameter and return types of the function called
-    /// `full_name`, which is a `consuming fn` if `consuming`, and returns
-    /// `borrowing` if `returns_borrowed`, returning its index into
-    /// `functions`.
+    /// `full_name`, which is a `consuming fn` if `consuming`, returns
+    /// `borrowing` if `returns_borrowed`, and keeps what it consumes as
+    /// `keeps` says, returning its index into `functions`.
     pub(super) fn signature(
         &mut self,
         params: &'a [TupleElement],
         ret: &TypeName,
         full_name: String,
-        (consuming, returns_borrowed): (bool, bool),
+        (consuming, returns_borrowed, keeps): (bool, bool, Option<Keeps>),
     ) -> usize {
         let params = params
             .iter()
@@ -130,6 +131,7 @@ impl<'a> Checker<'a> {
             constraints: self.cx.constraints,
             consuming,
             returns_borrowed,
+            keeps,
         });
         self.lowered_functions.push(None);
         self.functions.len() - 1
@@ -171,7 +173,6 @@ impl<'a> Checker<'a> {
             locals: vec![],
             loops: vec![],
             borrowed: HashMap::new(),
-            parts: HashMap::new(),
             copying_out: None,
             lent: vec![],
             flow: Flow::default(),

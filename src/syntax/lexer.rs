@@ -131,6 +131,10 @@ pub enum Token<'src> {
     /// it's called on, which it borrows.
     #[token("borrowing")]
     Borrowing,
+    /// Before a `consuming fn`'s return type, or one element of it, what it
+    /// returns holds everything it consumed.
+    #[token("keeping")]
+    Keeping,
     /// The value a method was called on, inside an `impl`.
     #[token("self")]
     SelfValue,
@@ -293,6 +297,7 @@ impl fmt::Display for Token<'_> {
             Self::Static => write!(f, "static"),
             Self::Consuming => write!(f, "consuming"),
             Self::Borrowing => write!(f, "borrowing"),
+            Self::Keeping => write!(f, "keeping"),
             Self::SelfValue => write!(f, "self"),
             Self::SelfType => write!(f, "Self"),
             Self::Ident(name) | Self::Path(name) => write!(f, "{name}"),
@@ -693,13 +698,14 @@ mod tests {
     #[test]
     fn lexes_ownership_modifiers_and_opting_out() {
         assert_eq!(
-            lex("consuming fn consumingly borrowing borrowingly with ~Copy !~"),
+            lex("consuming fn consumingly borrowing borrowingly keeping with ~Copy !~"),
             vec![
                 Token::Consuming,
                 Token::Fn,
                 Token::Ident("consumingly"),
                 Token::Borrowing,
                 Token::Ident("borrowingly"),
+                Token::Keeping,
                 Token::Ident("with"),
                 Token::Tilde,
                 Token::Ident("Copy"),

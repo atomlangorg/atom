@@ -60,6 +60,15 @@ impl CheckedCondition {
     }
 }
 
+/// What a `let` or `var` declaration's value is, besides a value of its own,
+/// for its local once it's declared.
+pub(super) enum Bound {
+    /// Part of a local, which it borrows, as `Checker::bind_parts` says.
+    Part(Root),
+    /// What keeps what it consumed, as `Checker::keep_parts` says.
+    Kept(Kept),
+}
+
 impl<'a> Checker<'a> {
     /// The type of the top-level value at `index` in `globals`, checking its
     /// declaration if that hasn't been done yet.
@@ -96,13 +105,15 @@ impl<'a> Checker<'a> {
     /// returning the type it's declared with, along with what the value
     /// compiles to. A `let` in a function only borrows a value that's part
     /// of a local, such as a field, rather than consuming it, so that local
-    /// is returned too, to make it part of that once it's declared.
+    /// is returned too, to make it part of that once it's declared. So is
+    /// what a value that keeps what it consumed keeps, such as a local it
+    /// moves, which it holds once it's declared.
     pub(super) fn decl_type(
         &mut self,
         (mutability, name): (Mutability, &str),
         type_name: Option<&TypeName>,
         value: &Expr,
-    ) -> (Typed, Option<Root>) {
+    ) -> (Typed, Option<Bound>) {
         // Checked before it's declared, so that `let x = x` refers to an
         // earlier `x`. The value takes its type from the explicit type, if
         // there is one.
@@ -117,9 +128,14 @@ impl<'a> Checker<'a> {
             Mutability::Let if self.cx.current_fn.is_some() && !is_whole(value) => self.root(value),
             _ => None,
         };
-        if part_of.is_none() {
-            self.consume_expr(value, found.as_ref(), &format!("`{keyword} {name}`"));
-        }
+        let bound = match part_of {
+            Some(root) => Some(Bound::Part(root)),
+            None => {
+                let by = format!("`{keyword} {name}`");
+                self.consume_expr(value, found.as_ref(), &by)
+                    .map(Bound::Kept)
+            }
+        };
 
         // An explicit type takes precedence over the value's type, so later
         // uses are checked against what the programmer wrote.
@@ -130,7 +146,7 @@ impl<'a> Checker<'a> {
             }
             None => found,
         };
-        (Typed { ty, expr }, part_of)
+        (Typed { ty, expr }, bound)
     }
     /// Checks `stmts` in a new scope, so their declarations aren't visible
     /// afterwards, returning what they compile to, and whether they never
@@ -183,11 +199,15 @@ impl<'a> Checker<'a> {
                 ty: type_name,
                 value,
             } => {
-                let ((Typed { ty, expr }, part_of), never) = self.evaluating(|checker| {
+                let ((Typed { ty, expr }, bound), never) = self.evaluating(|checker| {
                     checker.decl_type((*mutability, name), type_name.as_ref(), value)
                 });
                 let local = self.declare_local(name, stmt.span, *mutability, ty);
-                self.bind_parts(part_of, local);
+                match bound {
+                    Some(Bound::Part(root)) => self.bind_parts(Some(root), local),
+                    Some(Bound::Kept(kept)) => self.keep_parts(kept, local, name),
+                    None => {}
+                }
                 (Some(ir::Stmt::Assign { local, value: expr }), never)
             }
             StmtKind::Assign { name, value } => {
@@ -207,8 +227,11 @@ impl<'a> Checker<'a> {
                         let (found, never) =
                             self.evaluating(|checker| checker.expr_as(value, expected.as_ref()));
                         let by = format!("assigning to `{name}`");
-                        self.consume_expr(value, found.ty.as_ref(), &by);
+                        let kept = self.consume_expr(value, found.ty.as_ref(), &by);
                         self.reassign(local);
+                        if let Some(kept) = kept {
+                            self.keep_parts(kept, local, name);
+                        }
                         self.check_assignable(name, value.span, expected, found.ty);
                         let value = found.expr;
                         return (Some(ir::Stmt::Assign { local, value }), never);
@@ -563,6 +586,7 @@ impl<'a> Checker<'a> {
             let first = self.local_count();
             let (pattern, space) = self.pattern(&arm.pattern, ty.as_ref());
             self.bind_parts(root.clone(), first);
+            self.keep_matched(value, &arm.pattern);
             let (body, arm_returns) = self.stmts(&arm.body);
             self.cx.scopes.pop();
             paths.push((self.flow(), arm_returns));
@@ -605,6 +629,7 @@ impl<'a> Checker<'a> {
         let first = self.local_count();
         let destructured = self.destructured(pattern, ty, expr);
         self.bind_parts(root, first);
+        self.keep_matched(value, pattern);
         (destructured, never)
     }
     /// Checks `pattern = value`, where `value` has the type `ty` and compiles

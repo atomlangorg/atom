@@ -49,6 +49,19 @@
 //! consumes it, and so does a `var`, which can be changed, so it needs a
 //! value of its own.
 //!
+//! Some values keep all of what they consume, so its parts become theirs
+//! instead of ending, once a local holds them: a whole local moved by
+//! `let`, `var` or assigning it, and what a `consuming fn` that returns
+//! `keeping` gives when it's called on one, as in `lists =
+//! lists.append(list)`, or on another such value. One element of a tuple
+//! returned can be `keeping` instead, as in `insert`'s `(list: keeping Self,
+//! inserted: Bool)`, so reading that field of it, or binding it with a
+//! pattern, gives what keeps them. Nothing checks that such a function
+//! keeps everything that was part of `self`, without freeing or changing
+//! it, so it must make sure, like code using `Pointer`. A part that's part
+//! of different locals on paths that meet ends there, since which one could
+//! end it isn't tracked.
+//!
 //! A `consuming fn` only consumes the value it's called on once its arguments
 //! have been evaluated, when it's called, so they can still use it, as in
 //! `list.append(list.count)`. Everything else is consumed as soon as it's
@@ -90,6 +103,11 @@ pub(super) struct Flow {
     /// The locals consumed on some path to here, by their index, along with
     /// what consumed them.
     consumed: HashMap<usize, Consumed>,
+    /// The locals bound by `let`s and patterns from part of another local,
+    /// by their index. A part of a borrowed value is also in `borrowed`.
+    /// Moving a local, or a `-> keeping` call consuming it, can make its
+    /// parts parts of another local on some paths.
+    parts: HashMap<usize, Part>,
     /// For each loop around here, from the outermost, the locals given a new
     /// value on every path since its block last started.
     reassigned: Vec<HashSet<usize>>,
@@ -158,6 +176,48 @@ pub(super) struct Part {
     /// The first local bound along with it, by the same `let` or pattern,
     /// which only binds parts that don't overlap.
     group: usize,
+    /// If it was given to `of` by moving the local it was part of before,
+    /// or by a `-> keeping` call consuming that, that local's name, and the
+    /// move or call, as messages show it.
+    moved: Option<(String, String)>,
+}
+
+/// What a value that keeps what a call or a move consumed holds: the parts
+/// of the local consumed, which are parts of whatever holds the value.
+#[derive(Debug, Clone)]
+pub(super) struct Kept {
+    /// Which of the value holds them.
+    keeps: Keeps,
+    /// The label of the element that holds them, if it's an element of a
+    /// tuple, by which it's read.
+    label: Option<String>,
+    /// The parts, which consuming the local ended.
+    parts: Vec<usize>,
+    /// What consumed the local, as messages show it.
+    by: String,
+}
+
+impl Kept {
+    /// What a value keeps all of, where `parts` were parts of what it
+    /// consumed, which `by` consumed.
+    pub(super) fn new(parts: Vec<usize>, by: String) -> Self {
+        Self {
+            keeps: Keeps::Whole,
+            label: None,
+            parts,
+            by,
+        }
+    }
+    /// What a call to a `consuming fn` that returns `keeping` as `keeps`
+    /// says, where `label` is that of the element that holds them, keeps,
+    /// if it's called on what keeps this.
+    pub(super) fn called(self, keeps: Keeps, label: Option<String>) -> Self {
+        Self {
+            keeps,
+            label,
+            ..self
+        }
+    }
 }
 
 impl Flow {
@@ -178,6 +238,30 @@ impl Flow {
         }
         for (ours, theirs) in self.reassigned.iter_mut().zip(other.reassigned) {
             ours.retain(|local| theirs.contains(local));
+        }
+        // A part of different locals on each path ends where they meet,
+        // since only one of them could end it on its path, which isn't
+        // tracked.
+        let mut parted = vec![];
+        for (local, theirs) in other.parts {
+            match self.parts.entry(local) {
+                Entry::Occupied(ours) if ours.get().of != theirs.of => {
+                    let moved = ours.get().moved.clone().or(theirs.moved);
+                    parted.extend(moved.map(|moved| (local, moved)));
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(entry) => {
+                    entry.insert(theirs);
+                }
+            }
+        }
+        for (local, (whole, by)) in parted {
+            let why = Ended::Whole {
+                whole,
+                by: Some(by),
+            };
+            let when = Consumption::Sometimes;
+            self.end(local, Consumed { why, when });
         }
         self
     }
@@ -313,14 +397,16 @@ impl<'a> Checker<'a> {
         })
     }
     /// Consumes `moved` with what's shown as `by`, such as
-    /// `` `List<Int>.append` ``, which must own it.
-    pub(super) fn consume(&mut self, moved: Move, by: &str) {
+    /// `` `List<Int>.append` ``, which must own it. Returns the parts of it
+    /// that consuming it ended, if it's a whole local, for whatever keeps
+    /// them, as `keep_parts` says.
+    pub(super) fn consume(&mut self, moved: Move, by: &str) -> Vec<usize> {
         let (local, name) = match moved.root {
             Root::Local { local, name } => (local, name),
             Root::Global(name) => {
                 let borrowed = Borrowed::TopLevel;
                 self.error(moved.span, CheckError::ConsumedBorrowed { name, borrowed });
-                return;
+                return vec![];
             }
         };
         let function = self
@@ -330,12 +416,12 @@ impl<'a> Checker<'a> {
             .expect("only functions have locals");
         if let Some(&borrowed) = function.borrowed.get(&local) {
             self.error(moved.span, CheckError::ConsumedBorrowed { name, borrowed });
-            return;
+            return vec![];
         }
-        let part = function.parts.get(&local).cloned();
+        let part = function.flow.parts.get(&local).cloned();
         if self.lent_overlaps(local, part.as_ref()) {
             self.error(moved.span, CheckError::ConsumedWhileLent(name));
-            return;
+            return vec![];
         }
         let flow = &mut self.function().flow;
         let consumed = Consumed::always(Ended::Consumed(by.to_string()));
@@ -343,14 +429,14 @@ impl<'a> Checker<'a> {
         // Consuming part of a local consumes the local, along with its other
         // parts, apart from those bound along with this one, which don't
         // overlap it.
-        let (whole, group) = match part {
+        let (whole, group) = match &part {
             Some(part) => {
                 flow.end(part.of, consumed);
                 (part.of, Some(part.group))
             }
             None => (local, None),
         };
-        self.end_parts(whole, group, Some(by));
+        let ended = self.end_parts(whole, group, Some(by));
         // It was consumed after it was evaluated, such as by another of a
         // call's arguments, so the value being consumed may no longer exist.
         if let Some(earlier) = earlier
@@ -358,23 +444,100 @@ impl<'a> Checker<'a> {
         {
             self.error(moved.span, earlier.used(name, earlier.when));
         }
+        // Parts of the local a part is part of overlap it in ways that
+        // aren't tracked, so nothing can keep them.
+        match part {
+            Some(_) => vec![],
+            None => ended,
+        }
     }
     /// Ends the parts of the local `whole` that `let`s and patterns bound,
     /// apart from those bound by `group`, since `whole` was consumed by what
-    /// `by` shows, or given a new value if that's `None`.
-    fn end_parts(&mut self, whole: usize, group: Option<usize>, by: Option<&str>) {
-        let function = self.function();
-        let parts = function
+    /// `by` shows, or given a new value if that's `None`. Returns the ones
+    /// that could still be used before.
+    fn end_parts(&mut self, whole: usize, group: Option<usize>, by: Option<&str>) -> Vec<usize> {
+        let flow = &mut self.function().flow;
+        let parts = flow
             .parts
             .iter()
             .filter(|(_, part)| part.of == whole && Some(part.group) != group);
         let ended: Vec<_> = parts
             .map(|(&local, part)| (local, part.whole.clone()))
             .collect();
+        let mut usable = vec![];
         for (local, whole) in ended {
+            if !flow.consumed.contains_key(&local) {
+                usable.push(local);
+            }
             let by = by.map(str::to_string);
             let consumed = Consumed::always(Ended::Whole { whole, by });
-            function.flow.end(local, consumed);
+            flow.end(local, consumed);
+        }
+        usable
+    }
+    /// Makes the parts that `kept` keeps parts of `local`, called `name`,
+    /// which holds what keeps them, so they can be used again.
+    pub(super) fn keep_parts(&mut self, kept: Kept, local: usize, name: &str) {
+        let flow = &mut self.function().flow;
+        for kept_part in kept.parts {
+            flow.consumed.remove(&kept_part);
+            if let Some(part) = flow.parts.get_mut(&kept_part) {
+                let whole = std::mem::replace(&mut part.whole, name.to_string());
+                part.of = local;
+                part.moved = Some((whole, kept.by.clone()));
+            }
+        }
+    }
+    /// What `expr`, which has just been checked, keeps all of, if it's a
+    /// call to a `consuming fn` that returns `keeping` all of what it
+    /// returns, or an element of a tuple one returns that's `keeping`.
+    pub(super) fn kept(&self, expr: &Expr) -> Option<Kept> {
+        match &expr.kind {
+            ExprKind::Paren(value) => self.kept(value),
+            ExprKind::Field { receiver, field } => {
+                let kept = self.kept_call(receiver)?;
+                let element = matches!(kept.keeps, Keeps::Element(_));
+                (element && kept.label.as_deref() == Some(field.as_str()))
+                    .then(|| kept.called(Keeps::Whole, None))
+            }
+            _ => self
+                .kept_call(expr)
+                .filter(|kept| kept.keeps == Keeps::Whole),
+        }
+    }
+    /// Makes the local that `pattern` binds to what keeps what `value`,
+    /// which it matched, keeps, if it binds one, hold them, as `keep_parts`
+    /// says.
+    pub(super) fn keep_matched(&mut self, value: &Expr, pattern: &Pattern) {
+        let Some(kept) = self.kept_call(value).or_else(|| self.kept(value)) else {
+            return;
+        };
+        let pattern = match (kept.keeps, &pattern.kind) {
+            (Keeps::Whole, _) => pattern,
+            (Keeps::Element(index), PatternKind::Tuple(elements)) => match elements.get(index) {
+                Some(element) => &element.pattern,
+                None => return,
+            },
+            (Keeps::Element(_), _) => return,
+        };
+        let PatternKind::Binding(name) = &pattern.kind else {
+            return;
+        };
+        let binding = Name {
+            span: pattern.span,
+            ..Name::new(name)
+        };
+        if let Ok(Binding::Value { local, .. }) = self.lookup(&binding) {
+            self.keep_parts(kept, local, name);
+        }
+    }
+    /// What `expr`, which has just been checked, keeps, if it's a call to a
+    /// `consuming fn` that returns `keeping`.
+    pub(super) fn kept_call(&self, expr: &Expr) -> Option<Kept> {
+        match &expr.kind {
+            ExprKind::Paren(value) => self.kept_call(value),
+            ExprKind::MethodCall { .. } => self.kept_calls.get(&(self.cx.file, expr.span)).cloned(),
+            _ => None,
         }
     }
     /// Whether the calls being checked borrow anything that overlaps
@@ -388,7 +551,7 @@ impl<'a> Checker<'a> {
             .as_ref()
             .expect("only functions have locals");
         function.lent.iter().any(|lent| {
-            let other = function.parts.get(lent);
+            let other = function.flow.parts.get(lent);
             *lent == local
                 || match part {
                     Some(part) => {
@@ -403,11 +566,20 @@ impl<'a> Checker<'a> {
     }
     /// Consumes `expr`, of type `ty`, with what's shown as `by`, straight
     /// after it's evaluated, if it isn't `Copy` and is part of a local or
-    /// top-level value.
-    pub(super) fn consume_expr(&mut self, expr: &Expr, ty: Option<&Type>, by: &str) {
-        if let Some(moved) = self.moved(expr, ty) {
-            self.consume(moved, by);
-        }
+    /// top-level value. Returns what it keeps, which is the parts of a local
+    /// it moves, as moving a value keeps all of it, or what a call that
+    /// returns `keeping` kept, as `kept` says.
+    pub(super) fn consume_expr(
+        &mut self,
+        expr: &Expr,
+        ty: Option<&Type>,
+        by: &str,
+    ) -> Option<Kept> {
+        let Some(moved) = self.moved(expr, ty) else {
+            return self.kept(expr);
+        };
+        let parts = self.consume(moved, by);
+        is_whole(expr).then(|| Kept::new(parts, by.to_string()))
     }
     /// Records that the call whose operands are being checked borrows
     /// `expr`, of type `ty`, if it isn't `Copy` and is part of a local, so
@@ -511,7 +683,7 @@ impl<'a> Checker<'a> {
         let Ok(Binding::Value { local, .. }) = self.lookup(name) else {
             return None;
         };
-        if !self.cx.current_fn.as_ref()?.parts.contains_key(&local) {
+        if !self.cx.current_fn.as_ref()?.flow.parts.contains_key(&local) {
             return None;
         }
         // Its type is found without reporting its errors, which checking it
@@ -610,7 +782,7 @@ impl<'a> Checker<'a> {
         let function = self.function();
         let borrowed = function.borrowed.contains_key(&local);
         // Part of a part of a local is part of that local.
-        let (of, whole) = match function.parts.get(&local) {
+        let (of, whole) = match function.flow.parts.get(&local) {
             Some(part) => (part.of, part.whole.clone()),
             None => (local, name),
         };
@@ -623,8 +795,9 @@ impl<'a> Checker<'a> {
                 of,
                 whole,
                 group: first,
+                moved: None,
             };
-            function.parts.insert(local, part);
+            function.flow.parts.insert(local, part);
         }
     }
     /// Checks `value`, of type `ty`, returned by a method that returns
@@ -640,7 +813,13 @@ impl<'a> Checker<'a> {
         let name = match &moved.root {
             Root::Local { local, name } => {
                 let function = self.function();
-                if function.parts.get(local).map_or(*local, |part| part.of) == SELF {
+                if function
+                    .flow
+                    .parts
+                    .get(local)
+                    .map_or(*local, |part| part.of)
+                    == SELF
+                {
                     return;
                 }
                 if !function.borrowed.contains_key(local) {

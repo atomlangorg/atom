@@ -94,6 +94,7 @@ impl<'a> Checker<'a> {
                 constraints: None,
                 consuming: false,
                 returns_borrowed: false,
+                keeps: None,
             },
         }
     }
@@ -383,8 +384,11 @@ impl<'a> Checker<'a> {
         expected: Option<&Type>,
     ) -> Typed {
         // It's only part of its receiver if it's found to call a method that
-        // returns `borrowing` this time, which `root` reads straight after.
+        // returns `borrowing` this time, which `root` reads straight after,
+        // and likewise only keeps what it consumes if it's found to call one
+        // that returns `keeping`, which `kept` reads.
         self.projections.remove(&(self.cx.file, span));
+        self.kept_calls.remove(&(self.cx.file, span));
         // A generic type's name can leave out its arguments when they can be
         // worked out from the call.
         if let Some((name, template, call)) = self.generic_call(receiver, method)
@@ -395,6 +399,7 @@ impl<'a> Checker<'a> {
         // A `consuming fn` consumes its receiver once its arguments have been
         // evaluated, so they can still use it.
         let mut consumed = None;
+        let mut keeps = None;
         let (callee, name) = match self.receiver(receiver, method, expected) {
             Some(Receiver::Value(ty, lowered)) => match self.member(&ty, method) {
                 // A field followed by arguments is called, like any other
@@ -424,6 +429,7 @@ impl<'a> Checker<'a> {
                     // the receiver was evaluated.
                     let signature = &self.functions[function.index];
                     if signature.consuming {
+                        keeps = signature.keeps;
                         consumed = self.moved(receiver, Some(&ty));
                     } else {
                         // A `Copy` value only holds `Copy` values, so one
@@ -483,8 +489,23 @@ impl<'a> Checker<'a> {
         };
         let shown = format!("`{name}`");
         let called = self.call_callee(callee, name, args, span);
-        if let Some(moved) = consumed {
-            self.consume(moved, &shown);
+        // Consuming a local ends its parts, unless what it returns keeps
+        // them, as does calling it on what keeps them.
+        let kept = match consumed {
+            Some(moved) => Some(Kept::new(self.consume(moved, &shown), shown)),
+            None => self.kept(receiver),
+        };
+        if let Some((keeps, kept)) = keeps.zip(kept) {
+            let label = match keeps {
+                Keeps::Element(index) => called
+                    .ty
+                    .as_ref()
+                    .and_then(|ty| self.elements(ty.id))
+                    .and_then(|elements| elements.get(index)?.label.clone()),
+                Keeps::Whole => None,
+            };
+            let kept = kept.called(keeps, label);
+            self.kept_calls.insert((self.cx.file, span), kept);
         }
         called
     }

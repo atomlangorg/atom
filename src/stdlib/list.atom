@@ -32,7 +32,10 @@
 // so the list can still be used afterwards, and consuming it consumes the
 // list, unless it's `Copy`, in which case it's copied. Taking an element out
 // with `remove` keeps the list instead. A list of elements that aren't
-// `Copy` has no `clone`.
+// `Copy` has no `clone`. `append` and `insert` keep the elements the list
+// already had, so they're part of the longer list instead, as in `lists =
+// lists.append(list)`, while `inner` from `lists.first().unwrap()` can still
+// be used.
 //
 // Elements are numbered from 0, so an element's index is from 0 to one less
 // than `count`. Functions given an index past that give `none` or `false`,
@@ -103,19 +106,21 @@ impl List {
         return (list: self, replaced: .some.new(replaced))
     }
 
-    // Adds `element` to the end, giving the longer list.
-    consuming fn append(_ element: consuming Self.Element) -> Self {
+    // Adds `element` to the end, giving the longer list, which keeps the
+    // other elements as they were.
+    consuming fn append(_ element: consuming Self.Element) -> keeping Self {
         return self.insert(element, at: self.count).list
     }
 
     // Adds `element` at `index`, moving the elements from there on along by
     // one, giving the list along with `true`. `index` can also be `count`,
     // which adds it to the end. Gives `false`, without changing anything, if
-    // it's past that.
+    // it's past that. Either way, the list keeps the other elements as they
+    // were, even if it moves them to more memory.
     consuming fn insert(
         _ element: consuming Self.Element,
         at index: IntU,
-    ) -> (list: Self, inserted: Bool) {
+    ) -> (list: keeping Self, inserted: Bool) {
         if index > self.count {
             return (list: self, inserted: false)
         }

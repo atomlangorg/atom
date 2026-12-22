@@ -58,8 +58,8 @@ use std::{
 use super::{
     ast::{
         self as ast, Arg, BinOp, ChoiceOption, Condition, Expr, ExprKind, Field, FieldValue,
-        Function, Import, ImportPath, MatchArm, Mutability, Name, Pattern, PatternKind, Program,
-        Span, Stmt, StmtKind, TupleElement, TypeName, UnOp,
+        Function, Import, ImportPath, Keeps, MatchArm, Mutability, Name, Pattern, PatternKind,
+        Program, Span, Stmt, StmtKind, TupleElement, TypeName, UnOp,
     },
     parser::parse,
 };
@@ -84,7 +84,7 @@ mod types;
 pub use errors::{Borrowed, CheckError, Consumption, MemberKind};
 use exprs::{Member, Receiver, Typed, call, split};
 use overloads::OverloadCall;
-use ownership::{Flow, Part, Root, is_whole};
+use ownership::{Flow, Kept, Root, is_whole};
 use patterns::Space;
 use types::int_range;
 
@@ -272,6 +272,9 @@ struct Signature<'a> {
     /// Whether it returns `borrowing`, so what it returns is part of the
     /// value it's called on, which callers borrow like a field of it.
     returns_borrowed: bool,
+    /// What holds everything it consumes, if it's a `consuming fn` that
+    /// returns `keeping`.
+    keeps: Option<Keeps>,
 }
 
 /// A function, which a call or a function used as a value refers to.
@@ -712,9 +715,6 @@ struct FnContext<'a> {
     returns_borrowed: bool,
     /// The locals that are borrowed, so they can't be consumed, and why.
     borrowed: HashMap<usize, Borrowed>,
-    /// The locals bound by `let`s and patterns from part of another local,
-    /// by their indexes. A part of a borrowed value is also in `borrowed`.
-    parts: HashMap<usize, Part>,
     /// The part that the field read being checked copies a `Copy` value out
     /// of, which it holds itself, so it can be read even once what it's
     /// part of has been consumed or given a new value.
@@ -918,6 +918,10 @@ struct Checker<'a> {
     /// returns `borrowing`, by their files and where they're written, whose
     /// values are part of what they're called on, like fields.
     projections: HashSet<(usize, Span)>,
+    /// The method calls that were last checked as calling a `consuming fn`
+    /// that returns `keeping` on a local or on what keeps one, by their
+    /// files and where they're written, with what they keep.
+    kept_calls: HashMap<(usize, Span), Kept>,
     /// For each of `functions`, what it compiles to, once its body has been
     /// checked, or `None` if it has an error.
     lowered_functions: Vec<Option<ir::Function>>,
