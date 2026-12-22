@@ -19,7 +19,8 @@
 // with `MutablePointer`, which is reallocated with more room whenever it's
 // full.
 //
-// It isn't `Copy`, so there's only ever one of a list: anything that takes
+// It isn't `Copy`, since it holds a `MutablePointer`, whose copies would
+// share its elements, so there's only ever one of a list: anything that takes
 // it, such as `let`, consumes it, after which it can't be used. Its functions
 // that change it are `consuming fn`s, which give back the changed list, as in
 // `let longer = list.append(3)`, so it reuses its memory rather than copying
@@ -49,10 +50,6 @@ group List<Element> {
     // How many elements there's room for before it needs reallocating.
     capacity: IntU
 }
-
-// A copy would share its elements, which would be lost to the other copies
-// when one of them reallocated or deallocated them.
-impl List with ~Copy {}
 
 impl List {
     // A list with no elements.
@@ -108,8 +105,8 @@ impl List {
     }
 
     // Adds `element` to the end, giving the longer list, which keeps the
-    // other elements as they were.
-    consuming fn append(_ element: consuming Self.Element) -> keeping Self {
+    // other elements as they were, since `insert` does.
+    consuming fn append(_ element: consuming Self.Element) -> Self {
         return self.insert(element, at: self.count).list
     }
 

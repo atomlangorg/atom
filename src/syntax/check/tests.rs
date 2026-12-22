@@ -12494,11 +12494,13 @@ fn any_consuming_fn_can_promise_to_keep_what_it_consumes() {
             }
 
             consuming fn kept() -> keeping Self {
-                return self
+                let shelf = self
+                return shelf
             }
 
             consuming fn given() -> Self {
-                return self
+                let shelf = self
+                return shelf
             }
         }
 
@@ -12630,4 +12632,68 @@ fn borrowing_methods_can_build_what_they_return_from_part_of_self() {
             2
         ])
     );
+}
+
+#[test]
+fn consuming_fns_that_only_return_what_keeps_self_keep_it() {
+    // Found in any order, through calls that keep, including through the
+    // element of a tuple that keeps. Anything else has to say so.
+    let src = |then: &str| {
+        format!(
+            "
+            group Shelf {{
+                items: List<List<Int>>
+            }}
+
+            impl Shelf {{
+                static fn new() -> Self {{
+                    return Self {{ items: List<List<Int>>.new() }}
+                }}
+
+                consuming fn twice() -> Self {{
+                    return self.grown().same()
+                }}
+
+                consuming fn grown() -> Self {{
+                    return (self.same()).paired().shelf
+                }}
+
+                consuming fn paired() -> (shelf: keeping Self, count: IntU) {{
+                    return (shelf: self, count: 0)
+                }}
+
+                consuming fn same() -> Self {{
+                    return self
+                }}
+
+                consuming fn renamed() -> Self {{
+                    let shelf = self
+                    return shelf
+                }}
+
+                consuming fn emptied() -> Self {{
+                    return Self {{ items: List<List<Int>>.new() }}
+                }}
+            }}
+
+            fn body() {{
+                var shelf = Shelf.new()
+                let items = shelf.items
+                shelf = shelf.twice()
+                let first = items.first()
+                shelf = shelf.{then}()
+                let again = items.first()
+            }}
+            "
+        )
+    };
+    for then in ["renamed", "emptied"] {
+        assert_eq!(
+            messages_top(&src(then)),
+            [format!(
+                "cannot use `items` because it's part of `shelf`, which was consumed by \
+                 `Shelf.{then}`"
+            )]
+        );
+    }
 }

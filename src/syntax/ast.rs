@@ -629,7 +629,9 @@ pub struct Function {
     /// `self` are part of what it returns instead. Only a `consuming fn` can
     /// return one, or one element of a tuple it returns can be `keeping`
     /// instead. Nothing checks that it does, so it must make sure of it,
-    /// like code using `Pointer`.
+    /// like code using `Pointer`. A `consuming fn` whose body only returns
+    /// `self`, or what a call that keeps it gives, keeps it without saying
+    /// so.
     pub returns_kept: bool,
     /// `None` for a `primitive fn`, which the compiler implements itself.
     /// In a `trait`, it's the default implementation, which an `impl` uses

@@ -58,7 +58,10 @@
 //! inserted: Bool)`, so reading that field of it, or binding it with a
 //! pattern, gives what keeps them. Nothing checks that such a function
 //! keeps everything that was part of `self`, without freeing or changing
-//! it, so it must make sure, like code using `Pointer`. A part that's part
+//! it, so it must make sure, like code using `Pointer`. One whose body only
+//! returns `self`, or what such a call on it gives, as `append` does, keeps
+//! it without saying so, since nothing else can change it. A trait's
+//! `keeping` still has to be written in its `impl`s. A part that's part
 //! of different locals on paths that meet ends there, since which one could
 //! end it isn't tracked.
 //!
@@ -490,6 +493,106 @@ impl<'a> Checker<'a> {
                 part.moved = Some((whole, kept.by.clone()));
             }
         }
+    }
+    /// Works out which `consuming fn`s keep all of `self` without saying so:
+    /// those whose body only returns `self`, or what a call that keeps all of
+    /// it gives, as `List`'s `append` returns `self.insert(element, at:
+    /// self.count).list`. Nothing can change `self` before then, since the
+    /// call's arguments only borrow it, so it's kept as surely as the calls
+    /// keep it. A body that does anything else could change or free part of
+    /// `self` first, as code using pointers can, so it has to say it returns
+    /// `keeping` itself. Each one found can let others be found.
+    pub(super) fn infer_keeping(&mut self) {
+        let candidates: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(_, pending)| match pending {
+                Pending::Fn {
+                    index,
+                    body:
+                        [
+                            Stmt {
+                                kind: StmtKind::Return(Some(value)),
+                                ..
+                            },
+                        ],
+                    kind: FnKind::Method(Some(owner)),
+                    ..
+                } => Some((*index, value, owner.clone())),
+                _ => None,
+            })
+            .filter(|(index, ..)| {
+                let signature = &self.functions[*index];
+                signature.consuming && signature.keeps.is_none()
+            })
+            .collect();
+        let mut unknown = candidates;
+        loop {
+            let before = unknown.len();
+            let mut still = vec![];
+            for (index, value, owner) in unknown {
+                if self.keeps_self(value, &owner).is_some() {
+                    self.functions[index].keeps = Some(Keeps::Whole);
+                } else {
+                    still.push((index, value, owner));
+                }
+            }
+            unknown = still;
+            if unknown.len() == before {
+                break;
+            }
+        }
+    }
+    /// The type of `value`, if it keeps all of `self`, whose type is `owner`:
+    /// `self` itself, or what a call that keeps all of what it's called on
+    /// gives when called on that, which can be the element of the tuple it
+    /// gives that keeps it.
+    fn keeps_self(&mut self, value: &Expr, owner: &Type) -> Option<Type> {
+        match &value.kind {
+            ExprKind::SelfValue => Some(owner.clone()),
+            ExprKind::Paren(value) => self.keeps_self(value, owner),
+            ExprKind::MethodCall {
+                receiver, method, ..
+            } => {
+                let ty = self.keeps_self(receiver, owner)?;
+                self.kept_return(&ty, method, None)
+            }
+            ExprKind::Field { receiver, field } => {
+                let ExprKind::MethodCall {
+                    receiver, method, ..
+                } = &receiver.kind
+                else {
+                    return None;
+                };
+                let ty = self.keeps_self(receiver, owner)?;
+                self.kept_return(&ty, method, Some(field))
+            }
+            _ => None,
+        }
+    }
+    /// What calling `method` on a value of `ty` gives, if every method of
+    /// `ty` called that keeps all of the value it's called on, in all of what
+    /// it returns, or if `field` is given, in the element of the tuple it
+    /// returns with that label, which is what's given.
+    fn kept_return(&mut self, ty: &Type, method: &str, field: Option<&str>) -> Option<Type> {
+        let mut kept: Option<Type> = None;
+        for function in self.declared_methods(ty, method, false) {
+            let signature = self.signature_of(&function, Span::default());
+            let returns = signature.returns?;
+            let ty = match (signature.keeps?, field) {
+                (Keeps::Whole, None) => returns,
+                (Keeps::Element(index), Some(field)) => {
+                    let element = self.elements(returns.id)?.get(index)?.clone();
+                    (element.label.as_deref() == Some(field)).then_some(element.ty)?
+                }
+                _ => return None,
+            };
+            if kept.as_ref().is_some_and(|kept| *kept != ty) {
+                return None;
+            }
+            kept = Some(ty);
+        }
+        kept
     }
     /// What `expr`, which has just been checked, keeps all of, if it's a
     /// call to a `consuming fn` that returns `keeping` all of what it

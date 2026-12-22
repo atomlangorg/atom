@@ -281,7 +281,7 @@ struct Signature<'a> {
     /// value it's called on, which callers borrow like a field of it.
     returns_borrowed: bool,
     /// What holds everything it consumes, if it's a `consuming fn` that
-    /// returns `keeping`.
+    /// returns `keeping`, or that `Checker::infer_keeping` finds keeps it.
     keeps: Option<Keeps>,
 }
 
@@ -1227,6 +1227,8 @@ impl<'a> Checker<'a> {
         for unchecked in std::mem::take(&mut self.unchecked_impls) {
             self.check_impl_constraints(unchecked);
         }
+        // Calls to them can be checked before their bodies are.
+        self.infer_keeping();
 
         for (file, pending) in std::mem::take(&mut self.pending) {
             self.cx.file = file;
