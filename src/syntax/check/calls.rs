@@ -61,7 +61,7 @@ impl<'a> Checker<'a> {
             // only known to implement `Tuple`, as a generic type's parameter
             // can be, so the arguments can't build it.
             input => {
-                let found = self.tuple(args, None).ty;
+                let found = self.tuple(args, None, true).ty;
                 if let (Some(expected), Some(found)) = (input, found) {
                     let name = name.to_string();
                     let error = CheckError::WrongCallInput {

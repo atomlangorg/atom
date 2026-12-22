@@ -12951,3 +12951,75 @@ fn replacing_in_a_list_only_ends_its_parts_if_it_changes() {
         ]
     );
 }
+
+#[test]
+fn tuples_that_are_matched_only_borrow_what_they_are_built_from() {
+    // Matching one is like matching each element on its own, so what's
+    // bound from a borrowed value is borrowed too.
+    let src = "
+        fn same(_ a: Slot, as b: Slot) -> Bool {
+            match (a, b) {
+                (.full.new(let x), .full.new(let y)) => {
+                    return x.id == y.id
+                }
+                _ => {
+                    return false
+                }
+            }
+        }
+
+        fn taken(_ a: Slot) {
+            match (a, 1) {
+                (.full.new(let x), _) => {
+                    take(x)
+                }
+                _ => {}
+            }
+        }
+        ";
+    assert_eq!(
+        check_top(&format!("{TOKENS}{src}")),
+        Err(vec![CheckError::ConsumedBorrowed {
+            name: "x".to_string(),
+            borrowed: Borrowed::Part,
+        }])
+    );
+    // What's bound from an element is part of what that element is, so
+    // consuming it only consumes that.
+    let src = "
+        let a = Slot.full.new(Token.new())
+        let b = Slot.full.new(Token.new())
+        match (a, b) {
+            (.full.new(let x), _) => {
+                take(x)
+            }
+            _ => {}
+        }
+        let again = b
+        let more = a
+        ";
+    assert_eq!(
+        check_tokens(src),
+        Err(vec![used_after_consumed(
+            "a",
+            "`take`",
+            Consumption::Sometimes
+        )])
+    );
+    // Binding all of it takes everything it's built from.
+    let src = "
+        let a = Slot.full.new(Token.new())
+        match (a, 1) {
+            let pair => {}
+        }
+        let again = a
+        ";
+    assert_eq!(
+        check_tokens(src),
+        Err(vec![used_after_consumed(
+            "a",
+            "the pattern `let pair`",
+            Consumption::Always
+        )])
+    );
+}

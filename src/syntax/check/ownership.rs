@@ -49,6 +49,12 @@
 //! consumes it, and so does a `var`, which can be changed, so it needs a
 //! value of its own.
 //!
+//! A tuple written as the value a `match` or other pattern matches is never
+//! used as a whole, so it isn't built, and doesn't consume what it's built
+//! from. Each element is matched as if on its own instead, so what's bound
+//! from it is part of what it is, as in `match (self, rhs)`, where both are
+//! only borrowed. A pattern that binds all of it takes everything in it.
+//!
 //! Some values keep all of what they consume, so its parts become theirs
 //! instead of ending, once a local holds them: a whole local moved by
 //! `let`, `var` or assigning it, and what a `consuming fn` that returns
@@ -290,6 +296,16 @@ impl Flow {
             }
         }
     }
+}
+
+/// What matching a value with patterns borrows or takes, as
+/// `Checker::matched` says.
+pub(super) enum Matched {
+    /// The local or top-level value it's part of, if any.
+    Value(Option<Root>),
+    /// For a tuple written there, which isn't built, what each of its
+    /// elements is part of, and what binding all of it consumes.
+    Tuple(Vec<(Option<Root>, Option<Move>)>),
 }
 
 /// What a `return` keeps of `self`, as `Checker::returned` says.
@@ -1174,7 +1190,14 @@ impl<'a> Checker<'a> {
     /// than consuming it, and can't be consumed if it's borrowed. A new
     /// value, without a root, is theirs.
     pub(super) fn bind_parts(&mut self, root: Option<Root>, first: usize) {
-        let locals = self.function().locals[first..].to_vec();
+        let count = self.function().locals.len();
+        self.bind_parts_in(root, first..count);
+    }
+    /// Makes the locals in `bound` part of `root`, like `bind_parts`, as
+    /// ones that a pattern binds together, which don't overlap.
+    fn bind_parts_in(&mut self, root: Option<Root>, bound: std::ops::Range<usize>) {
+        let first = bound.start;
+        let locals = self.function().locals[bound].to_vec();
         let bound: Vec<_> = (first..)
             .zip(locals)
             .filter(|(_, ty)| ty.as_ref().is_some_and(|ty| !self.is_copy(ty)))
@@ -1231,6 +1254,62 @@ impl<'a> Checker<'a> {
                 .get(&local)
                 .map_or(local, |part| part.of)
                 == SELF
+    }
+    /// Checks `value`, the value matched with patterns, which consumes
+    /// nothing itself, as `matched` says.
+    pub(super) fn matching(&mut self, value: &Expr) -> Typed {
+        let outer = self.function().matching.replace(value.span);
+        let checked = self.expr(value);
+        self.function().matching = outer;
+        checked
+    }
+    /// What matching `value`, of type `ty`, which has just been checked, with
+    /// patterns borrows or takes. A tuple written there is never used as a
+    /// whole, so it isn't built, and doesn't consume what it's built from.
+    /// Each of its elements is matched as if on its own instead, unless a
+    /// pattern binds all of it, which takes them.
+    pub(super) fn matched(&mut self, value: &Expr, ty: Option<&Type>) -> Matched {
+        let ExprKind::Tuple(elements) = &value.kind else {
+            return Matched::Value(self.root(value));
+        };
+        let types = ty.map(|ty| self.element_types(ty)).unwrap_or_default();
+        let elements = elements
+            .iter()
+            .enumerate()
+            .map(|(index, element)| {
+                let root = self.root(&element.value);
+                (root, self.moved(&element.value, types.get(index)))
+            })
+            .collect();
+        Matched::Tuple(elements)
+    }
+    /// Makes the locals from `first` on, which `pattern` bound from the value
+    /// that's `matched`, part of what it borrows from, or takes what it
+    /// takes, as `matched` says.
+    pub(super) fn bind_matched(&mut self, matched: &Matched, first: usize, pattern: &Pattern) {
+        let elements = match matched {
+            Matched::Value(root) => return self.bind_parts(root.clone(), first),
+            Matched::Tuple(elements) => elements,
+        };
+        match &pattern.kind {
+            PatternKind::Tuple(patterns) if patterns.len() == elements.len() => {
+                let mut start = first;
+                for ((root, _), element) in elements.iter().zip(patterns) {
+                    let end = start + bindings(&element.pattern).len();
+                    self.bind_parts_in(root.clone(), start..end);
+                    start = end;
+                }
+            }
+            PatternKind::Binding(_) => {
+                let by = format!("the pattern `{pattern}`");
+                for (_, moved) in elements {
+                    if let Some(moved) = moved.clone() {
+                        self.consume(moved, &by);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     /// Checks `value`, of type `ty`, returned by a method that returns
     /// `borrowing`, whose callers borrow it as part of what they called it

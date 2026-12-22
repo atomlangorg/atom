@@ -171,6 +171,7 @@ impl<'a> Checker<'a> {
             // `borrowing`, whose `self` is what it returns part of.
             returns_borrowed: returns_borrowed && matches!(kind, FnKind::Method(_)) && !consuming,
             returning: None,
+            matching: None,
             locals: vec![],
             loops: vec![],
             borrowed: HashMap::new(),

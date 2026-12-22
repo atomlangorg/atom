@@ -85,7 +85,7 @@ pub use errors::{Borrowed, CheckError, Consumption, MemberKind};
 use exprs::{Member, Receiver, Typed, call, split};
 use overloads::OverloadCall;
 use ownership::{Flow, Kept, Root, is_whole};
-use patterns::Space;
+use patterns::{Space, bindings};
 use types::int_range;
 
 /// Why something that must exist would, since the program is only compiled
@@ -725,6 +725,10 @@ struct FnContext<'a> {
     /// function returns `borrowing`. A group built there with `Self { ... }`
     /// can be built from part of `self`, as `Checker::construct` says.
     returning: Option<Span>,
+    /// Where the value being matched with patterns is written, while it's
+    /// checked. A tuple written there isn't built, as `Checker::matched`
+    /// says.
+    matching: Option<Span>,
     /// The locals that are borrowed, so they can't be consumed, and why.
     borrowed: HashMap<usize, Borrowed>,
     /// The part that the field read being checked copies a `Copy` value out

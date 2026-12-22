@@ -196,11 +196,19 @@ impl<'a> Checker<'a> {
                         value: (**value).clone(),
                         span,
                     };
-                    self.tuple(&[arg], expected)
+                    self.tuple(&[arg], expected, true)
                 }
                 _ => self.expr_as(value, expected),
             },
-            ExprKind::Tuple(values) => self.tuple(values, expected),
+            ExprKind::Tuple(values) => {
+                // One that's matched isn't built, as `matched` says.
+                let built = self
+                    .cx
+                    .current_fn
+                    .as_ref()
+                    .is_none_or(|function| function.matching != Some(span));
+                self.tuple(values, expected, built)
+            }
             ExprKind::MethodCall {
                 receiver,
                 method,
@@ -437,7 +445,9 @@ impl<'a> Checker<'a> {
     /// from its elements, and it's that type if they're the same. Otherwise,
     /// its elements are named after their labels, so `(x: 1)` is `(x: Int)`,
     /// and the elements without labels can't be read.
-    pub(super) fn tuple(&mut self, values: &[Arg], expected: Option<&Type>) -> Typed {
+    /// Checks a tuple built from `values`, which consumes them if it's
+    /// `built`, rather than only matched, as `matched` says.
+    pub(super) fn tuple(&mut self, values: &[Arg], expected: Option<&Type>, built: bool) -> Typed {
         let expected_elements = expected
             .and_then(|ty| self.elements(ty.id))
             .filter(|elements| {
@@ -457,7 +467,9 @@ impl<'a> Checker<'a> {
                     .as_ref()
                     .map(|elements| &elements[index].ty);
                 let typed = self.expr_as(&value.value, element);
-                self.consume_expr(&value.value, typed.ty.as_ref(), "building a tuple");
+                if built {
+                    self.consume_expr(&value.value, typed.ty.as_ref(), "building a tuple");
+                }
                 typed
             })
             .collect();

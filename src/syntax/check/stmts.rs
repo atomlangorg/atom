@@ -537,11 +537,12 @@ impl<'a> Checker<'a> {
                 (Some(CheckedCondition::Bool(expr)), never)
             }
             Condition::Match { value, pattern } => {
-                let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.expr(value));
-                let root = self.root(value);
+                let (Typed { ty, expr }, never) =
+                    self.evaluating(|checker| checker.matching(value));
+                let matched = self.matched(value, ty.as_ref());
                 let first = self.local_count();
                 let (checked, _) = self.pattern(pattern, ty.as_ref());
-                self.bind_parts(root, first);
+                self.bind_matched(&matched, first, pattern);
                 let lowered = ty
                     .zip(checked)
                     .map(|(ty, pattern)| CheckedCondition::Match {
@@ -580,8 +581,8 @@ impl<'a> Checker<'a> {
         value: &Expr,
         arms: &'a [MatchArm],
     ) -> (Option<ir::Stmt>, bool) {
-        let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.expr(value));
-        let root = self.root(value);
+        let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.matching(value));
+        let matched = self.matched(value, ty.as_ref());
         let mut lowered = vec![];
         let mut spaces = vec![];
         let mut returns = true;
@@ -597,7 +598,7 @@ impl<'a> Checker<'a> {
             self.set_flow(before.clone());
             let first = self.local_count();
             let (pattern, space) = self.pattern(&arm.pattern, ty.as_ref());
-            self.bind_parts(root.clone(), first);
+            self.bind_matched(&matched, first, &arm.pattern);
             self.keep_matched(value, &arm.pattern);
             let (body, arm_returns) = self.stmts(&arm.body);
             self.cx.scopes.pop();
@@ -636,11 +637,11 @@ impl<'a> Checker<'a> {
         pattern: &'a Pattern,
         value: &Expr,
     ) -> (Option<ir::Stmt>, bool) {
-        let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.expr(value));
-        let root = self.root(value);
+        let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.matching(value));
+        let matched = self.matched(value, ty.as_ref());
         let first = self.local_count();
         let destructured = self.destructured(pattern, ty, expr);
-        self.bind_parts(root, first);
+        self.bind_matched(&matched, first, pattern);
         self.keep_matched(value, pattern);
         (destructured, never)
     }
