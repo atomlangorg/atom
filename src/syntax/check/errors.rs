@@ -390,20 +390,10 @@ pub enum CheckError {
     /// part of borrows it, so the call would get a value that no longer
     /// exists.
     ConsumedWhileLent(String),
-    /// An `impl` of `ty`, which is `Copy`, gave a trait's `alias` the type
-    /// `found`, which isn't, but which generic code using `ty` could copy.
-    NotCopyAlias {
-        ty: Type,
-        alias: String,
-        found: Type,
-    },
-    /// A generic type that isn't a primitive was given a type that isn't
-    /// `Copy` as its `param`, which its generic code could copy.
-    NotCopyGenericArgument {
-        ty: String,
-        param: String,
-        arg: Type,
-    },
+    /// A function whose parameters, which are `input`, aren't all `Copy` was
+    /// used as a value, whose `Fn` would borrow its arguments, which the
+    /// function could consume.
+    NotCopyFnInput(Type),
     /// An `impl` implements `Copy`, which every type implements unless it
     /// opts out.
     ImplementedCopy,
@@ -994,15 +984,10 @@ impl fmt::Display for CheckError {
                 f,
                 "cannot consume `{name}` because the call it's in also borrows it"
             ),
-            Self::NotCopyAlias { ty, alias, found } => write!(
+            Self::NotCopyFnInput(input) => write!(
                 f,
-                "an `impl` of `{ty}`, which is `Copy`, can't give `{alias}` the type `{found}`, \
-                 which isn't"
-            ),
-            Self::NotCopyGenericArgument { ty, param, arg } => write!(
-                f,
-                "a generic argument must be `Copy`, but the `{param}` of `{ty}` is `{arg}`, \
-                 which isn't"
+                "a function used as a value can only have `Copy` parameters, since an `Fn`'s \
+                 `call` borrows its arguments, but its parameters are `{input}`"
             ),
             Self::ImplementedCopy => write!(
                 f,

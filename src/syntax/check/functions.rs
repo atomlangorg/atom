@@ -435,11 +435,12 @@ impl<'a> Checker<'a> {
         let Some(ty) = self.function_type(&function, span) else {
             return Typed::UNKNOWN;
         };
-        // An `Fn` is generic, so it can only take and return `Copy` types.
+        // Its `Fn`'s `call` borrows the tuple of its arguments, which it
+        // would give to the function, which could consume them.
         if let Some((_, args)) = self.found_args(&ty)
-            && let Some(error) = self.not_copy_arg(self.std_template("Fn"), &args)
+            && !self.is_copy(&args[0])
         {
-            self.error(span, error);
+            self.error(span, CheckError::NotCopyFnInput(args[0].clone()));
             return Typed::UNKNOWN;
         }
         let pointer = ir::Expr::Construct {

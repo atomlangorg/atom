@@ -7734,7 +7734,7 @@ fn types_keep_the_names_they_were_found_with() {
         "
         {GENERICS}
         impl Box {{
-            static fn new(_ value: Self.T) -> Self {{
+            static fn new(_ value: consuming Self.T) -> Self {{
                 return Self {{ value: value }}
             }}
         }}
@@ -8190,7 +8190,7 @@ fn call_inputs_implement_tuple() {
             }
         }
 
-        group Box<T> where T == some Tuple {
+        group Box<T> where T == some Tuple, T == some Copy {
             value: T
         }
 
@@ -8204,7 +8204,7 @@ fn call_inputs_implement_tuple() {
             value: T
         }
 
-        impl Wrapper with Call where Self.T == some Tuple {
+        impl Wrapper with Call where Self.T == some Tuple, Self.T == some Copy {
             fn call(input: Self.T) -> Self.T {
                 return input
             }
@@ -8262,8 +8262,8 @@ fn call_inputs_must_implement_tuple() {
         }
 
         impl Box with Call {
-            fn call(input: Self.T) -> Self.T {
-                return input
+            fn call(input: Self.T) -> Int {
+                return 1
             }
         }
 
@@ -8351,7 +8351,7 @@ const IMPLIED: &str = "
     }
 
     impl Tupled {
-        static fn of(_ value: Self.T) -> Self {
+        static fn of(_ value: consuming Self.T) -> Self {
             return Self { value: value }
         }
     }
@@ -8384,7 +8384,7 @@ fn constraints_imply_their_traits_constraints() {
         }}
 
         impl Pair where Self.T == some Call<Input = Self.U> {{
-            fn call(with function: Fn<Self.U, Int>) -> Tupled<Self.U> {{
+            consuming fn call(with function: Fn<Self.U, Int>) -> Tupled<Self.U> {{
                 let a = function.call(input: self.second)
                 let b = self.first.call(input: self.second)
                 return Tupled.of(self.second)
@@ -8415,7 +8415,7 @@ fn implied_constraints_are_only_on_stand_ins() {
         }}
 
         impl Pair where Self.T == some Maker<Made = (value: Self.U)> {{
-            fn wrapped() -> Tupled<Self.U> {{
+            consuming fn wrapped() -> Tupled<Self.U> {{
                 return Tupled.of(self.second)
             }}
         }}
@@ -8772,7 +8772,7 @@ fn static_functions_are_values_of_type_fn() {
         }
 
         impl Box {
-            static fn of(_ value: Self.T) -> Self {
+            static fn of(_ value: consuming Self.T) -> Self {
                 return Self { value: value }
             }
         }
@@ -8926,11 +8926,11 @@ const GENERICS: &str = "
     }
 
     impl Box {
-        static fn of(_ value: Self.T) -> Self {
+        static fn of(_ value: consuming Self.T) -> Self {
             return Self { value: value }
         }
 
-        fn get() -> Self.T {
+        consuming fn get() -> Self.T {
             return self.value
         }
     }
@@ -8945,7 +8945,7 @@ fn generic_arguments_are_inferred_from_calls() {
             empty: Unit
         }}
 
-        group Pair<A, B> {{
+        group Pair<A, B> where A == some Copy, B == some Copy {{
             first: A
             second: B
         }}
@@ -8965,11 +8965,11 @@ fn generic_arguments_are_inferred_from_calls() {
         }}
 
         impl Box {{
-            static fn unwrapping(_ boxed: Box<Self.T>) -> Self {{
+            static fn unwrapping(_ boxed: consuming Box<Self.T>) -> Self {{
                 return boxed
             }}
 
-            fn again() -> Box<Self.T> {{
+            consuming fn again() -> Box<Self.T> {{
                 let same = Box.of(self.value)
                 return same
             }}
@@ -9014,7 +9014,7 @@ fn inferred_arguments_take_types_from_those_already_known() {
         }
 
         impl Box {
-            static fn with(value: Self.T, fallback: Optional<Self.T>) -> Self {
+            static fn with(value: consuming Self.T, fallback: Optional<Self.T>) -> Self {
                 return Self { value: value }
             }
         }
@@ -9183,7 +9183,7 @@ fn generic_arguments_are_inferred_where_they_are_known() {
         "
         {GENERICS}
         impl Box {{
-            fn rebuilt() -> Self {{
+            consuming fn rebuilt() -> Self {{
                 return Self {{ value: self.value }}
             }}
         }}
@@ -9433,7 +9433,7 @@ fn generic_impls_use_self_params() {
         "
         {GENERICS}
         impl Box {{
-            fn other() -> Self.U {{
+            consuming fn other() -> Self.U {{
                 let t: T = self.value
             }}
         }}
@@ -9534,11 +9534,11 @@ fn generic_functions_cannot_use_themselves_with_larger_arguments() {
         }
 
         impl Box {
-            static fn of(_ value: Self.T) -> Self {
+            static fn of(_ value: consuming Self.T) -> Self {
                 return Self { value: value }
             }
 
-            fn nested() -> Int {
+            consuming fn nested() -> Int {
                 return Box<Self>.of(self).nested()
             }
         }
@@ -9700,7 +9700,7 @@ const LABELLED: &str = "
     }
 
     impl Labelled {
-        static fn of(_ value: Self.T) -> Self {
+        static fn of(_ value: consuming Self.T) -> Self {
             return Self { value: value }
         }
     }
@@ -9724,7 +9724,7 @@ fn generic_type_constraints_hold_in_its_fields_and_impls() {
                 return self.value.code()
             }}
 
-            fn relabelled() -> Labelled<Self.T> {{
+            consuming fn relabelled() -> Labelled<Self.T> {{
                 return Labelled.of(self.value)
             }}
         }}
@@ -9764,7 +9764,7 @@ fn generic_type_constraints_must_be_met() {
         }}
 
         impl Holder {{
-            fn get() -> Labelled<Self.T> {{
+            consuming fn get() -> Labelled<Self.T> {{
                 return self.labelled
             }}
         }}
@@ -11380,27 +11380,10 @@ fn trying_overloads_consumes_nothing() {
 }
 
 #[test]
-fn generic_arguments_must_be_copy() {
-    assert_eq!(
-        messages("let lists = List<List<Int>>.new()"),
-        [
-            "a generic argument must be `Copy`, but the `Element` of `List<List<Int>>` is \
-          `List<Int>`, which isn't"
-        ]
-    );
-    assert_eq!(
-        pointed_at_body("let lists = List<List<Int>>.new()"),
-        ["List"]
-    );
-    // Arguments that are worked out count too, and so do types holding a
-    // type that isn't `Copy`, even when they're declared after they're used.
-    assert_eq!(
-        messages("let some = Option.some.new(List<Int>.new())"),
-        [
-            "a generic argument must be `Copy`, but the `Value` of `Option<List<Int>>` is \
-          `List<Int>`, which isn't"
-        ]
-    );
+fn generic_arguments_need_not_be_copy() {
+    // Generic code can't copy its parameters' values unless it constrains
+    // them to `Copy`, so any type can be an argument, including ones worked
+    // out from a call, and types holding them.
     let src = "
         group Early {
             lists: Option<Later>
@@ -11409,27 +11392,24 @@ fn generic_arguments_must_be_copy() {
         group Later {
             numbers: List<Int>
         }
+
+        fn body() {
+            let lists = List<List<Int>>.new()
+            let some = Option.some.new(List<Int>.new())
+            let none: Option<List<Int>> = .none.new()
+        }
         ";
+    assert_eq!(check_top(src), Ok(()));
+    // A function that only returns one can be used as a value, but not one
+    // that takes one, since an `Fn` only borrows its arguments.
+    assert_eq!(check_tokens("let make = Token.new"), Ok(()));
+    assert_eq!(pointed_at_tokens("let eat = take"), ["take"]);
     assert_eq!(
-        pointed_at_top(src),
-        ["Option"],
-        "`Later` holds a `List`, so it isn't `Copy`"
-    );
-    // The type is still made, so where it's used isn't reported too.
-    assert_eq!(
-        messages("let none: Option<List<Int>> = .none.new()"),
+        messages_top(&format!("{TOKENS}\nlet eat = take")),
         [
-            "a generic argument must be `Copy`, but the `Value` of `Option<List<Int>>` is \
-          `List<Int>`, which isn't"
+            "a function used as a value can only have `Copy` parameters, since an `Fn`'s `call` \
+             borrows its arguments, but its parameters are `(_: Token)`"
         ]
-    );
-    // A function that takes or returns one can't be used as a value, since
-    // it's an `Fn`.
-    assert_eq!(pointed_at_tokens("let make = Token.new"), ["Token.new"]);
-    // A choice can still hold one.
-    assert_eq!(
-        check_tokens("let slot = Slot.full.new(Token.new())\nlet empty = Slot.empty.new()"),
-        Ok(())
     );
 }
 
@@ -11593,15 +11573,25 @@ fn generic_primitives_treat_their_parameters_as_not_copy() {
 }
 
 #[test]
-fn copy_types_cannot_give_aliases_types_that_are_not_copy() {
-    // Generic code constrained to `Maker` could copy a `Factory`'s `Item`s,
-    // but only a `Copy` type can be a generic argument, so a `Hoard` is
-    // fine.
+fn aliases_are_only_copy_where_their_trait_constrains_them_to_be() {
+    // Any type can give `Maker`'s `Item` a type that isn't `Copy`, so code
+    // constrained to `Maker` can't copy its `Item`s, but code constrained to
+    // `Stamper` can, since its `Item` must be `Copy`.
     let src = "
         trait Maker {
             alias Item
 
             fn make() -> Item
+
+            fn spend(_ item: consuming Item) -> Int
+        }
+
+        trait Stamper where Item == some Copy {
+            alias Item
+
+            fn stamp() -> Item
+
+            fn redeem(_ item: consuming Item) -> Int
         }
 
         group Factory {
@@ -11614,40 +11604,48 @@ fn copy_types_cannot_give_aliases_types_that_are_not_copy() {
             fn make() -> List<Int> {
                 return List<Int>.new()
             }
-        }
 
-        group Workshop {
-            size: Int
-        }
-
-        impl Workshop with Maker {
-            fn make() -> List<Int> {
-                return List<Int>.new()
+            fn spend(_ item: consuming List<Int>) -> Int {
+                item.deallocate()
+                return 1
             }
         }
 
-        group Hoard {
-            size: Int
+        impl Factory with Stamper {
+            fn stamp() -> List<Int> {
+                return List<Int>.new()
+            }
+
+            fn redeem(_ item: consuming List<Int>) -> Int {
+                return 1
+            }
         }
 
-        impl Hoard with ~Copy {}
+        group Shelf<T> {
+            maker: T
+        }
 
-        impl Hoard with Maker {
-            alias Item = List<Int>
+        impl Shelf where Self.T == some Maker {
+            fn twice() -> Int {
+                let item = self.maker.make()
+                return self.maker.spend(item) + self.maker.spend(item)
+            }
+        }
 
-            fn make() -> List<Int> {
-                return List<Int>.new()
+        impl Shelf where Self.T == some Stamper {
+            fn stampTwice() -> Int {
+                let item = self.maker.stamp()
+                return self.maker.redeem(item) + self.maker.redeem(item)
             }
         }
         ";
-    assert_eq!(pointed_at_top(src), ["alias Item = List<Int>", "Maker"]);
+    assert_eq!(pointed_at_top(src), ["Stamper", "item"]);
     assert_eq!(
         messages_top(src),
         [
-            "an `impl` of `Factory`, which is `Copy`, can't give `Item` the type `List<Int>`, \
-             which isn't",
-            "an `impl` of `Workshop`, which is `Copy`, can't give `Item` the type `List<Int>`, \
-             which isn't",
+            "`Factory` can only implement `Stamper` where `Item == some Copy`, but its `Item` is \
+             `List<Int>`",
+            "cannot use `item` because it was consumed by `T.spend`",
         ]
     );
 }
@@ -11664,7 +11662,7 @@ fn types_opt_out_of_copy_with_an_impl() {
         }
 
         impl Stack {
-            static fn of(_ top: Self.Element) -> Self {
+            static fn of(_ top: consuming Self.Element) -> Self {
                 return Self { top: top }
             }
         }
@@ -11686,7 +11684,7 @@ fn types_opt_out_of_copy_with_an_impl() {
     // Whether a type is `Copy` is known before any `impl` is declared, even
     // one written before the type opts out.
     let src = "
-        trait Maker {
+        trait Maker where Item == some Copy {
             alias Item
 
             fn make() -> Item
@@ -11718,7 +11716,10 @@ fn types_opt_out_of_copy_with_an_impl() {
         ";
     assert_eq!(
         messages_top(src),
-        ["an `impl` of `Factory`, which is `Copy`, can't give `Item` the type `Coin`, which isn't"]
+        [
+            "`Factory` can only implement `Maker` where `Item == some Copy`, but its `Item` is \
+             `Coin`"
+        ]
     );
 }
 
@@ -11787,7 +11788,7 @@ fn only_the_file_declaring_a_type_can_opt_it_out_of_copy() {
 
 #[test]
 fn types_constrained_to_copy_can_be_copied() {
-    // A generic primitive's parameters aren't `Copy` unless an `impl`
+    // A generic type's parameters aren't `Copy` unless it or an `impl`
     // constrains them to it, in which case it's only for `Copy` arguments.
     let src = format!(
         "
@@ -11795,6 +11796,17 @@ fn types_constrained_to_copy_can_be_copied() {
         choice Amount {{
             exact: Int
             unknown
+        }}
+
+        group Pair<T> where T == some Copy {{
+            first: T
+            second: T
+        }}
+
+        impl Pair {{
+            static fn of(_ value: Self.T) -> Self {{
+                return Self {{ first: value, second: value }}
+            }}
         }}
 
         impl ChoiceOption where Self.Value == some Copy {{
@@ -11824,22 +11836,82 @@ fn types_constrained_to_copy_can_be_copied() {
         fn body() {{
             let numbers = Amount.exact.twice(1)
             let tokens = Slot.full.twice(Token.new())
+            let pair = Pair.of(1)
+            let tokenPair = Pair.of(Token.new())
         }}
         "
     );
     assert_eq!(
         pointed_at_top(&src),
-        ["Maker", "value", "Slot.full.twice(Token.new())"]
+        ["value", "Slot.full.twice(Token.new())", "Pair"]
     );
     assert_eq!(
         messages_top(&src),
         [
-            "an `impl` of `ChoiceTag<Base>`, which is `Copy`, can't give `Item` the type `Base`, \
-             which isn't",
             "cannot consume `value` because it's a parameter, which is borrowed unless it's \
              declared `consuming`",
             "`ChoiceOption<Slot, Token>` only has `twice` where `Self.Value == some Copy`, but \
              its `Value` is `Token`",
+            "`Pair<Token>` can only be used where `T == some Copy`, but its `T` is `Token`",
         ]
+    );
+}
+
+#[test]
+fn lists_of_elements_that_are_not_copy_are_consumed_to_give_one_away() {
+    // A list of `Copy` elements keeps them, since its functions in the more
+    // specialised `impl` only borrow it.
+    let src = "
+        let numbers = List<Int>.new().append(1)
+        let first = numbers.first()
+        let last = numbers.last()
+        let second = numbers.element(at: 1)
+        let copy = numbers.clone()
+        let lists = List<List<Int>>.new().append(numbers)
+        let inner = lists.first()
+        let count = lists.count
+        ";
+    assert_eq!(
+        check_body(src),
+        Err(vec![used_after_consumed(
+            "lists",
+            "`List<List<Int>>.first`",
+            Consumption::Always
+        )])
+    );
+    assert_eq!(
+        messages("let lists = List<List<Int>>.new()\nlet copy = lists.clone()"),
+        [
+            "`List<List<Int>>` only has `clone` where `Self.Element == some Copy`, but its \
+             `Element` is `List<Int>`"
+        ]
+    );
+    // Generic code doesn't know whether its elements are `Copy`, so it
+    // consumes the list too.
+    let src = "
+        group Shelf<T> {
+            items: List<T>
+        }
+
+        impl Shelf {
+            fn top() -> Option<Self.T> {
+                return self.items.last()
+            }
+
+            consuming fn taken() -> Option<Self.T> {
+                return self.items.last()
+            }
+        }
+
+        impl Shelf where Self.T == some Copy {
+            fn peek() -> Option<Self.T> {
+                return self.items.last()
+            }
+        }
+        ";
+    assert_eq!(pointed_at_top(src), ["self.items"]);
+    assert_eq!(
+        messages_top(src),
+        ["cannot consume `self` because it's borrowed in a method that isn't a `consuming fn`"]
     );
 }

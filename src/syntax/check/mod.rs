@@ -408,10 +408,11 @@ struct TypeInfo<'a> {
     /// own parameters, with the arguments standing for them.
     instance: Option<(usize, Vec<Type>)>,
     /// Whether it opts out of `Copy`, with `impl Name with ~Copy {}`, or
-    /// stands for a parameter of a generic primitive, whose arguments needn't
-    /// be `Copy`. A type made from a generic type opts out if the generic
-    /// type does, as `Template::not_copy` says, and a type holding one that
-    /// isn't `Copy` isn't either, as `Checker::is_copy` says.
+    /// stands for a generic type's parameter or a constraint's alias, which
+    /// can be types that aren't `Copy`. A type made from a generic type opts
+    /// out if the generic type does, as `Template::not_copy` says, and a type
+    /// holding one that isn't `Copy` isn't either, as `Checker::is_copy`
+    /// says.
     not_copy: bool,
 }
 

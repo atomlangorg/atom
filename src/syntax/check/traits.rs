@@ -132,13 +132,6 @@ impl<'a> Checker<'a> {
         if let Some((with, (trait_index, alias_types))) = with.zip(trait_index.zip(impl_aliases)) {
             let implemented: Vec<_> = functions.iter().zip(&indexes).collect();
             self.infer_impl_aliases(ty, with, trait_index, alias_types, &implemented);
-            // An alias can be a parameter that the `impl` constrains to
-            // `Copy`.
-            if let Some(self_ty) = &self_ty {
-                self.in_impl(Some(self_ty.clone()), (None, constraints), |checker| {
-                    checker.check_alias_copyable(self_ty, with, aliases, alias_types);
-                });
-            }
         }
         let mut implemented: HashMap<_, _> = functions
             .iter()
@@ -439,44 +432,6 @@ impl<'a> Checker<'a> {
             }
         }
         Some(index)
-    }
-    /// Checks that `impl self_ty with trait_name` gives every alias a `Copy`
-    /// type, at `alias_types` in `impl_aliases`, unless `self_ty` isn't
-    /// `Copy` either. Generic code constrained to the trait uses its aliases
-    /// as types it can copy, and only a `Copy` type can be a generic
-    /// argument. A given alias is reported where it's written in `aliases`,
-    /// and an inferred one at the trait's name.
-    fn check_alias_copyable(
-        &mut self,
-        self_ty: &Type,
-        trait_name: &Name,
-        aliases: &[ast::Alias],
-        alias_types: usize,
-    ) {
-        if !self.is_copy(self_ty) {
-            return;
-        }
-        let mut found: Vec<_> = self.impl_aliases[alias_types]
-            .iter()
-            .filter_map(|(&alias, ty)| match ty {
-                ImplAliasType::Known(Some(ty)) if !self.is_copy(ty) => Some((alias, ty.clone())),
-                _ => None,
-            })
-            .collect();
-        // Sorted so that errors are always found in the same order.
-        found.sort_by_key(|(alias, _)| *alias);
-        for (alias, found) in found {
-            let span = aliases
-                .iter()
-                .find(|written| written.name == alias)
-                .map_or(trait_name.span, |written| written.span);
-            let error = CheckError::NotCopyAlias {
-                ty: self_ty.clone(),
-                alias: alias.to_string(),
-                found,
-            };
-            self.error(span, error);
-        }
     }
     /// Infers the types of the aliases of `impl ty with trait_name` that it
     /// doesn't give, at `aliases` in `impl_aliases`, from `functions`, each

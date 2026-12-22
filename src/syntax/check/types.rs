@@ -212,11 +212,10 @@ impl<'a> Checker<'a> {
     }
     /// The type made from the generic type called `name`, at `template` in
     /// `templates`, with `args`, which must suit it: a tag or option needs a
-    /// choice, they must meet its constraints, and unless it's a primitive,
-    /// they must be `Copy`.
-    /// Those are checked once every `impl` has been declared, and so every
-    /// type at the top level has been defined, so until then, the type is
-    /// made whether or not they're fine.
+    /// choice, and they must meet its constraints. Those are checked once
+    /// every `impl` has been declared, and so every type at the top level
+    /// has been defined, so until then, the type is made whether or not
+    /// they meet them.
     pub(super) fn named_instance(
         &mut self,
         template: usize,
@@ -336,15 +335,14 @@ impl<'a> Checker<'a> {
         let Template {
             file, params, stmt, ..
         } = self.templates[template];
-        // A generic primitive can be given types that aren't `Copy`, as
-        // `not_copy_arg` says, so its `impl`s can't copy values of its
-        // parameters' types.
-        let not_copy = matches!(stmt.kind, StmtKind::Primitive { .. });
+        // Its arguments can be types that aren't `Copy`, so its code can't
+        // copy values of its parameters' types unless it constrains them to
+        // `Copy`.
         let stand_ins = params
             .iter()
             .map(|param| {
                 let id = self.add_type(param.clone(), file, TypeKind::Group(vec![]));
-                self.types[id].not_copy = not_copy;
+                self.types[id].not_copy = true;
                 Type {
                     id,
                     name: param.clone(),

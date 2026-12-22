@@ -18,6 +18,7 @@
 // type implements it unless it opts out, as in `impl List with ~Copy {}`,
 // which only the file declaring it can do, or holds a type that isn't `Copy`,
 // as a field, an option's value or a tuple's element. No `impl` can implement
-// it, and only a `Copy` type can be a generic argument, except to a generic
-// primitive.
+// it. A generic type's parameters aren't `Copy` in its code, since its
+// arguments needn't be, unless they're constrained to it, as in `impl List
+// where Self.Element == some Copy`.
 trait Copy {}

@@ -25,6 +25,11 @@
 // it. `clone` gives a list with elements of its own instead. Its memory is
 // only freed by `deallocate`, which consumes it.
 //
+// Its elements can be of a type that isn't `Copy` either, such as in
+// `List<List<Int>>`, but then the list can't give one away while keeping
+// it, so `element`, `first` and `last` consume the list, and it has no
+// `clone`. Taking an element out with `remove` keeps the list instead.
+//
 // Elements are numbered from 0, so an element's index is from 0 to one less
 // than `count`. Functions given an index past that give `none` or `false`,
 // without changing anything, rather than stopping the program.
@@ -51,39 +56,36 @@ impl List {
         }
     }
 
-    // A list with the same elements, in memory of its own, so changing
-    // either doesn't change the other.
-    fn clone() -> Self {
-        let elements = Pointer<Self.Element>.allocate(count: self.count)
-        self.elements.copy(count: self.count, to: elements)
-        return Self {
-            elements: elements,
-            count: self.count,
-            capacity: self.count,
-        }
-    }
-
     // Whether it has no elements.
     fn isEmpty() -> Bool {
         return self.count == 0
     }
 
-    // The element at `index`, or `none` if there isn't one.
-    fn element(at index: IntU) -> Option<Self.Element> {
+    // The element at `index`, or `none` if there isn't one. It consumes the
+    // list, since the element might not be `Copy`, and frees its memory,
+    // which loses its other elements. A list of `Copy` elements isn't
+    // consumed, since it uses the `element` that's only for them instead.
+    consuming fn element(at index: IntU) -> Option<Self.Element> {
         if index >= self.count {
+            self.deallocate()
             return .none.new()
         }
-        return .some.new(self.elements.offset(by: IntS.new(index).unwrap()).read())
+        let element = self.elements.offset(by: IntS.new(index).unwrap()).read()
+        self.deallocate()
+        return .some.new(element)
     }
 
-    // The first element, or `none` if it's empty.
-    fn first() -> Option<Self.Element> {
+    // The first element, or `none` if it's empty, consuming the list like
+    // `element`.
+    consuming fn first() -> Option<Self.Element> {
         return self.element(at: 0)
     }
 
-    // The last element, or `none` if it's empty.
-    fn last() -> Option<Self.Element> {
+    // The last element, or `none` if it's empty, consuming the list like
+    // `element`.
+    consuming fn last() -> Option<Self.Element> {
         if self.isEmpty() {
+            self.deallocate()
             return .none.new()
         }
         return self.element(at: self.count - 1)
@@ -174,7 +176,8 @@ impl List {
     }
 
     // Removes every element, giving the empty list, which keeps the memory
-    // they were in for the elements added next.
+    // they were in for the elements added next. Like `deallocate`, it doesn't
+    // free elements that aren't `Copy`.
     consuming fn removeAll() -> Self {
         return Self {
             elements: self.elements,
@@ -184,7 +187,47 @@ impl List {
     }
 
     // Frees the memory the list is in, after which its elements are gone.
+    // Elements that aren't `Copy` aren't freed with it, so a list of lists
+    // needs each of them removed and deallocated first.
     consuming fn deallocate() {
         self.elements.deallocate()
+    }
+}
+
+// A list of `Copy` elements can give copies of them away while keeping them.
+// These are used rather than the functions of the same names that consume
+// the list, since they're in a more specialised `impl`.
+impl List where Self.Element == some Copy {
+    // A list with the same elements, in memory of its own, so changing
+    // either doesn't change the other.
+    fn clone() -> Self {
+        let elements = Pointer<Self.Element>.allocate(count: self.count)
+        self.elements.copy(count: self.count, to: elements)
+        return Self {
+            elements: elements,
+            count: self.count,
+            capacity: self.count,
+        }
+    }
+
+    // The element at `index`, or `none` if there isn't one.
+    fn element(at index: IntU) -> Option<Self.Element> {
+        if index >= self.count {
+            return .none.new()
+        }
+        return .some.new(self.elements.offset(by: IntS.new(index).unwrap()).read())
+    }
+
+    // The first element, or `none` if it's empty.
+    fn first() -> Option<Self.Element> {
+        return self.element(at: 0)
+    }
+
+    // The last element, or `none` if it's empty.
+    fn last() -> Option<Self.Element> {
+        if self.isEmpty() {
+            return .none.new()
+        }
+        return self.element(at: self.count - 1)
     }
 }

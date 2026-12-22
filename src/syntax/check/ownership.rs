@@ -45,14 +45,16 @@
 //! only the second parameter is `consuming`, which would give the call a
 //! borrowed list that it had also consumed.
 //!
-//! A generic type's code is checked once, and can freely copy values of its
-//! parameters' types, so only a `Copy` type can be a generic argument, except
-//! to a generic primitive, such as `ChoiceOption`, which holds no values of
-//! its arguments, and whose `impl`s treat its parameters as not `Copy`,
-//! unless they constrain them to it. For the same reason, an `impl` of a
-//! `Copy` type can't give a trait's alias a type that isn't `Copy`, since
-//! generic code constrained to the trait can copy values of its aliases'
-//! types.
+//! A generic type's code is checked once, for any arguments, which can be
+//! types that aren't `Copy`, so it treats its parameters as not `Copy`
+//! unless it, or the `impl` the code is in, constrains them to `Copy`. So
+//! does code constrained to a trait with the trait's aliases, which any
+//! `impl` can give types that aren't `Copy`, unless the trait constrains
+//! them. A method in an `impl` constrained to `Copy` can share its name
+//! with one that isn't, which is used for arguments that aren't `Copy`, as
+//! in `List`'s `first`, which only consumes a list whose elements aren't
+//! `Copy`. A function used as a value must have `Copy` parameters, since
+//! its `Fn`'s `call` borrows its arguments.
 
 use super::*;
 

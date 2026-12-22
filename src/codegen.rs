@@ -1762,7 +1762,7 @@ mod tests {
     #[test]
     fn generic_types_can_loop() {
         let src = "
-            group Repeater<Value> {
+            group Repeater<Value> where Value == some Copy {
                 value: Value
             }
 
@@ -2387,12 +2387,13 @@ mod tests {
             }
 
             impl Box {
-                static fn of(_ value: Self.T) -> Self {
+                static fn of(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
             }
 
-            impl Box with Equal where Self.T == some Equal<Rhs = Self.T> {
+            // Building `Option`s copies the values.
+            impl Box with Equal where Self.T == some Equal<Rhs = Self.T>, Self.T == some Copy {
                 fn isEqual(to rhs: Self) -> Bool {
                     return Option.some.new(self.value) == Option.some.new(rhs.value)
                 }
@@ -2439,7 +2440,7 @@ mod tests {
             }
 
             impl Factory {
-                static fn of(_ maker: Self.T) -> Self {
+                static fn of(_ maker: consuming Self.T) -> Self {
                     return Self { maker: maker }
                 }
 
@@ -2516,7 +2517,7 @@ mod tests {
             }
 
             impl Factory {
-                static fn of(_ outer: Self.T) -> Self {
+                static fn of(_ outer: consuming Self.T) -> Self {
                     return Self { outer: outer }
                 }
 
@@ -3277,11 +3278,11 @@ mod tests {
             }
 
             impl Box {
-                static fn of(_ value: Self.T) -> Self {
+                static fn of(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
 
-                fn get() -> Self.T {
+                consuming fn get() -> Self.T {
                     return self.value
                 }
 
@@ -3582,11 +3583,14 @@ mod tests {
             }
 
             impl Box {
-                static fn of(_ value: Self.T) -> Self {
+                static fn of(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
 
-                static fn holding(_ value: Self.T, fallback: Optional<Self.T>) -> Self {
+                static fn holding(
+                    _ value: consuming Self.T,
+                    fallback: consuming Optional<Self.T>,
+                ) -> Self {
                     match fallback {
                         Optional.some.new(let found) => {
                             return Self { value: found }
@@ -4730,15 +4734,15 @@ mod tests {
             }
 
             impl Box {
-                static fn of(_ value: Self.T) -> Self {
+                static fn of(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
 
-                fn get() -> Self.T {
+                consuming fn get() -> Self.T {
                     return self.value
                 }
 
-                fn maybe() -> Optional<Self.T> {
+                consuming fn maybe() -> Optional<Self.T> {
                     return Optional.some.new(self.value)
                 }
             }
@@ -4749,7 +4753,7 @@ mod tests {
             }
 
             impl Pair {
-                static fn of(_ first: Self.A, _ second: Self.B) -> Self {
+                static fn of(_ first: consuming Self.A, _ second: consuming Self.B) -> Self {
                     return Self { first: first, second: second }
                 }
             }
@@ -5121,7 +5125,10 @@ mod tests {
             }
 
             impl Pair {
-                static fn of(_ first: Self.Element, and second: Self.Element) -> Self {
+                static fn of(
+                    _ first: consuming Self.Element,
+                    and second: consuming Self.Element,
+                ) -> Self {
                     let items = Pointer<Self.Element>.allocate(count: 2)
                     items.write(first)
                     items.offset(by: 1).write(second)
@@ -5497,6 +5504,33 @@ mod tests {
     }
 
     #[test]
+    fn lists_can_hold_lists() {
+        // Taking out a list that isn't the last one keeps the others, and
+        // taking the last one consumes them, freeing their memory.
+        let src = "
+            fn main() -> Int {
+                let ones = List<Int>.new().append(1).append(2)
+                let tens = List<Int>.new().append(3).append(4)
+                let lists = List<List<Int>>.new().append(ones).append(tens)
+                (list: let rest, removed: let removed) = lists.remove(at: 0)
+                let first = removed.unwrap()
+                let last = rest.last().unwrap()
+                let total = number(from: first) * 100 + number(from: last)
+                first.deallocate()
+                last.deallocate()
+                let none = Option<List<Int>>.none.tag()
+                let empty = ChoiceTag.new(List<List<Int>>.new().first()) == none
+                let afterEnd = ChoiceTag.new(List<List<Int>>.new().element(at: 1)) == none
+                if empty & afterEnd {
+                    return total
+                }
+                return 0
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 1234);
+    }
+
+    #[test]
     fn executables_use_lists() {
         let src = "
             fn main() -> Int {
@@ -5663,11 +5697,11 @@ mod tests {
             }
 
             impl Box {
-                static fn new(_ value: Self.T) -> Self {
+                static fn new(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
 
-                fn get() -> Self.T {
+                consuming fn get() -> Self.T {
                     return self.value
                 }
             }
@@ -5743,7 +5777,7 @@ mod tests {
             }
 
             impl Box {
-                static fn of(_ value: Self.T) -> Self {
+                static fn of(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
             }
@@ -5792,11 +5826,11 @@ mod tests {
             }
 
             impl Box {
-                static fn of(_ value: Self.T) -> Self {
+                static fn of(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
 
-                fn mapped(with function: Fn<(_: Self.T), Self.T>) -> Self {
+                consuming fn mapped(with function: Fn<(_: Self.T), Self.T>) -> Self {
                     return Self { value: function(self.value) }
                 }
             }

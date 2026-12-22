@@ -48,10 +48,8 @@ impl<'a> Checker<'a> {
         self.templates[template].constraints = constraints;
     }
     /// Checks that the arguments of `unchecked` meet its generic type's
-    /// constraints, reporting the first they don't, and that they're
-    /// `Copy`. Returns whether they meet them. An argument that isn't `Copy`
-    /// doesn't stop the type being made, since its values are the same, so
-    /// its uses aren't reported too.
+    /// constraints, reporting the first they don't. Returns whether they
+    /// meet them.
     pub(super) fn check_instance(&mut self, unchecked: UncheckedInstance) -> bool {
         let UncheckedInstance {
             file,
@@ -61,9 +59,6 @@ impl<'a> Checker<'a> {
             constraints,
         } = unchecked;
         let outer = std::mem::replace(&mut self.cx.constraints, constraints);
-        if let Some(error) = self.not_copy_arg(template, &args) {
-            self.error_in(file, name.span, error);
-        }
         let unmet = self
             .unmet_constraint(self.templates[template].constraints, &args)
             .map(|(decl, param)| {
@@ -82,25 +77,6 @@ impl<'a> Checker<'a> {
         };
         self.error_in(file, name.span, error);
         false
-    }
-    /// The error for making a type from the generic type at `template` in
-    /// `templates` with `args`, if one of them isn't `Copy`. Only a generic
-    /// primitive can be given one, since it holds no values of its
-    /// arguments, and the compiler implements its functions.
-    pub(super) fn not_copy_arg(&self, template: usize, args: &[Type]) -> Option<CheckError> {
-        let Template { params, stmt, .. } = &self.templates[template];
-        if matches!(stmt.kind, StmtKind::Primitive { .. }) {
-            return None;
-        }
-        let (param, arg) = params
-            .iter()
-            .zip(args)
-            .find(|(_, arg)| !self.is_copy(arg))?;
-        Some(CheckError::NotCopyGenericArgument {
-            ty: self.instance_name(template, args),
-            param: param.clone(),
-            arg: arg.clone(),
-        })
     }
     /// Works out `decls`, returning their index in `constraints` if there
     /// are any. They're the constraints of the generic type at `of_type` in
@@ -203,9 +179,12 @@ impl<'a> Checker<'a> {
                 let name = declared.name.as_str();
                 let alias = match given.remove(name) {
                     Some(ty) => ConstraintAlias::Given(ty),
+                    // The implementation can give it a type that isn't
+                    // `Copy`, so it's only `Copy` if it's constrained to be.
                     None => {
                         let shown = format!("{param}.{name}");
                         let id = self.add_type(shown.clone(), file, TypeKind::Group(vec![]));
+                        self.types[id].not_copy = true;
                         ConstraintAlias::Any(Type {
                             id,
                             name: shown,
