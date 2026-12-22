@@ -149,13 +149,12 @@ impl List {
     }
 
     // Removes the element at `index`, moving the elements after it back by
-    // one, giving the list along with the element, or `none`, without
-    // changing anything, if there isn't one.
-    consuming fn remove(
-        at index: IntU,
-    ) -> (list: Self, removed: Option<Self.Element>) {
+    // one, giving the list without it along with the element as `changed`,
+    // or the same list as `same`, without changing anything, if there isn't
+    // one.
+    consuming fn remove(at index: IntU) -> ListAfterRemove<Self.Element> {
         if index >= self.count {
-            return (list: self, removed: .none.new())
+            return .same.new(self)
         }
         let slot = self.elements.offset(by: IntS.new(index).unwrap())
         let removed = slot.read()
@@ -167,14 +166,14 @@ impl List {
             count: count,
             capacity: capacity,
         }
-        return (list: list, removed: .some.new(removed))
+        return .changed.new((list: list, removed: removed))
     }
 
-    // Removes the last element, giving the list along with it, or `none` if
-    // it's empty.
-    consuming fn removeLast() -> (list: Self, removed: Option<Self.Element>) {
+    // Removes the last element, like `remove`, giving the same list if it's
+    // empty.
+    consuming fn removeLast() -> ListAfterRemove<Self.Element> {
         if self.isEmpty() {
-            return (list: self, removed: .none.new())
+            return .same.new(self)
         }
         return self.remove(at: self.count - 1)
     }
@@ -213,4 +212,12 @@ impl List where Self.Element == some Copy {
             capacity: self.count,
         }
     }
+}
+
+// What `List`'s `remove` gives: the same list, if it had no element to
+// remove, or the list without the element, along with the element, which is
+// the caller's to use or free.
+choice ListAfterRemove<Element> {
+    same: List<Element>
+    changed: (list: List<Element>, removed: Element)
 }

@@ -12120,10 +12120,12 @@ fn list_elements_are_part_of_the_list() {
     // So does giving it a name, until the list gives it away, after which
     // only what it holds itself can be copied out of it.
     let src = "
-        var lists = List<List<Int>>.new().append(List<Int>.new())
+        let lists = List<List<Int>>.new().append(List<Int>.new())
         let inner = lists.first().unwrap()
         let count = lists.count + inner.count
-        lists = lists.remove(at: 0).list
+        require lists.remove(at: 0) => .changed.new((list: let rest, removed: _)) else {
+            return
+        }
         let again = inner.count
         let first = inner.first()
         ";

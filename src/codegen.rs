@@ -5419,23 +5419,32 @@ mod tests {
         let src = "
             fn main() -> Int {
                 let digits = List<Int>.new().append(1).append(2).append(3).append(4).append(5)
-                (list: let first, removed: let one) = digits.append(6).remove(at: 0)
-                (list: let second, removed: let four) = first.remove(at: 2)
-                (list: let third, removed: let six) = second.remove(at: 3)
-                (list: let fourth, removed: let afterEnd) = third.remove(at: 3)
-                (list: let rest, removed: let five) = fourth.removeLast()
-                (list: let empty, removed: let nothing) = List<Int>.new().removeLast()
+                require digits.append(6).remove(at: 0) => .changed.new((list: let first, removed: let one)) else {
+                    return 0
+                }
+                require first.remove(at: 2) => .changed.new((list: let second, removed: let four)) else {
+                    return 0
+                }
+                require second.remove(at: 3) => .changed.new((list: let third, removed: let six)) else {
+                    return 0
+                }
+                // There's nothing at 3 any more, so the list stays the same.
+                require third.remove(at: 3) => .same.new(let fourth) else {
+                    return 0
+                }
+                require fourth.removeLast() => .changed.new((list: let rest, removed: let five)) else {
+                    return 0
+                }
+                require List<Int>.new().removeLast() => .same.new(let empty) else {
+                    return 0
+                }
                 let none = Option<Int>.none.new()
-                let a = one == Option<Int>.some.new(1)
-                let b = four == Option<Int>.some.new(4)
-                let c = six == Option<Int>.some.new(6)
-                let d = afterEnd == none
-                let e = five == Option<Int>.some.new(5)
-                let f = nothing == none & empty.first() == none & empty.last() == none
+                let removed = one == 1 & four == 4 & six == 6 & five == 5
+                let nothing = empty.first() == none & empty.last() == none
                 let total = number(from: rest)
                 rest.deallocate()
                 empty.deallocate()
-                if a & b & c & d & e & f {
+                if removed & nothing {
                     return total
                 }
                 return 0
@@ -5500,18 +5509,23 @@ mod tests {
 
             fn main() -> Int {
                 let bytes = List<IntU8>.new().append(1).append(2).append(3).insert(9, at: 1).list
-                (list: let fewerBytes, removed: let removed) = bytes.remove(at: 0)
+                require bytes.remove(at: 0) => .changed.new((list: let fewerBytes, removed: let removed)) else {
+                    return 0
+                }
 
                 let pairs = List<(small: IntU8, wide: IntS64)>.new().append((small: 1, wide: -1))
                 let three = pairs.append((small: 3, wide: -3)).insert((small: 2, wide: -2), at: 1)
-                (list: let fewerPairs, removed: let removedPair) = three.list.remove(at: 1)
-                let middle = removedPair.unwrap()
+                require three.list.remove(at: 1) => .changed.new((list: let fewerPairs, removed: let middle)) else {
+                    return 0
+                }
                 let last = fewerPairs.last().unwrap()
 
                 let units = List<Unit>.new().append(()).append(())
-                (list: let unit, removed: _) = units.removeLast()
+                require units.removeLast() => .changed.new((list: let unit, removed: _)) else {
+                    return 0
+                }
 
-                let a = bit(removed == Option<IntU8>.some.new(1) & fewerBytes.count == 3, at: 1)
+                let a = bit(removed == 1 & fewerBytes.count == 3, at: 1)
                 let b = bit(fewerBytes.first().unwrap() == 9 & fewerBytes.last().unwrap() == 3, at: 2)
                 let c = bit(middle.small == 2 & middle.wide == -2, at: 4)
                 let d = bit(last.small == 3 & last.wide == -3 & fewerPairs.count == 2, at: 8)
@@ -5539,8 +5553,9 @@ mod tests {
                 let inner = lists.first().unwrap()
                 lists = lists.append(List<Int>.new().append(3).append(two + 2))
                 let counted = inner.count + lists.last().unwrap().count == 4
-                (list: let rest, removed: let removed) = lists.remove(at: 0)
-                let first = removed.unwrap()
+                require lists.remove(at: 0) => .changed.new((list: let rest, removed: let first)) else {
+                    return 0
+                }
                 let last = rest.last().unwrap()
                 let total = number(from: first) * 100 + number(from: last)
                 first.deallocate()
