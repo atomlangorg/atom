@@ -5475,10 +5475,16 @@ mod tests {
             fn main() -> Int {
                 let digits = List<Int>.new().append(1).append(2).append(3)
                 let none = Option<Int>.none.new()
-                (list: let changed, replaced: let two) = digits.replace(at: 1, with: 7)
-                (list: let unchanged, replaced: let afterEnd) = changed.replace(at: 3, with: 9)
-                let a = two == Option<Int>.some.new(2)
-                let b = afterEnd == none
+                require digits.replace(at: 1, with: 7) => .changed.new((list: let changed, replaced: let two)) else {
+                    return 0
+                }
+                // Past the end, so the list stays the same, and gives back
+                // the element.
+                require changed.replace(at: 3, with: 9) => .same.new((list: let unchanged, replacing: let nine)) else {
+                    return 0
+                }
+                let a = two == 2
+                let b = nine == 9
                 let before = number(from: unchanged)
                 let emptied = unchanged.removeAll()
                 let c = emptied.isEmpty() & emptied.first() == none
@@ -5502,7 +5508,9 @@ mod tests {
                 let copy = digits.clone()
                 // Enough to need more room, which only the original gets.
                 let longer = digits.append(3).append(4).append(5)
-                (list: let changed, replaced: _) = copy.replace(at: 0, with: 9)
+                require copy.replace(at: 0, with: 9) => .changed.new((list: let changed, replaced: _)) else {
+                    return 0
+                }
                 let total = number(from: longer) * 100 + number(from: changed)
                 longer.deallocate()
                 changed.deallocate()

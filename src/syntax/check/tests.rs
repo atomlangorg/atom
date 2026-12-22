@@ -12923,3 +12923,31 @@ fn what_holds_everything_can_be_part_of_an_option() {
     );
     assert_eq!(check_top(&src), Ok(()));
 }
+
+#[test]
+fn replacing_in_a_list_only_ends_its_parts_if_it_changes() {
+    // `same` holds the list as its `list`, while `changed` gave away the
+    // element replaced, which could have been anything that was part of it.
+    let src = "
+        fn body() {
+            let lists = List<List<Int>>.new().append(List<Int>.new().append(3))
+            let inner = lists.first().unwrap()
+            match lists.replace(at: 5, with: List<Int>.new()) {
+                .same.new((list: let same, replacing: let replacing)) => {
+                    replacing.deallocate()
+                    let first = inner.first()
+                }
+                .changed.new((list: let changed, replaced: let replaced)) => {
+                    let first = inner.first()
+                }
+            }
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "cannot use `inner` because it's part of `lists`, which was consumed by \
+             `List<List<Int>>.replace`"
+        ]
+    );
+}

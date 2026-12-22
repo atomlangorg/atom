@@ -37,7 +37,7 @@
 // `Copy` has no `clone`. `append` and `insert` keep the elements the list
 // already had, so they're part of the list they give instead, as in `lists =
 // lists.append(list)`, while `inner` from `lists.first().unwrap()` can still
-// be used. So does `remove` when it gives the same list.
+// be used. So do `remove` and `replace` when they give the same list.
 //
 // Elements are numbered from 0, so an element's index is from 0 to one less
 // than `count`. Functions given an index past that give `none` or `false`,
@@ -89,19 +89,21 @@ impl List {
     }
 
     // Replaces the element at `index` with `element`, giving the list along
-    // with the element it replaced, or `none`, without changing anything, if
-    // there isn't one.
+    // with the element it replaced as `changed`, or the same list along with
+    // `element` as `same`, without changing anything, if there isn't one.
+    // `same` keeps the elements as they were, so what was part of the list
+    // is part of `same`'s `list`, while `changed` ends it.
     consuming fn replace(
         at index: IntU,
         with element: consuming Self.Element,
-    ) -> (list: Self, replaced: Option<Self.Element>) {
+    ) -> ListAfterReplace<Self.Element> {
         if index >= self.count {
-            return (list: self, replaced: .none.new())
+            return .same.new((list: self, replacing: element))
         }
         let slot = self.elements.offset(by: IntS.new(index).unwrap())
         let replaced = slot.read()
         slot.write(element)
-        return (list: self, replaced: .some.new(replaced))
+        return .changed.new((list: self, replaced: replaced))
     }
 
     // Adds `element` to the end, giving the longer list, which keeps the
@@ -232,6 +234,14 @@ impl List where Self.Element == some Copy {
 choice ListAfterInsert<Element> {
     same: (list: List<Element>, inserting: Element)
     changed: List<Element>
+}
+
+// What `List`'s `replace` gives: the same list, along with the element it
+// was replacing with, if the index was past its end, or the list with the
+// element replaced, along with the element it replaced.
+choice ListAfterReplace<Element> {
+    same: (list: List<Element>, replacing: Element)
+    changed: (list: List<Element>, replaced: Element)
 }
 
 // What `List`'s `remove` gives: the same list, if it had no element to
