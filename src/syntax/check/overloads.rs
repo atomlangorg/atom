@@ -333,7 +333,7 @@ fn signature_text(name: &str, signature: &Signature, unit: &Type) -> String {
             element.to_string()
         })
         .collect();
-    let borrowing = match (signature.returns_borrowed, signature.keeps) {
+    let borrowing = match (signature.returns_borrowed, &signature.keeps) {
         (true, _) => "borrowing ",
         (false, Some(Keeps::Whole)) => "keeping ",
         (false, _) => "",

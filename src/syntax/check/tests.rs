@@ -12396,8 +12396,10 @@ fn values_that_keep_what_they_consume_keep_its_parts() {
         }
         let longer = inserted.append(List<Int>.new())
         match longer.insert(List<Int>.new(), at: 9) {
-            .same.new(let same) => {
+            .same.new((list: let same, inserting: let inserting)) => {
                 let first = inner.first()
+                let owned = inserting
+                let again = inner.first()
             }
             .changed.new(let longest) => {
                 var moved = longest
@@ -12839,4 +12841,85 @@ fn options_only_keep_self_when_every_return_giving_them_keeps_it() {
             )]
         );
     }
+}
+
+#[test]
+fn what_holds_everything_can_be_part_of_an_option() {
+    // `insert`'s `same` holds the list as its `list`, and `changed` all of
+    // its value, so what was part of the list is part of those.
+    let src = |arm: &str| {
+        format!(
+            "
+            fn body() {{
+                let lists = List<List<Int>>.new().append(List<Int>.new().append(3))
+                let inner = lists.first().unwrap()
+                match lists.insert(List<Int>.new(), at: 5) {{
+                    .same.new((list: let same, inserting: let inserting)) => {{
+                        {arm}
+                    }}
+                    .changed.new(let longer) => {{}}
+                }}
+            }}
+            "
+        )
+    };
+    assert_eq!(check_top(&src("let first = inner.first()")), Ok(()));
+    // So consuming the list consumes what's part of it, but the element it
+    // was inserting isn't.
+    let arm = "
+        inserting.deallocate()
+        let first = inner.first()
+        same.deallocate()
+        let again = inner.first()
+        ";
+    assert_eq!(
+        messages_top(&src(arm)),
+        [
+            "cannot use `inner` because it's part of `same`, which was consumed by \
+             `List<List<Int>>.deallocate`"
+        ]
+    );
+    // Where in an option is also found without saying it returns `keeping`.
+    let src_inferred = "
+        group Shelf {
+            items: List<List<Int>>
+        }
+
+        choice Taken {
+            kept: (shelf: Shelf, count: IntU)
+            emptied: Shelf
+        }
+
+        impl Shelf {
+            static fn new() -> Self {
+                return Self { items: List<List<Int>>.new() }
+            }
+
+            consuming fn taken(_ ready: Bool) -> Taken {
+                if ready {
+                    return .kept.new((shelf: self, count: 0))
+                }
+                return .emptied.new(Self.new())
+            }
+        }
+
+        fn body() {
+            let shelf = Shelf.new()
+            let items = shelf.items
+            require shelf.taken(true) => .kept.new((shelf: let kept, count: _)) else {
+                return
+            }
+            let first = items.first()
+        }
+        ";
+    assert_eq!(check_top(src_inferred), Ok(()));
+    // A whole tuple holds what's in its element.
+    let arm = "
+        let first = inner.first()
+        ";
+    let src = src(arm).replace(
+        ".same.new((list: let same, inserting: let inserting))",
+        ".same.new(let same)",
+    );
+    assert_eq!(check_top(&src), Ok(()));
 }

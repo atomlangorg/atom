@@ -55,7 +55,10 @@
 //! `keeping` gives when it's called on one, as in `lists =
 //! lists.append(list)`, or on another such value. A choice that keeps them
 //! is only the value of its option, so binding that with a pattern, as in
-//! `.changed.new(let list)` for what `insert` gives, holds them. One element
+//! `.changed.new(let list)` for what `insert` gives, holds them. Where its
+//! body says, it's known where in an option's value they are, as with
+//! `insert`'s `same`, which holds the list as its `list`, so a pattern
+//! binding only that holds them. One element
 //! of a tuple returned can be `keeping` instead, as in `(list: keeping Self,
 //! inserted: Bool)`, so reading that field of it, or binding it with a
 //! pattern, gives what keeps them. Nothing checks that such a function
@@ -63,10 +66,11 @@
 //! it, so it must make sure, like code using `Pointer`. One keeps it without
 //! saying so if every `return` gives `self`, or what such a call on it
 //! gives, with nothing but conditions before it, which can't change `self`.
-//! Or it keeps it in one option of a choice it returns,
-//! if every `return` that could give that option gives `self` that way, as
-//! `remove` does with `same`, so matching that option, with `match`, `if` or
-//! `require`, holds what `self` held, while other options end it. A trait's
+//! Or it keeps it in an option of a choice it returns, as all of its value
+//! or one element of the tuple it is, if every `return` that could give that
+//! option gives `self` there that way, as `remove` does with `same`, so
+//! matching that option, with `match`, `if` or `require`, holds what `self`
+//! held, while other options end it. A trait's
 //! `keeping` still has to be written in its `impl`s. A part that's part
 //! of different locals on paths that meet ends there, since which one could
 //! end it isn't tracked.
@@ -200,9 +204,9 @@ pub(super) struct Part {
 pub(super) struct Kept {
     /// Which of the value holds them.
     keeps: Keeps,
-    /// The label of the element that holds them, if it's an element of a
-    /// tuple, by which it's read.
-    label: Option<String>,
+    /// The value's type, whose elements and options `keeps` refers to, if
+    /// it's known.
+    ty: Option<Type>,
     /// The parts, which consuming the local ended.
     parts: Vec<usize>,
     /// What consumed the local, as messages show it.
@@ -215,20 +219,16 @@ impl Kept {
     pub(super) fn new(parts: Vec<usize>, by: String) -> Self {
         Self {
             keeps: Keeps::Whole,
-            label: None,
+            ty: None,
             parts,
             by,
         }
     }
     /// What a call to a `consuming fn` that returns `keeping` as `keeps`
-    /// says, where `label` is that of the element that holds them, keeps,
-    /// if it's called on what keeps this.
-    pub(super) fn called(self, keeps: Keeps, label: Option<String>) -> Self {
-        Self {
-            keeps,
-            label,
-            ..self
-        }
+    /// says, giving a value of type `ty`, keeps, if it's called on what
+    /// keeps this.
+    pub(super) fn called(self, keeps: Keeps, ty: Option<Type>) -> Self {
+        Self { keeps, ty, ..self }
     }
 }
 
@@ -293,15 +293,14 @@ impl Flow {
 }
 
 /// What a `return` keeps of `self`, as `Checker::returned` says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Returned {
-    /// All of it, in all of what it returns.
-    Whole,
-    /// All of it, in the value of the option at this index of the choice
-    /// it returns, which it gives.
-    KeptIn(usize),
-    /// Nothing, giving the option at this index of the choice it returns.
-    Other(usize),
+    /// All of it, where this says in what it returns.
+    Keeps(Keeps),
+    /// It gives the option at this index of the choice it returns, keeping
+    /// all of it where this says in the option's value, or not if it's
+    /// `None`.
+    Gives(usize, Option<Keeps>),
     /// Nothing that's known.
     Unknown,
 }
@@ -316,6 +315,39 @@ enum Leading {
     /// It can run something other than a condition, after which nothing
     /// counts.
     Dirty,
+}
+
+/// Where each option of a choice, of which there are `count`, keeps all of
+/// `self`, for a function whose `return`s keep it as `returned` says, if
+/// every `return` that might give it keeps it in the same place.
+fn option_places(returned: &[Returned], count: usize) -> Vec<Option<Keeps>> {
+    (0..count)
+        .map(|option| {
+            let mut place = None;
+            for kept in returned {
+                // Where it's kept if it might give this option, if it is.
+                let given = match kept {
+                    Returned::Keeps(Keeps::Whole) => Some(Some(Keeps::Whole)),
+                    Returned::Keeps(Keeps::Options(options)) => Some(
+                        options
+                            .iter()
+                            .find(|(kept, _)| *kept == option)
+                            .map(|(_, place)| place.clone()),
+                    ),
+                    Returned::Gives(given, kept) => (*given == option).then(|| kept.clone()),
+                    Returned::Keeps(Keeps::Element(_)) | Returned::Unknown => Some(None),
+                };
+                match given {
+                    None => {}
+                    Some(Some(kept)) if place.as_ref().is_none_or(|place| *place == kept) => {
+                        place = Some(kept);
+                    }
+                    Some(_) => return None,
+                }
+            }
+            place
+        })
+        .collect()
 }
 
 /// Adds the values of the `return`s in `stmts` that only have conditions
@@ -593,9 +625,12 @@ impl<'a> Checker<'a> {
     /// Works out which `consuming fn`s keep all of `self` without saying so,
     /// as `body_keeps` says, such as `List`'s `remove`, whose `same` is
     /// `self`, and `removeLast`, which gives what `remove` does. Each one
-    /// found can let others be found.
+    /// found can let others be found. Then, for a `consuming fn` that says it
+    /// returns `keeping` a choice, works out where in its options' values,
+    /// where its body says, as in `insert`, whose `same` holds `self` as its
+    /// `list`.
     pub(super) fn infer_keeping(&mut self) {
-        let mut unknown: Vec<_> = self
+        let methods: Vec<_> = self
             .pending
             .iter()
             .filter_map(|(_, pending)| match pending {
@@ -607,17 +642,20 @@ impl<'a> Checker<'a> {
                 } => Some((*index, *body, owner.clone())),
                 _ => None,
             })
-            .filter(|(index, ..)| {
-                let signature = &self.functions[*index];
-                signature.consuming && signature.keeps.is_none()
-            })
+            .filter(|(index, ..)| self.functions[*index].consuming)
+            .collect();
+        let mut unknown: Vec<_> = methods
+            .iter()
+            .filter(|(index, ..)| self.functions[*index].keeps.is_none())
+            .cloned()
             .collect();
         loop {
             let before = unknown.len();
             let mut still = vec![];
             for (index, body, owner) in unknown {
                 let returns = self.functions[index].returns.clone();
-                match self.body_keeps(body, &owner, returns.as_ref()) {
+                let returned = self.body_returned(body, &owner, returns.as_ref());
+                match self.inferred_keeps(&returned, returns.as_ref()) {
                     Some(keeps) => self.functions[index].keeps = Some(keeps),
                     None => still.push((index, body, owner)),
                 }
@@ -627,43 +665,74 @@ impl<'a> Checker<'a> {
                 break;
             }
         }
+        for (index, body, owner) in methods {
+            let signature = &self.functions[index];
+            let returns = signature.returns.clone();
+            let Some(count) = returns
+                .as_ref()
+                .and_then(|ty| Some(self.options(ty.id)?.len()))
+            else {
+                continue;
+            };
+            if signature.keeps != Some(Keeps::Whole) {
+                continue;
+            }
+            // It keeps all of `self` in whichever option it gives, so in all
+            // of its value, unless its body says where in it.
+            let returned = self.body_returned(body, &owner, returns.as_ref());
+            let places = option_places(&returned, count);
+            let options = places
+                .into_iter()
+                .enumerate()
+                .map(|(option, place)| (option, place.unwrap_or(Keeps::Whole)))
+                .collect();
+            self.functions[index].keeps = Some(Keeps::Options(options));
+        }
     }
-    /// What `body`, of a `consuming fn` that returns `returns`, keeps all of
-    /// `self`, whose type is `owner`, in, if it does: all of what it returns,
-    /// if every `return` gives `self`, or what a call that keeps all of it
-    /// gives, or the value of one option of the choice it returns, if every
-    /// `return` that might give that option gives `self` as it. Only a
-    /// `return` with nothing but conditions before it counts, since nothing
-    /// can have changed `self` before it, as anything else could, such as
-    /// code using pointers freeing part of it. A condition only borrows
-    /// `self`, or consumes it, after which it can't be returned.
-    fn body_keeps(&mut self, body: &[Stmt], owner: &Type, returns: Option<&Type>) -> Option<Keeps> {
+    /// What each `return` in `body`, of a `consuming fn` that returns
+    /// `returns`, keeps of `self`, whose type is `owner`. Only a `return`
+    /// with nothing but conditions before it counts, since nothing can have
+    /// changed `self` before it, as anything else could, such as code using
+    /// pointers freeing part of it. A condition only borrows `self`, or
+    /// consumes it, after which it can't be returned.
+    fn body_returned(
+        &mut self,
+        body: &[Stmt],
+        owner: &Type,
+        returns: Option<&Type>,
+    ) -> Vec<Returned> {
         let mut early = vec![];
         early_returns(body, &mut early);
         let mut all = vec![];
         all_returns(body, &mut all);
-        let returned: Vec<_> = all
-            .into_iter()
+        all.into_iter()
             .map(|value| {
                 let is_early = value
                     .is_some_and(|value| early.iter().any(|early| std::ptr::eq(*early, value)));
                 self.returned(value, is_early, owner, returns)
             })
-            .collect();
-        if !returned.is_empty() && returned.iter().all(|kept| *kept == Returned::Whole) {
-            return Some(Keeps::Whole);
+            .collect()
+    }
+    /// Where a `consuming fn` whose `return`s keep `self` as `returned` says,
+    /// and which returns `returns`, keeps all of it, if it does: where every
+    /// `return` keeps it, or for a choice, the options that every `return`
+    /// that might give them keeps it in the same place in.
+    fn inferred_keeps(&self, returned: &[Returned], returns: Option<&Type>) -> Option<Keeps> {
+        if let Some(count) = returns.and_then(|ty| Some(self.options(ty.id)?.len())) {
+            let options: Vec<_> = option_places(returned, count)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(option, place)| Some((option, place?)))
+                .collect();
+            return (!options.is_empty()).then_some(Keeps::Options(options));
         }
-        let option = returned.iter().find_map(|kept| match kept {
-            Returned::KeptIn(option) => Some(*option),
-            _ => None,
-        })?;
-        let keeps = returned.iter().all(|kept| match kept {
-            Returned::Whole => true,
-            Returned::KeptIn(kept) => *kept == option,
-            Returned::Other(given) => *given != option,
-            Returned::Unknown => false,
-        });
-        keeps.then_some(Keeps::Option(option))
+        let Some(Returned::Keeps(first)) = returned.first() else {
+            return None;
+        };
+        returned
+            .iter()
+            .all(|kept| *kept == Returned::Keeps(first.clone()))
+            .then(|| first.clone())
     }
     /// What a `return` of `value`, or of nothing if it's `None`, which only
     /// has conditions before it if `is_early`, keeps of `self`, whose type
@@ -678,9 +747,6 @@ impl<'a> Checker<'a> {
         let Some(value) = value else {
             return Returned::Unknown;
         };
-        if is_early && self.keeps_self(value, owner).is_some() {
-            return Returned::Whole;
-        }
         // `.option.new(value)` gives that option of the choice it returns.
         if let ExprKind::MethodCall {
             receiver,
@@ -695,36 +761,58 @@ impl<'a> Checker<'a> {
             let Some((index, _)) = returns.and_then(|returns| self.option(returns, field)) else {
                 return Returned::Unknown;
             };
-            if is_early && self.keeps_self(&arg.value, owner).is_some() {
-                return Returned::KeptIn(index);
-            }
-            return Returned::Other(index);
+            let place = if is_early {
+                self.place_of_self(&arg.value, owner)
+            } else {
+                None
+            };
+            return Returned::Gives(index, place);
         }
-        // So does a call that keeps all of `self` in one.
-        if is_early
-            && let ExprKind::MethodCall {
-                receiver, method, ..
-            } = &value.kind
+        if !is_early {
+            return Returned::Unknown;
+        }
+        if let Some(place) = self.place_of_self(value, owner) {
+            return Returned::Keeps(place);
+        }
+        // So does a call that keeps all of `self` somewhere.
+        if let ExprKind::MethodCall {
+            receiver, method, ..
+        } = &value.kind
             && let Some(ty) = self.keeps_self(receiver, owner)
-            && let Some(option) = self.kept_option(&ty, method)
+            && let Some(keeps) = self.called_keeps(&ty, method)
         {
-            return Returned::KeptIn(option);
+            return Returned::Keeps(keeps);
         }
         Returned::Unknown
     }
-    /// The option of the choice that calling `method` on a value of `ty`
-    /// gives that keeps all of the value it's called on, when it gives that
-    /// option, if every method of `ty` called that keeps it in the same one.
-    fn kept_option(&mut self, ty: &Type, method: &str) -> Option<usize> {
+    /// Where `value` holds all of `self`, whose type is `owner`, if it does:
+    /// all of it, as `keeps_self` says, or an element of a tuple it builds.
+    fn place_of_self(&mut self, value: &Expr, owner: &Type) -> Option<Keeps> {
+        if self.keeps_self(value, owner).is_some() {
+            return Some(Keeps::Whole);
+        }
+        let ExprKind::Tuple(elements) = &value.kind else {
+            return None;
+        };
+        let mut found = None;
+        for (index, element) in elements.iter().enumerate() {
+            if self.keeps_self(&element.value, owner).is_some() {
+                // It can't be in two, which would consume it twice.
+                found = found.is_none().then_some(index);
+            }
+        }
+        found.map(Keeps::Element)
+    }
+    /// Where calling `method` on a value of `ty` keeps all of it, if every
+    /// method of `ty` called that keeps it in the same place.
+    fn called_keeps(&mut self, ty: &Type, method: &str) -> Option<Keeps> {
         let mut kept = None;
         for function in self.declared_methods(ty, method, false) {
-            let Some(Keeps::Option(option)) = self.functions[function.index].keeps else {
-                return None;
-            };
-            if kept.is_some_and(|kept| kept != option) {
+            let keeps = self.functions[function.index].keeps.clone()?;
+            if kept.as_ref().is_some_and(|kept| *kept != keeps) {
                 return None;
             }
-            kept = Some(option);
+            kept = Some(keeps);
         }
         kept
     }
@@ -780,20 +868,58 @@ impl<'a> Checker<'a> {
         kept
     }
     /// What `expr`, which has just been checked, keeps all of, if it's a
-    /// call to a `consuming fn` that returns `keeping` all of what it
-    /// returns, or an element of a tuple one returns that's `keeping`.
+    /// call to a `consuming fn` that returns `keeping` whatever it returns,
+    /// or an element of a tuple one returns that's `keeping`.
     pub(super) fn kept(&self, expr: &Expr) -> Option<Kept> {
         match &expr.kind {
             ExprKind::Paren(value) => self.kept(value),
             ExprKind::Field { receiver, field } => {
                 let kept = self.kept_call(receiver)?;
-                let element = matches!(kept.keeps, Keeps::Element(_));
-                (element && kept.label.as_deref() == Some(field.as_str()))
+                let Keeps::Element(index) = kept.keeps else {
+                    return None;
+                };
+                let elements = self.elements(kept.ty.as_ref()?.id)?;
+                (elements.get(index)?.label.as_deref() == Some(field.as_str()))
                     .then(|| kept.called(Keeps::Whole, None))
             }
             _ => self
                 .kept_call(expr)
-                .filter(|kept| kept.keeps == Keeps::Whole),
+                .filter(|kept| self.holds_all(&kept.keeps, kept.ty.as_ref())),
+        }
+    }
+    /// Whether a value of type `ty` that keeps everything as `keeps` says
+    /// holds it, whichever option it is, if it's a choice.
+    fn holds_all(&self, keeps: &Keeps, ty: Option<&Type>) -> bool {
+        match keeps {
+            Keeps::Whole | Keeps::Element(_) => true,
+            Keeps::Options(options) => ty
+                .and_then(|ty| self.options(ty.id))
+                .is_some_and(|all| all.len() == options.len()),
+        }
+    }
+    /// What in `pattern`, which matches a value of type `ty` that keeps
+    /// everything as `keeps` says, binds what holds it, if anything does.
+    fn holder<'p>(
+        &self,
+        keeps: &Keeps,
+        ty: Option<&Type>,
+        pattern: &'p Pattern,
+    ) -> Option<&'p Pattern> {
+        match (&pattern.kind, keeps) {
+            (PatternKind::Binding(_), _) => self.holds_all(keeps, ty).then_some(pattern),
+            // A choice is only the value of its option.
+            (PatternKind::Option { value, .. }, Keeps::Whole) => {
+                self.holder(&Keeps::Whole, None, value)
+            }
+            (PatternKind::Option { option, value, .. }, Keeps::Options(options)) => {
+                let (index, value_ty) = self.option(ty?, option)?;
+                let (_, place) = options.iter().find(|(kept, _)| *kept == index)?;
+                self.holder(place, value_ty.as_ref(), value)
+            }
+            (PatternKind::Tuple(elements), Keeps::Element(index)) => {
+                self.holder(&Keeps::Whole, None, &elements.get(*index)?.pattern)
+            }
+            _ => None,
         }
     }
     /// Makes the local that `pattern` binds to what keeps what `value`,
@@ -803,24 +929,9 @@ impl<'a> Checker<'a> {
         let Some(kept) = self.kept_call(value).or_else(|| self.kept(value)) else {
             return;
         };
-        let mut pattern = match (kept.keeps, &pattern.kind) {
-            (Keeps::Whole, _) => pattern,
-            (Keeps::Element(index), PatternKind::Tuple(elements)) => match elements.get(index) {
-                Some(element) => &element.pattern,
-                None => return,
-            },
-            // Only the option that keeps them does.
-            (Keeps::Option(_), PatternKind::Option { option, value, .. })
-                if kept.label.as_ref() == Some(option) =>
-            {
-                value
-            }
-            (Keeps::Element(_) | Keeps::Option(_), _) => return,
+        let Some(pattern) = self.holder(&kept.keeps, kept.ty.as_ref(), pattern) else {
+            return;
         };
-        // A choice is only the value of its option, so that keeps them too.
-        while let PatternKind::Option { value, .. } = &pattern.kind {
-            pattern = value;
-        }
         let PatternKind::Binding(name) = &pattern.kind else {
             return;
         };

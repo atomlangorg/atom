@@ -672,15 +672,17 @@ impl Function {
 }
 
 /// What holds everything a `consuming fn` that returns `keeping` consumes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Keeps {
     /// All of what it returns.
     Whole,
     /// The element at this index of the tuple it returns.
     Element(usize),
-    /// The value of the option at this index of the choice it returns, when
-    /// it returns that option, which is only ever worked out from its body.
-    Option(usize),
+    /// When it returns some options of the choice it returns, by their
+    /// index, where in their values: all of it, or an element of the tuple it
+    /// is. It's only ever worked out from its body, which can also say where
+    /// in each option a function that returns `keeping` a choice keeps it.
+    Options(Vec<(usize, Keeps)>),
 }
 
 /// `alias Name = Type`: another name for a type, or in a `trait`, `alias

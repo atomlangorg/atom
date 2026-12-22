@@ -110,7 +110,7 @@ impl List {
         // `count` is never past the end, so it's always `changed`, and either
         // list is what `insert` keeps everything in.
         match self.insert(element, at: self.count) {
-            .same.new(let list) => {
+            .same.new((list: let list, inserting: _)) => {
                 return list
             }
             .changed.new(let list) => {
@@ -122,15 +122,16 @@ impl List {
     // Adds `element` at `index`, moving the elements from there on along by
     // one, giving the longer list as `changed`. `index` can also be `count`,
     // which adds it to the end. Gives the same list as `same`, without
-    // changing anything, if it's past that. Either way, the list keeps the
-    // other elements as they were, even if it moves them to more memory, so
-    // what was part of it is part of whichever it gives.
+    // changing anything, along with `element` as `inserting`, if it's past
+    // that. Either way, the list keeps the other elements as they were, even
+    // if it moves them to more memory, so what was part of it is part of
+    // whichever list it gives.
     consuming fn insert(
         _ element: consuming Self.Element,
         at index: IntU,
     ) -> keeping ListAfterInsert<Self.Element> {
         if index > self.count {
-            return .same.new(self)
+            return .same.new((list: self, inserting: element))
         }
         let count = self.count
         var capacity = self.capacity
@@ -225,11 +226,11 @@ impl List where Self.Element == some Copy {
     }
 }
 
-// What `List`'s `insert` gives: the same list, if the index was past its
-// end, or the list with the element added. The element isn't given back if
-// it wasn't added.
+// What `List`'s `insert` gives: the same list, along with the element it
+// was inserting, if the index was past its end, or the list with the
+// element added.
 choice ListAfterInsert<Element> {
-    same: List<Element>
+    same: (list: List<Element>, inserting: Element)
     changed: List<Element>
 }
 

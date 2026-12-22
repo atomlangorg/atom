@@ -5414,13 +5414,17 @@ mod tests {
                 require five.insert(6, at: 5) => .changed.new(let six) else {
                     return 0
                 }
-                // Past the end, so the list stays the same.
-                require six.insert(9, at: 7) => .same.new(let all) else {
+                // Past the end, so the list stays the same, and gives back
+                // the element.
+                require six.insert(9, at: 7) => .same.new((list: let all, inserting: let nine)) else {
                     return 0
                 }
                 let total = number(from: all)
                 all.deallocate()
-                return total
+                if nine == 9 {
+                    return total
+                }
+                return 0
             }
             ";
         assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 123456);
