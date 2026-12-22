@@ -170,6 +170,7 @@ impl<'a> Checker<'a> {
             // Parsing only lets a method that borrows `self` return
             // `borrowing`, whose `self` is what it returns part of.
             returns_borrowed: returns_borrowed && matches!(kind, FnKind::Method(_)) && !consuming,
+            returning: None,
             locals: vec![],
             loops: vec![],
             borrowed: HashMap::new(),
@@ -337,13 +338,16 @@ impl<'a> Checker<'a> {
                     ty: args[0].id,
                 }
             }
-            (Some("RawPointer"), "allocate") => ir::PrimitiveFn::Allocate,
-            (Some("RawPointer"), "allocateZeroed") => ir::PrimitiveFn::AllocateZeroed,
-            (Some("RawPointer"), "reallocate") => ir::PrimitiveFn::Reallocate,
-            (Some("RawPointer"), "deallocate") => ir::PrimitiveFn::Deallocate,
-            (Some("RawPointer"), "copy") => ir::PrimitiveFn::Copy,
-            (Some("Pointer"), "read") => ir::PrimitiveFn::Read,
-            (Some("Pointer"), "write") => ir::PrimitiveFn::Write,
+            (Some("MutableRawPointer"), "allocate") => ir::PrimitiveFn::Allocate,
+            (Some("MutableRawPointer"), "allocateZeroed") => ir::PrimitiveFn::AllocateZeroed,
+            (Some("MutableRawPointer"), "reallocate") => ir::PrimitiveFn::Reallocate,
+            (Some("MutableRawPointer"), "deallocate") => ir::PrimitiveFn::Deallocate,
+            // Both raw pointers only hold their address, so either can be
+            // copied from.
+            (Some("RawPointer" | "MutableRawPointer"), "copy") => ir::PrimitiveFn::Copy,
+            // Both pointers only hold their raw pointer.
+            (Some("Pointer" | "MutablePointer"), "read") => ir::PrimitiveFn::Read,
+            (Some("MutablePointer"), "write") => ir::PrimitiveFn::Write,
             _ => panic!("the compiler doesn't know how to implement `{shown}`"),
         };
         // Like any method, `self` is its first local.

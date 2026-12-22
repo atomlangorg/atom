@@ -12540,3 +12540,94 @@ fn any_consuming_fn_can_promise_to_keep_what_it_consumes() {
         }])
     );
 }
+
+#[test]
+fn only_mutable_pointers_change_memory_and_there_is_one_of_each() {
+    // A pointer that can't change memory is `Copy`, so it's copied freely.
+    let src = "
+        let numbers = MutablePointer<Int>.allocate(count: 2)
+        numbers.write(1)
+        let read = Pointer.new(numbers)
+        let again = read
+        let total = read.read() + again.offset(by: 1).read()
+        read.copy(count: 1, to: numbers.offset(by: 1))
+        RawPointer.new(numbers.raw).copy(bytes: 8, to: numbers.raw.offset(by: 8))
+        numbers.deallocate()
+        ";
+    assert_eq!(check_body(src), Ok(()));
+    // One that can isn't, so it can't be freed twice, or used once its
+    // memory is resized or freed, including through an address offset from
+    // it.
+    let src = "
+        var numbers = MutablePointer<Int>.allocate(count: 2)
+        let second = numbers.offset(by: 1)
+        numbers = numbers.reallocate(count: 4)
+        second.write(2)
+        let copied = numbers
+        numbers.write(1)
+        copied.offset(by: 1).deallocate()
+        copied.deallocate()
+        ";
+    assert_eq!(
+        messages(src),
+        [
+            "cannot use `second` because it's part of `numbers`, which was consumed by \
+             `MutablePointer<Int>.reallocate`",
+            "cannot use `numbers` because it was consumed by `let copied`",
+            "cannot use `copied` because it was consumed by `MutablePointer<Int>.deallocate`",
+        ]
+    );
+    // Nor can one that can't change memory change it.
+    let src = "
+        let numbers = MutablePointer<Int>.allocate(count: 1)
+        Pointer.new(numbers).write(1)
+        let raw = RawPointer.allocate(bytes: 1)
+        ";
+    assert_eq!(
+        messages(src),
+        [
+            "`Pointer<Int>` has no field or method `write`",
+            "`RawPointer` has no static function `allocate`",
+        ]
+    );
+}
+
+#[test]
+fn borrowing_methods_can_build_what_they_return_from_part_of_self() {
+    let src = &format!(
+        "
+        {TOKENS}
+        group Wallet {{
+            token: Token
+            spare: Token
+        }}
+
+        impl Wallet {{
+            fn same() -> borrowing Self {{
+                return Self {{ token: self.token, spare: Token.new() }}
+            }}
+
+            fn copied() -> Self {{
+                return Self {{ token: self.token, spare: Token.new() }}
+            }}
+
+            fn swapped() -> borrowing Self {{
+                return Self {{ token: self.spare, spare: self.token }}
+            }}
+        }}
+        "
+    );
+    // Only from one part, since parts can overlap, and only what's returned
+    // as part of `self`.
+    assert_eq!(pointed_at_top(src), ["self.token", "self.token"]);
+    assert_eq!(
+        check_top(src),
+        Err(vec![
+            CheckError::ConsumedBorrowed {
+                name: "self".to_string(),
+                borrowed: Borrowed::SelfValue,
+            };
+            2
+        ])
+    );
+}

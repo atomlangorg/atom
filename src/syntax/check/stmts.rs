@@ -420,7 +420,11 @@ impl<'a> Checker<'a> {
                     .clone()
                     .expect("statements are only checked inside functions");
                 let found = value.as_ref().map(|value| {
+                    if returns_borrowed {
+                        self.function().returning = Some(value.span);
+                    }
                     let found = self.expr_as(value, returns.as_ref());
+                    self.function().returning = None;
                     if returns_borrowed {
                         self.return_borrowed(value, found.ty.as_ref());
                     } else {

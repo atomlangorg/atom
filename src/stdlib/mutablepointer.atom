@@ -1,0 +1,96 @@
+/*
+ * Copyright 2026 George Elsham
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// The address of a `Value` in allocated memory, or of the first of several
+// next to each other, which reads and writes them, and resizes and frees the
+// memory. It's made by allocating memory for them, as in
+// `MutablePointer<Int>.allocate(count: 4)`, and `raw` is its address. It's
+// what types holding a number of values only known while the program runs
+// are built on.
+//
+// It isn't `Copy`, since it holds a `MutableRawPointer`, so only one of it
+// can change the memory, and resizing or freeing the memory consumes it.
+// Addresses offset from it are part of it, so they can't be used once it's
+// resized or freed. A `Pointer` to where it points, made with `Pointer.new`,
+// can only read, and is `Copy`. Like a `Pointer`, nothing checks that what
+// it reads was written, or that only one copy of what it reads is used.
+group MutablePointer<Value> {
+    raw: MutableRawPointer
+}
+
+impl MutablePointer {
+    // Allocates memory for `count` `Value`s next to each other, like
+    // `MutableRawPointer.allocate`, giving the address of the first. Stops
+    // the program if they'd take up more bytes than an `IntU` can hold.
+    static fn allocate(count: IntU) -> Self {
+        let bytes = MemoryLayout<Self.Value>.stride() * count
+        return Self {
+            raw: MutableRawPointer.allocate(bytes: bytes),
+        }
+    }
+
+    // Allocates memory for `count` `Value`s like `allocate`, but with every
+    // byte set to 0, like `MutableRawPointer.allocateZeroed`. Integers read
+    // from it are 0 and `Bool`s are `false`, even inside groups and tuples.
+    // Other values should be written before they're read, since what they
+    // are when every byte is 0 depends on how the compiler lays them out.
+    static fn allocateZeroed(count: IntU) -> Self {
+        let bytes = MemoryLayout<Self.Value>.stride() * count
+        return Self {
+            raw: MutableRawPointer.allocateZeroed(bytes: bytes),
+        }
+    }
+
+    // Resizes the memory this points to so it holds `count` `Value`s, like
+    // `MutableRawPointer.reallocate`, giving its new address. It keeps the
+    // `Value`s it held, up to `count` of them, and consumes this, since only
+    // the new address can be used afterwards.
+    consuming fn reallocate(count: IntU) -> Self {
+        let bytes = MemoryLayout<Self.Value>.stride() * count
+        return Self {
+            raw: self.raw.reallocate(bytes: bytes),
+        }
+    }
+
+    // Frees the memory this points to, like `MutableRawPointer.deallocate`.
+    consuming fn deallocate() {
+        self.raw.deallocate()
+    }
+
+    // Copies `count` `Value`s from where this points to `destination`, like
+    // `Pointer.copy`.
+    fn copy(count: IntU, to destination: Self) {
+        let bytes = MemoryLayout<Self.Value>.stride() * count
+        self.raw.copy(bytes: bytes, to: destination.raw)
+    }
+
+    // The address `count` `Value`s after this one, or before it if `count` is
+    // negative, like `Pointer.offset`. It's part of this pointer, so it can't
+    // be used once this is resized or freed.
+    fn offset(by count: IntS) -> borrowing Self {
+        let stride = IntS.new(MemoryLayout<Self.Value>.stride()).unwrap()
+        return Self {
+            raw: self.raw.offset(by: stride * count),
+        }
+    }
+
+    // The `Value` this points to.
+    primitive fn read() -> Self.Value
+
+    // Writes `value` where this points, replacing whatever was there, so it
+    // consumes `value`.
+    primitive fn write(_ value: consuming Self.Value)
+}

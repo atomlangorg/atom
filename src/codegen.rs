@@ -44,12 +44,12 @@
 //!
 //! The executable is linked with C's standard library, libc, which `cc`
 //! links by default. Besides `exit` and `abort`, it provides `malloc`,
-//! `calloc`, `realloc` and `free`, which `RawPointer`'s functions call to
-//! allocate memory while the program runs, and `memmove`, which LLVM's
-//! `llvm.memmove` calls for `RawPointer.copy` when it doesn't copy the bytes
-//! itself. `Pointer.read` and `Pointer.write`
-//! load and store values at an address, which is turned back into an LLVM
-//! pointer, since a `RawPointer` holds it as an integer.
+//! `calloc`, `realloc` and `free`, which `MutableRawPointer`'s functions call
+//! to allocate memory while the program runs, and `memmove`, which LLVM's
+//! `llvm.memmove` calls for the raw pointers' `copy` when it doesn't copy the
+//! bytes itself. `read` and `MutablePointer.write` load and store values at
+//! an address, which is turned back into an LLVM pointer, since the raw
+//! pointers hold it as an integer.
 
 use std::{fmt, io, num::NonZeroU32, path::Path, process::Command};
 
@@ -650,7 +650,8 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                     .build_memmove(destination, 1, source, 1, int(1))?;
                 self.types[returns].const_zero()
             }
-            // A `Pointer` only holds its `RawPointer`.
+            // A `Pointer` or `MutablePointer` only holds its raw pointer, which
+            // only holds its address.
             PrimitiveFn::Read => {
                 let raw = self
                     .builder
@@ -4992,7 +4993,7 @@ mod tests {
     fn pointers_read_what_was_last_written_to_allocated_memory() {
         let src = "
             fn main() -> Int {
-                let numbers = Pointer<Int>.allocate(count: 3)
+                let numbers = MutablePointer<Int>.allocate(count: 3)
                 numbers.write(1)
                 numbers.offset(by: 1).write(7)
                 numbers.offset(by: 2).write(11)
@@ -5030,21 +5031,21 @@ mod tests {
             }
 
             fn main() -> Int {
-                let bytes = Pointer<IntU8>.allocate(count: 2)
+                let bytes = MutablePointer<IntU8>.allocate(count: 2)
                 bytes.write(200)
                 bytes.offset(by: 1).write(7)
 
-                let flags = Pointer<Bool>.allocate(count: 2)
+                let flags = MutablePointer<Bool>.allocate(count: 2)
                 flags.write(true)
                 flags.offset(by: 1).write(false)
 
-                let groups = Pointer<Scattered>.allocate(count: 2)
+                let groups = MutablePointer<Scattered>.allocate(count: 2)
                 groups.write(Scattered.new(first: 1, wide: -2, last: 3))
                 groups.offset(by: 1).write(Scattered.new(first: 4, wide: 5, last: 6))
                 let first = groups.read()
                 let second = groups.offset(by: 1).read()
 
-                let options = Pointer<Option<IntS32>>.allocate(count: 2)
+                let options = MutablePointer<Option<IntS32>>.allocate(count: 2)
                 options.write(Option<IntS32>.some.new(9))
                 options.offset(by: 1).write(Option<IntS32>.none.new())
 
@@ -5069,10 +5070,10 @@ mod tests {
     fn memory_can_be_allocated_for_values_that_take_up_no_space() {
         let src = "
             fn main() -> Int {
-                let units = Pointer<Unit>.allocate(count: 3)
+                let units = MutablePointer<Unit>.allocate(count: 3)
                 units.offset(by: 2).write(())
                 let unit: Unit = units.offset(by: 2).read()
-                let empty = RawPointer.allocate(bytes: 0)
+                let empty = MutableRawPointer.allocate(bytes: 0)
                 let allocated = empty.address != 0
                 units.deallocate()
                 empty.deallocate()
@@ -5102,12 +5103,12 @@ mod tests {
             }
 
             fn main() -> Int {
-                let one = RawPointer.allocate(bytes: 1)
-                let three = RawPointer.allocate(bytes: 3)
-                let many = RawPointer.allocate(bytes: 100)
-                let a = bit(isAligned(one), at: 1)
-                let b = bit(isAligned(three), at: 2)
-                let c = bit(isAligned(many), at: 4)
+                let one = MutableRawPointer.allocate(bytes: 1)
+                let three = MutableRawPointer.allocate(bytes: 3)
+                let many = MutableRawPointer.allocate(bytes: 100)
+                let a = bit(isAligned(RawPointer.new(one)), at: 1)
+                let b = bit(isAligned(RawPointer.new(three)), at: 2)
+                let c = bit(isAligned(RawPointer.new(many)), at: 4)
                 one.deallocate()
                 three.deallocate()
                 many.deallocate()
@@ -5121,7 +5122,7 @@ mod tests {
     fn generic_types_can_hold_their_values_in_allocated_memory() {
         let src = "
             group Pair<Element> {
-                items: Pointer<Element>
+                items: MutablePointer<Element>
             }
 
             impl Pair {
@@ -5129,7 +5130,7 @@ mod tests {
                     _ first: consuming Self.Element,
                     and second: consuming Self.Element,
                 ) -> Self {
-                    let items = Pointer<Self.Element>.allocate(count: 2)
+                    let items = MutablePointer<Self.Element>.allocate(count: 2)
                     items.write(first)
                     items.offset(by: 1).write(second)
                     return Self { items: items }
@@ -5139,7 +5140,7 @@ mod tests {
                     return self.items.offset(by: 1).read()
                 }
 
-                fn deallocate() {
+                consuming fn deallocate() {
                     self.items.deallocate()
                 }
             }
@@ -5160,7 +5161,7 @@ mod tests {
     fn executables_allocate_memory_with_libc() {
         let src = "
             fn main() -> Int {
-                let numbers = Pointer<Int>.allocate(count: 2)
+                let numbers = MutablePointer<Int>.allocate(count: 2)
                 numbers.write(20)
                 numbers.offset(by: 1).write(22)
                 let total = numbers.read() + numbers.offset(by: 1).read()
@@ -5176,7 +5177,7 @@ mod tests {
     fn reallocated_memory_keeps_what_it_held() {
         let src = "
             fn main() -> Int {
-                let small = Pointer<Int>.allocate(count: 2)
+                let small = MutablePointer<Int>.allocate(count: 2)
                 small.write(3)
                 small.offset(by: 1).write(4)
                 // Growing this much is likely to move it.
@@ -5209,16 +5210,16 @@ mod tests {
                 // allocated again for the same size, so zeroed memory can't
                 // just happen to be 0. It's 8 KiB, since some allocators, such
                 // as macOS's, clear smaller memory when it's deallocated.
-                let used = Pointer<Int>.allocate(count: 1024)
+                let used = MutablePointer<Int>.allocate(count: 1024)
                 used.offset(by: 512).write(-1)
                 used.offset(by: 1023).write(-1)
                 used.deallocate()
 
-                let numbers = Pointer<Int>.allocateZeroed(count: 1024)
-                let flags = Pointer<Bool>.allocateZeroed(count: 2)
-                let tuples = Pointer<(count: IntU16, ready: Bool)>.allocateZeroed(count: 3)
+                let numbers = MutablePointer<Int>.allocateZeroed(count: 1024)
+                let flags = MutablePointer<Bool>.allocateZeroed(count: 2)
+                let tuples = MutablePointer<(count: IntU16, ready: Bool)>.allocateZeroed(count: 3)
                 let tuple = tuples.offset(by: 2).read()
-                let empty = RawPointer.allocateZeroed(bytes: 0)
+                let empty = MutableRawPointer.allocateZeroed(bytes: 0)
 
                 let a = bit(numbers.offset(by: 512).read() == 0 & numbers.offset(by: 1023).read() == 0, at: 1)
                 let b = bit(!flags.read() & !flags.offset(by: 1).read(), at: 2)
@@ -5242,27 +5243,27 @@ mod tests {
         let allocations = [
             (
                 "allocate_too_much",
-                format!("RawPointer.allocate(bytes: {huge})"),
+                format!("MutableRawPointer.allocate(bytes: {huge})"),
             ),
             (
                 "allocate_too_many",
-                format!("Pointer<Int>.allocate(count: {huge})"),
+                format!("MutablePointer<Int>.allocate(count: {huge})"),
             ),
             (
                 "allocate_zeroed_too_much",
-                format!("RawPointer.allocateZeroed(bytes: {huge})"),
+                format!("MutableRawPointer.allocateZeroed(bytes: {huge})"),
             ),
             (
                 "allocate_zeroed_too_many",
-                format!("Pointer<Int>.allocateZeroed(count: {huge})"),
+                format!("MutablePointer<Int>.allocateZeroed(count: {huge})"),
             ),
             (
                 "reallocate_too_much",
-                format!("RawPointer.allocate(bytes: 8).reallocate(bytes: {huge})"),
+                format!("MutableRawPointer.allocate(bytes: 8).reallocate(bytes: {huge})"),
             ),
             (
                 "reallocate_too_many",
-                format!("Pointer<Int>.allocate(count: 1).reallocate(count: {huge})"),
+                format!("MutablePointer<Int>.allocate(count: 1).reallocate(count: {huge})"),
             ),
         ];
         for (name, allocation) in allocations {
@@ -5286,7 +5287,7 @@ mod tests {
             }
 
             fn main() -> Int {
-                let digits = Pointer<IntU8>.allocate(count: 5)
+                let digits = MutablePointer<IntU8>.allocate(count: 5)
                 digits.write(1)
                 digits.offset(by: 1).write(2)
                 digits.offset(by: 2).write(3)
@@ -5295,14 +5296,35 @@ mod tests {
                 // Forwards onto the values being copied, then backwards.
                 digits.copy(count: 3, to: digits.offset(by: 1))
                 digits.offset(by: 2).copy(count: 3, to: digits)
-                let high = digit(of: digits, at: 0) * 10000 + digit(of: digits, at: 1) * 1000
-                let low = digit(of: digits, at: 2) * 100 + digit(of: digits, at: 3) * 10
-                let total = high + low + digit(of: digits, at: 4)
+                // Only reading them needs a pointer that can't change them.
+                let read = Pointer.new(digits)
+                let high = digit(of: read, at: 0) * 10000 + digit(of: read, at: 1) * 1000
+                let low = digit(of: read, at: 2) * 100 + digit(of: read, at: 3) * 10
+                let total = high + low + digit(of: read, at: 4)
                 digits.deallocate()
                 return total
             }
             ";
         assert_eq!(run(src), 23535);
+    }
+
+    #[test]
+    fn pointers_that_only_read_copy_to_ones_that_write() {
+        let src = "
+            fn main() -> Int {
+                let source = MutablePointer<Int>.allocate(count: 2)
+                source.write(4)
+                source.offset(by: 1).write(2)
+                let destination = MutablePointer<Int>.allocate(count: 2)
+                Pointer.new(source).copy(count: 2, to: destination)
+                let read = Pointer.new(destination)
+                let total = read.read() * 10 + read.offset(by: 1).read()
+                source.deallocate()
+                destination.deallocate()
+                return total
+            }
+            ";
+        assert_eq!(run(src), 42);
     }
 
     #[test]

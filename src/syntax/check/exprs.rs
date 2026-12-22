@@ -883,13 +883,25 @@ impl<'a> Checker<'a> {
             Some(ty) => format!("constructing `{ty}`"),
             None => "constructing a group".to_string(),
         };
+        // What a method that returns `borrowing` returns is part of `self`,
+        // so if it's built here, it can be built from part of `self` without
+        // consuming it. Only one part, since parts of `self` can overlap.
+        let mut from_self = self
+            .cx
+            .current_fn
+            .as_ref()
+            .is_some_and(|function| function.returning == Some(span));
         let typed = values.iter().enumerate().map(|(index, value)| {
             let expected = fields
                 .get(index)
                 .filter(|field| field.name == value.name)
                 .and_then(|field| field.ty.as_ref());
             let typed = self.expr_as(&value.value, expected);
-            self.consume_expr(&value.value, typed.ty.as_ref(), &by);
+            if from_self && self.part_of_self(&value.value, typed.ty.as_ref()) {
+                from_self = false;
+            } else {
+                self.consume_expr(&value.value, typed.ty.as_ref(), &by);
+            }
             typed
         });
         let (found, lowered) = split(typed.collect());

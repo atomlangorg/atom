@@ -96,7 +96,7 @@ const NO_ERRORS: &str = "the program has no errors";
 const STDLIB_PACKAGE: &str = "stdlib";
 
 /// The source of each file of the standard library, by its path within it.
-const STDLIB_FILES: [(&str, &str); 26] = [
+const STDLIB_FILES: [(&str, &str); 28] = [
     ("operators", include_str!("../../stdlib/operators.atom")),
     ("bool", include_str!("../../stdlib/bool.atom")),
     ("int", include_str!("../../stdlib/int.atom")),
@@ -118,10 +118,18 @@ const STDLIB_FILES: [(&str, &str); 26] = [
     ("copy", include_str!("../../stdlib/copy.atom")),
     ("rawpointer", include_str!("../../stdlib/rawpointer.atom")),
     (
+        "mutablerawpointer",
+        include_str!("../../stdlib/mutablerawpointer.atom"),
+    ),
+    (
         "memorylayout",
         include_str!("../../stdlib/memorylayout.atom"),
     ),
     ("pointer", include_str!("../../stdlib/pointer.atom")),
+    (
+        "mutablepointer",
+        include_str!("../../stdlib/mutablepointer.atom"),
+    ),
     ("functions", include_str!("../../stdlib/functions.atom")),
     ("choices", include_str!("../../stdlib/choices.atom")),
     ("option", include_str!("../../stdlib/option.atom")),
@@ -713,6 +721,10 @@ struct FnContext<'a> {
     /// Whether it's a method that returns `borrowing`, so it returns part of
     /// `self` rather than consuming what it returns.
     returns_borrowed: bool,
+    /// Where the value being returned is written, while it's checked, if the
+    /// function returns `borrowing`. A group built there with `Self { ... }`
+    /// can be built from part of `self`, as `Checker::construct` says.
+    returning: Option<Span>,
     /// The locals that are borrowed, so they can't be consumed, and why.
     borrowed: HashMap<usize, Borrowed>,
     /// The part that the field read being checked copies a `Copy` value out

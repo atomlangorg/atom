@@ -16,7 +16,8 @@
 
 // An ordered list of `Element`s, which grows as they're added, as in
 // `List<Int>.new()`. Its elements are next to each other in memory allocated
-// with `Pointer`, which is reallocated with more room whenever it's full.
+// with `MutablePointer`, which is reallocated with more room whenever it's
+// full.
 //
 // It isn't `Copy`, so there's only ever one of a list: anything that takes
 // it, such as `let`, consumes it, after which it can't be used. Its functions
@@ -42,7 +43,7 @@
 // without changing anything, rather than stopping the program.
 group List<Element> {
     // Where its elements are.
-    elements: Pointer<Element>
+    elements: MutablePointer<Element>
     // How many elements it has.
     count: IntU
     // How many elements there's room for before it needs reallocating.
@@ -57,7 +58,7 @@ impl List {
     // A list with no elements.
     static fn new() -> Self {
         return Self {
-            elements: Pointer<Self.Element>.allocate(count: 0),
+            elements: MutablePointer<Self.Element>.allocate(count: 0),
             count: 0,
             capacity: 0,
         }
@@ -124,11 +125,14 @@ impl List {
         if index > self.count {
             return (list: self, inserted: false)
         }
-        var elements = self.elements
+        let count = self.count
         var capacity = self.capacity
+        // Taking its elements consumes it, so its other fields are read
+        // first.
+        var elements = self.elements
         // Doubling the room when it's full means adding an element takes the
         // same time on average, however many there are.
-        if self.count == capacity {
+        if count == capacity {
             if capacity == 0 {
                 capacity = 4
             } else {
@@ -137,11 +141,11 @@ impl List {
             elements = elements.reallocate(count: capacity)
         }
         let slot = elements.offset(by: IntS.new(index).unwrap())
-        slot.copy(count: self.count - index, to: slot.offset(by: 1))
+        slot.copy(count: count - index, to: slot.offset(by: 1))
         slot.write(element)
         let list = Self {
             elements: elements,
-            count: self.count + 1,
+            count: count + 1,
             capacity: capacity,
         }
         return (list: list, inserted: true)
@@ -159,10 +163,12 @@ impl List {
         let slot = self.elements.offset(by: IntS.new(index).unwrap())
         let removed = slot.read()
         slot.offset(by: 1).copy(count: self.count - index - 1, to: slot)
+        let count = self.count - 1
+        let capacity = self.capacity
         let list = Self {
             elements: self.elements,
-            count: self.count - 1,
-            capacity: self.capacity,
+            count: count,
+            capacity: capacity,
         }
         return (list: list, removed: .some.new(removed))
     }
@@ -180,10 +186,11 @@ impl List {
     // they were in for the elements added next. Like `deallocate`, it doesn't
     // free elements that aren't `Copy`.
     consuming fn removeAll() -> Self {
+        let capacity = self.capacity
         return Self {
             elements: self.elements,
             count: 0,
-            capacity: self.capacity,
+            capacity: capacity,
         }
     }
 
@@ -201,7 +208,7 @@ impl List where Self.Element == some Copy {
     // A list with the same elements, in memory of its own, so changing
     // either doesn't change the other.
     fn clone() -> Self {
-        let elements = Pointer<Self.Element>.allocate(count: self.count)
+        let elements = MutablePointer<Self.Element>.allocate(count: self.count)
         self.elements.copy(count: self.count, to: elements)
         return Self {
             elements: elements,

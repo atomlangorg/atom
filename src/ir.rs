@@ -183,31 +183,34 @@ pub enum PrimitiveFn {
     /// `size`, `stride` or `alignment` on `MemoryLayout`, which measures the
     /// type at `ty` in `Program::types`, in bytes, as an `IntU`.
     Layout { measure: Measure, ty: usize },
-    /// `RawPointer.allocate`, which allocates the number of bytes it's given,
-    /// an `IntU`, with C's `malloc`, giving a `RawPointer` to them. It
+    /// `MutableRawPointer.allocate`, which allocates the number of bytes it's
+    /// given, an `IntU`, with C's `malloc`, giving a `MutableRawPointer` to
+    /// them. It
     /// allocates at least one byte, since `malloc` can give null for none,
     /// and traps if it can't allocate them.
     Allocate,
-    /// `RawPointer.allocateZeroed`, which allocates like `Allocate`, but with
+    /// `MutableRawPointer.allocateZeroed`, which allocates like `Allocate`, but with
     /// C's `calloc`, which sets every byte to 0.
     AllocateZeroed,
-    /// `RawPointer.reallocate`, which resizes the memory it points to with
-    /// C's `realloc` to the number of bytes it's given, an `IntU`, giving a
-    /// `RawPointer` to it. Like `Allocate`, it asks for at least one byte, and
+    /// `MutableRawPointer.reallocate`, which resizes the memory it points to
+    /// with C's `realloc` to the number of bytes it's given, an `IntU`, giving
+    /// a `MutableRawPointer` to it. Like `Allocate`, it asks for at least one
+    /// byte, and
     /// traps if it can't allocate them.
     Reallocate,
-    /// `RawPointer.deallocate`, which frees the memory it points to with C's
-    /// `free`.
+    /// `MutableRawPointer.deallocate`, which frees the memory it points to
+    /// with C's `free`.
     Deallocate,
-    /// `RawPointer.copy`, which copies the number of bytes it's given, an
-    /// `IntU`, from where it points to the `RawPointer` it's given, like C's
-    /// `memmove`, so they can overlap.
+    /// `copy` on a `RawPointer` or `MutableRawPointer`, which copies the
+    /// number of bytes it's given, an `IntU`, from where it points to the
+    /// `MutableRawPointer` it's given, like C's `memmove`, so they can
+    /// overlap. Both raw pointers only hold their address.
     Copy,
-    /// `Pointer.read`, which loads the value at the address in the
-    /// `Pointer`'s `RawPointer`, of the type it returns.
+    /// `read` on a `Pointer` or `MutablePointer`, which loads the value at
+    /// the address in its raw pointer, of the type it returns.
     Read,
-    /// `Pointer.write`, which stores the value it's given at the address in
-    /// the `Pointer`'s `RawPointer`.
+    /// `MutablePointer.write`, which stores the value it's given at the
+    /// address in its `MutableRawPointer`.
     Write,
 }
 

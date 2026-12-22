@@ -15,15 +15,14 @@
  */
 
 // The address of a `Value` in memory, or of the first of several next to each
-// other, which reads and writes them. It's made by allocating memory for them,
-// as in `Pointer<Int>.allocate(count: 4)`, and `raw` is its address. It's what
-// types holding a number of values only known while the program runs are
-// built on.
+// other, which reads them. It can't change them, so it's `Copy`. They're
+// allocated, written and freed through a `MutablePointer` instead, and
+// `Pointer.new` gives a `Pointer` to where one points. `raw` is its address.
 //
 // Nothing checks that the memory it points to is still allocated, or that a
 // `Value` has been written where one is read. Either is a mistake that can
 // crash the program, or make it do anything at all, so types built on
-// `Pointer` must make sure neither happens. Reading or copying a `Value`
+// pointers must make sure neither happens. Reading or copying a `Value`
 // copies it even if it isn't `Copy`, so they must also make sure only one
 // of the copies is used, as `List` does by giving one as part of itself,
 // from a method that returns `borrowing`. Its address is always a multiple
@@ -34,47 +33,16 @@ group Pointer<Value> {
 }
 
 impl Pointer {
-    // Allocates memory for `count` `Value`s next to each other, like
-    // `RawPointer.allocate`, giving the address of the first. Stops the program
-    // if they'd take up more bytes than an `IntU` can hold.
-    static fn allocate(count: IntU) -> Self {
-        let bytes = MemoryLayout<Self.Value>.stride() * count
+    // A pointer to where `pointer` points, which can't change what's there.
+    static fn new(_ pointer: MutablePointer<Self.Value>) -> Self {
         return Self {
-            raw: RawPointer.allocate(bytes: bytes),
+            raw: RawPointer.new(pointer.raw),
         }
-    }
-
-    // Allocates memory for `count` `Value`s like `allocate`, but with every
-    // byte set to 0, like `RawPointer.allocateZeroed`. Integers read from it
-    // are 0 and `Bool`s are `false`, even inside groups and tuples. Other
-    // values should be written before they're read, since what they are when
-    // every byte is 0 depends on how the compiler lays them out.
-    static fn allocateZeroed(count: IntU) -> Self {
-        let bytes = MemoryLayout<Self.Value>.stride() * count
-        return Self {
-            raw: RawPointer.allocateZeroed(bytes: bytes),
-        }
-    }
-
-    // Resizes the memory this points to so it holds `count` `Value`s, like
-    // `RawPointer.reallocate`, giving its new address. It keeps the `Value`s
-    // it held, up to `count` of them, and only the new address can be used
-    // afterwards.
-    fn reallocate(count: IntU) -> Self {
-        let bytes = MemoryLayout<Self.Value>.stride() * count
-        return Self {
-            raw: self.raw.reallocate(bytes: bytes),
-        }
-    }
-
-    // Frees the memory this points to, like `RawPointer.deallocate`.
-    fn deallocate() {
-        self.raw.deallocate()
     }
 
     // Copies `count` `Value`s from where this points to `destination`, like
     // `RawPointer.copy`, so the `Value`s copied from and to can overlap.
-    fn copy(count: IntU, to destination: Self) {
+    fn copy(count: IntU, to destination: MutablePointer<Self.Value>) {
         let bytes = MemoryLayout<Self.Value>.stride() * count
         self.raw.copy(bytes: bytes, to: destination.raw)
     }
@@ -91,8 +59,4 @@ impl Pointer {
 
     // The `Value` this points to.
     primitive fn read() -> Self.Value
-
-    // Writes `value` where this points, replacing whatever was there, so it
-    // consumes `value`.
-    primitive fn write(_ value: consuming Self.Value)
 }

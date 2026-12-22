@@ -80,7 +80,10 @@
 //! stop existing first, and the method can return part of `self`, including
 //! what a pattern binds from it, which it otherwise couldn't, since it only
 //! borrows `self`, or a value of its own, but not part of anything else
-//! that's borrowed.
+//! that's borrowed. It can also return `Self { ... }` built from one part of
+//! `self`, without consuming it, since what it builds is part of `self` too,
+//! as `MutablePointer.offset` does. Only one, since parts of `self` can
+//! overlap.
 //!
 //! A generic type's code is checked once, for any arguments, which can be
 //! types that aren't `Copy`, so it treats its parameters as not `Copy`
@@ -728,7 +731,7 @@ impl<'a> Checker<'a> {
         self.end_parts(local, None, None);
     }
     /// The function whose body is being checked.
-    fn function(&mut self) -> &mut FnContext<'a> {
+    pub(super) fn function(&mut self) -> &mut FnContext<'a> {
         self.cx
             .current_fn
             .as_mut()
@@ -799,6 +802,26 @@ impl<'a> Checker<'a> {
             };
             function.flow.parts.insert(local, part);
         }
+    }
+    /// Whether `value`, of type `ty`, which has just been checked, is part of
+    /// `self`, which a method that borrows it hasn't consumed, and isn't
+    /// `Copy`.
+    pub(super) fn part_of_self(&mut self, value: &Expr, ty: Option<&Type>) -> bool {
+        let Some(Move {
+            root: Root::Local { local, .. },
+            ..
+        }) = self.moved(value, ty)
+        else {
+            return false;
+        };
+        let function = self.function();
+        function.borrowed.contains_key(&local)
+            && function
+                .flow
+                .parts
+                .get(&local)
+                .map_or(local, |part| part.of)
+                == SELF
     }
     /// Checks `value`, of type `ty`, returned by a method that returns
     /// `borrowing`, whose callers borrow it as part of what they called it

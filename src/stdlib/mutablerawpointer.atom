@@ -1,0 +1,68 @@
+/*
+ * Copyright 2026 George Elsham
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// The address of allocated memory, which can change what's there: copying
+// bytes to it, resizing it and freeing it. It isn't `Copy`, so only one of it
+// can change the memory, and resizing or freeing the memory consumes it, so
+// it can't be used afterwards. Addresses offset from it are part of it, so
+// they can't be used afterwards either. A `RawPointer` to where it points,
+// made with `RawPointer.new`, can only read what's there, and is `Copy`.
+group MutableRawPointer {
+    address: IntU
+}
+
+// A copy could resize or free the memory while another still used it.
+impl MutableRawPointer with ~Copy {}
+
+impl MutableRawPointer {
+    // Allocates `bytes` bytes of memory with C's `malloc`, giving the address
+    // of the first. It's aligned for a value of any type, and holds nothing
+    // until something is written to it. Allocating 0 bytes still gives an
+    // address that can be deallocated. Stops the program if the memory can't
+    // be allocated.
+    static primitive fn allocate(bytes: IntU) -> Self
+
+    // Allocates `bytes` bytes of memory like `allocate`, but with C's
+    // `calloc`, so every byte starts as 0.
+    static primitive fn allocateZeroed(bytes: IntU) -> Self
+
+    // Resizes the allocated memory this points to so it's `bytes` bytes, with
+    // C's `realloc`, giving its new address. It keeps the bytes it held, up to
+    // the smaller of its old and new sizes, and any bytes it gains hold
+    // nothing. It can move, so it consumes this, and only the new address can
+    // be used afterwards, including to deallocate it. Like `allocate`,
+    // resizing to 0 bytes still gives an address that can be deallocated, and
+    // it stops the program if the memory can't be allocated.
+    consuming primitive fn reallocate(bytes: IntU) -> Self
+
+    // Frees the allocated memory this points to with C's `free`, so it can be
+    // allocated again. It consumes this, since it can't be used afterwards.
+    // Only the address allocated can be deallocated, not one offset from it.
+    consuming primitive fn deallocate()
+
+    // Copies `bytes` bytes from where this points to `destination`, like
+    // `RawPointer.copy`.
+    primitive fn copy(bytes: IntU, to destination: Self)
+
+    // The address `bytes` after this one, or before it if `bytes` is
+    // negative, like `RawPointer.offset`. It's part of this pointer, so it
+    // can't be used once this is resized or freed.
+    fn offset(by bytes: IntS) -> borrowing Self {
+        return Self {
+            address: RawPointer.new(self).offset(by: bytes).address,
+        }
+    }
+}

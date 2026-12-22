@@ -16,42 +16,26 @@
 
 // The address of something in memory, such as the code of a function, which
 // is how an `Fn` finds the function it calls, or memory that's been
-// allocated. It only knows the address, so values are read and written
-// through a `Pointer` to it instead.
+// allocated. It only knows the address, and can't change what's there, so
+// it's `Copy`. Memory is allocated, changed and freed through a
+// `MutableRawPointer` instead, and `RawPointer.new` gives a `RawPointer` to
+// where one points. Values are read through a `Pointer`, which holds one.
 group RawPointer {
     address: IntU
 }
 
 impl RawPointer {
-    // Allocates `bytes` bytes of memory with C's `malloc`, giving the address
-    // of the first. It's aligned for a value of any type, and holds nothing
-    // until something is written to it. Allocating 0 bytes still gives an
-    // address that can be deallocated. Stops the program if the memory can't
-    // be allocated.
-    static primitive fn allocate(bytes: IntU) -> Self
-
-    // Allocates `bytes` bytes of memory like `allocate`, but with C's
-    // `calloc`, so every byte starts as 0.
-    static primitive fn allocateZeroed(bytes: IntU) -> Self
-
-    // Resizes the allocated memory this points to so it's `bytes` bytes, with
-    // C's `realloc`, giving its new address. It keeps the bytes it held, up to
-    // the smaller of its old and new sizes, and any bytes it gains hold
-    // nothing. It can move, so only the new address can be used afterwards,
-    // including to deallocate it. Like `allocate`, resizing to 0 bytes still
-    // gives an address that can be deallocated, and it stops the program if
-    // the memory can't be allocated.
-    primitive fn reallocate(bytes: IntU) -> Self
-
-    // Frees the allocated memory this points to with C's `free`, so it can be
-    // allocated again. It must be deallocated exactly once, after which it
-    // can't be used.
-    primitive fn deallocate()
+    // A pointer to where `pointer` points, which can't change what's there.
+    static fn new(_ pointer: MutableRawPointer) -> Self {
+        return Self {
+            address: pointer.address,
+        }
+    }
 
     // Copies `bytes` bytes from where this points to `destination`, like C's
     // `memmove`, so the bytes copied from and to can overlap. Both must be
     // allocated.
-    primitive fn copy(bytes: IntU, to destination: Self)
+    primitive fn copy(bytes: IntU, to destination: MutableRawPointer)
 
     // The address `bytes` after this one, or before it if `bytes` is
     // negative. Going past either end of memory stops the program, like any
