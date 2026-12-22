@@ -12387,16 +12387,30 @@ fn values_that_keep_what_they_consume_keep_its_parts() {
         )
     };
     // `append` and `insert` keep the list's elements, so what's part of the
-    // list is part of what they give, and moving it keeps it too.
+    // list is part of what they give, whichever list `insert` gives, and
+    // moving it keeps it too.
     let body = "
         lists = lists.append(List<Int>.new())
-        lists = lists.insert(List<Int>.new(), at: 0).list
-        let longer = lists.append(List<Int>.new())
-        (list: let longest, inserted: let inserted) = longer.insert(List<Int>.new(), at: 0)
-        var moved = longest
+        require lists.insert(List<Int>.new(), at: 0) => .changed.new(let inserted) else {
+            return
+        }
+        let longer = inserted.append(List<Int>.new())
+        match longer.insert(List<Int>.new(), at: 9) {
+            .same.new(let same) => {
+                let first = inner.first()
+            }
+            .changed.new(let longest) => {
+                var moved = longest
+                let first = inner.first()
+                moved = moved.append(List<Int>.new())
+                let again = inner.first()
+            }
+        }
+        ";
+    assert_eq!(check_top(&src(body)), Ok(()));
+    let body = "
+        let result = lists.insert(List<Int>.new(), at: 0)
         let first = inner.first()
-        moved = moved.append(List<Int>.new())
-        let again = inner.first()
         ";
     assert_eq!(check_top(&src(body)), Ok(()));
     let body = "
@@ -12435,24 +12449,28 @@ fn values_that_keep_what_they_consume_keep_its_parts() {
         )])
     );
     // What's kept is only held by a local, so it ends if it's used another
-    // way, or isn't what holds it.
-    for body in [
-        "takeLists(lists.append(List<Int>.new()))\nlet first = inner.first()",
-        "let inserted = lists.insert(List<Int>.new(), at: 0).inserted\nlet first = inner.first()",
-    ] {
-        assert_eq!(
-            messages_top(&src(body)),
-            [format!(
-                "cannot use `inner` because it's part of `lists`, which was consumed by \
-                 `List<List<Int>>.{}`",
-                if body.contains("append") {
-                    "append"
-                } else {
-                    "insert"
-                }
-            )]
-        );
-    }
+    // way, or where nothing binds what holds it.
+    let body = "takeLists(lists.append(List<Int>.new()))\nlet first = inner.first()";
+    assert_eq!(
+        messages_top(&src(body)),
+        [
+            "cannot use `inner` because it's part of `lists`, which was consumed by \
+             `List<List<Int>>.append`"
+        ]
+    );
+    let body = "
+        if lists.insert(List<Int>.new(), at: 0) => .changed.new(let longer) {
+            let first = inner.first()
+        }
+        let first = inner.first()
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        [
+            "cannot use `inner` because it's part of `lists`, which might have been consumed by \
+             `List<List<Int>>.insert`"
+        ]
+    );
     // A part of different locals on each path can't be used where they
     // meet.
     let body = "

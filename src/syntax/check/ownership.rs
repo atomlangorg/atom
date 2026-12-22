@@ -53,15 +53,17 @@
 //! instead of ending, once a local holds them: a whole local moved by
 //! `let`, `var` or assigning it, and what a `consuming fn` that returns
 //! `keeping` gives when it's called on one, as in `lists =
-//! lists.append(list)`, or on another such value. One element of a tuple
-//! returned can be `keeping` instead, as in `insert`'s `(list: keeping Self,
+//! lists.append(list)`, or on another such value. A choice that keeps them
+//! is only the value of its option, so binding that with a pattern, as in
+//! `.changed.new(let list)` for what `insert` gives, holds them. One element
+//! of a tuple returned can be `keeping` instead, as in `(list: keeping Self,
 //! inserted: Bool)`, so reading that field of it, or binding it with a
 //! pattern, gives what keeps them. Nothing checks that such a function
 //! keeps everything that was part of `self`, without freeing or changing
 //! it, so it must make sure, like code using `Pointer`. One keeps it without
 //! saying so if every `return` gives `self`, or what such a call on it
-//! gives, as `append` does, with nothing but conditions before it, which
-//! can't change `self`. Or it keeps it in one option of a choice it returns,
+//! gives, with nothing but conditions before it, which can't change `self`.
+//! Or it keeps it in one option of a choice it returns,
 //! if every `return` that could give that option gives `self` that way, as
 //! `remove` does with `same`, so matching that option, with `match`, `if` or
 //! `require`, holds what `self` held, while other options end it. A trait's
@@ -589,9 +591,9 @@ impl<'a> Checker<'a> {
         }
     }
     /// Works out which `consuming fn`s keep all of `self` without saying so,
-    /// as `body_keeps` says, such as `List`'s `append`, which returns
-    /// `self.insert(element, at: self.count).list`, and `remove`, whose `same`
-    /// is `self`. Each one found can let others be found.
+    /// as `body_keeps` says, such as `List`'s `remove`, whose `same` is
+    /// `self`, and `removeLast`, which gives what `remove` does. Each one
+    /// found can let others be found.
     pub(super) fn infer_keeping(&mut self) {
         let mut unknown: Vec<_> = self
             .pending
@@ -801,7 +803,7 @@ impl<'a> Checker<'a> {
         let Some(kept) = self.kept_call(value).or_else(|| self.kept(value)) else {
             return;
         };
-        let pattern = match (kept.keeps, &pattern.kind) {
+        let mut pattern = match (kept.keeps, &pattern.kind) {
             (Keeps::Whole, _) => pattern,
             (Keeps::Element(index), PatternKind::Tuple(elements)) => match elements.get(index) {
                 Some(element) => &element.pattern,
@@ -815,6 +817,10 @@ impl<'a> Checker<'a> {
             }
             (Keeps::Element(_) | Keeps::Option(_), _) => return,
         };
+        // A choice is only the value of its option, so that keeps them too.
+        while let PatternKind::Option { value, .. } = &pattern.kind {
+            pattern = value;
+        }
         let PatternKind::Binding(name) = &pattern.kind else {
             return;
         };

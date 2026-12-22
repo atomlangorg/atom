@@ -35,9 +35,9 @@
 // list, unless it's `Copy`, in which case it's copied. Taking an element out
 // with `remove` keeps the list instead. A list of elements that aren't
 // `Copy` has no `clone`. `append` and `insert` keep the elements the list
-// already had, so they're part of the longer list instead, as in `lists =
+// already had, so they're part of the list they give instead, as in `lists =
 // lists.append(list)`, while `inner` from `lists.first().unwrap()` can still
-// be used.
+// be used. So does `remove` when it gives the same list.
 //
 // Elements are numbered from 0, so an element's index is from 0 to one less
 // than `count`. Functions given an index past that give `none` or `false`,
@@ -105,22 +105,32 @@ impl List {
     }
 
     // Adds `element` to the end, giving the longer list, which keeps the
-    // other elements as they were, since `insert` does.
-    consuming fn append(_ element: consuming Self.Element) -> Self {
-        return self.insert(element, at: self.count).list
+    // other elements as they were, like `insert`.
+    consuming fn append(_ element: consuming Self.Element) -> keeping Self {
+        // `count` is never past the end, so it's always `changed`, and either
+        // list is what `insert` keeps everything in.
+        match self.insert(element, at: self.count) {
+            .same.new(let list) => {
+                return list
+            }
+            .changed.new(let list) => {
+                return list
+            }
+        }
     }
 
     // Adds `element` at `index`, moving the elements from there on along by
-    // one, giving the list along with `true`. `index` can also be `count`,
-    // which adds it to the end. Gives `false`, without changing anything, if
-    // it's past that. Either way, the list keeps the other elements as they
-    // were, even if it moves them to more memory.
+    // one, giving the longer list as `changed`. `index` can also be `count`,
+    // which adds it to the end. Gives the same list as `same`, without
+    // changing anything, if it's past that. Either way, the list keeps the
+    // other elements as they were, even if it moves them to more memory, so
+    // what was part of it is part of whichever it gives.
     consuming fn insert(
         _ element: consuming Self.Element,
         at index: IntU,
-    ) -> (list: keeping Self, inserted: Bool) {
+    ) -> keeping ListAfterInsert<Self.Element> {
         if index > self.count {
-            return (list: self, inserted: false)
+            return .same.new(self)
         }
         let count = self.count
         var capacity = self.capacity
@@ -145,7 +155,7 @@ impl List {
             count: count + 1,
             capacity: capacity,
         }
-        return (list: list, inserted: true)
+        return .changed.new(list)
     }
 
     // Removes the element at `index`, moving the elements after it back by
@@ -213,6 +223,14 @@ impl List where Self.Element == some Copy {
             capacity: self.count,
         }
     }
+}
+
+// What `List`'s `insert` gives: the same list, if the index was past its
+// end, or the list with the element added. The element isn't given back if
+// it wasn't added.
+choice ListAfterInsert<Element> {
+    same: List<Element>
+    changed: List<Element>
 }
 
 // What `List`'s `remove` gives: the same list, if it had no element to

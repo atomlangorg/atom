@@ -5395,20 +5395,32 @@ mod tests {
         let src = "
             fn main() -> Int {
                 let digits = List<Int>.new()
-                (list: let one, inserted: let a) = digits.insert(2, at: 0)
-                (list: let two, inserted: let b) = one.insert(5, at: 1)
-                (list: let three, inserted: let c) = two.insert(1, at: 0)
-                (list: let four, inserted: let d) = three.insert(4, at: 2)
+                require digits.insert(2, at: 0) => .changed.new(let one) else {
+                    return 0
+                }
+                require one.insert(5, at: 1) => .changed.new(let two) else {
+                    return 0
+                }
+                require two.insert(1, at: 0) => .changed.new(let three) else {
+                    return 0
+                }
+                require three.insert(4, at: 2) => .changed.new(let four) else {
+                    return 0
+                }
                 // It's full, so this needs more room.
-                (list: let five, inserted: let e) = four.insert(3, at: 2)
-                (list: let six, inserted: let f) = five.insert(6, at: 5)
-                (list: let all, inserted: let afterEnd) = six.insert(9, at: 7)
+                require four.insert(3, at: 2) => .changed.new(let five) else {
+                    return 0
+                }
+                require five.insert(6, at: 5) => .changed.new(let six) else {
+                    return 0
+                }
+                // Past the end, so the list stays the same.
+                require six.insert(9, at: 7) => .same.new(let all) else {
+                    return 0
+                }
                 let total = number(from: all)
                 all.deallocate()
-                if a & b & c & d & e & f & !afterEnd {
-                    return total
-                }
-                return 0
+                return total
             }
             ";
         assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 123456);
@@ -5508,14 +5520,20 @@ mod tests {
             }
 
             fn main() -> Int {
-                let bytes = List<IntU8>.new().append(1).append(2).append(3).insert(9, at: 1).list
+                let digits = List<IntU8>.new().append(1).append(2).append(3)
+                require digits.insert(9, at: 1) => .changed.new(let bytes) else {
+                    return 0
+                }
                 require bytes.remove(at: 0) => .changed.new((list: let fewerBytes, removed: let removed)) else {
                     return 0
                 }
 
                 let pairs = List<(small: IntU8, wide: IntS64)>.new().append((small: 1, wide: -1))
-                let three = pairs.append((small: 3, wide: -3)).insert((small: 2, wide: -2), at: 1)
-                require three.list.remove(at: 1) => .changed.new((list: let fewerPairs, removed: let middle)) else {
+                let two = pairs.append((small: 3, wide: -3))
+                require two.insert((small: 2, wide: -2), at: 1) => .changed.new(let three) else {
+                    return 0
+                }
+                require three.remove(at: 1) => .changed.new((list: let fewerPairs, removed: let middle)) else {
                     return 0
                 }
                 let last = fewerPairs.last().unwrap()
@@ -5603,7 +5621,10 @@ mod tests {
                 var lists = List<List<Int>>.new().append(List<Int>.new().append(1).append(2))
                 let inner = lists.first().unwrap()
                 lists = lists.append(List<Int>.new())
-                lists = lists.insert(List<Int>.new(), at: 0).list
+                require lists.insert(List<Int>.new(), at: 0) => .changed.new(let inserted) else {
+                    return 0
+                }
+                lists = inserted
                 lists = lists.append(List<Int>.new()).append(List<Int>.new())
                 if lists.count == 5 {
                     return inner.first().unwrap() * 100 + number(from: inner)
@@ -5618,7 +5639,9 @@ mod tests {
     fn executables_use_lists() {
         let src = "
             fn main() -> Int {
-                let numbers = List<Int>.new().append(40).insert(2, at: 0).list
+                require List<Int>.new().append(40).insert(2, at: 0) => .changed.new(let numbers) else {
+                    return 0
+                }
                 let total = numbers.first().unwrap() + numbers.last().unwrap()
                 numbers.deallocate()
                 return total
