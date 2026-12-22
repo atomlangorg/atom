@@ -383,6 +383,7 @@ impl<'a> Checker<'a> {
                 template: Some(template),
                 constraints: Some(index),
                 consuming: declared.is_consuming,
+                returns_borrowed: declared.returns_borrowed,
             });
             self.lowered_functions.push(None);
             let function = self.functions.len() - 1;

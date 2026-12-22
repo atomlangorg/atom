@@ -27,10 +27,15 @@ pub(super) fn signature_text(function: &Function) -> String {
         (false, true) => "consuming ",
         (false, false) => "",
     };
-    let returns = if function.ret.is_unit() {
+    let borrowing = if function.returns_borrowed {
+        "borrowing "
+    } else {
+        ""
+    };
+    let returns = if function.ret.is_unit() && !function.returns_borrowed {
         String::new()
     } else {
-        format!(" -> {}", function.ret)
+        format!(" -> {borrowing}{}", function.ret)
     };
     format!(
         "{static_}fn {}({}){returns}",
@@ -752,10 +757,12 @@ impl<'a> Checker<'a> {
             let declared = &trait_.functions[position];
             let (params, returns) = &trait_.signatures[position];
             let signature = self.functions[implemented].clone();
-            // Whether it consumes its receiver and arguments is part of what
-            // callers rely on, like its types.
+            // Whether it consumes its receiver and arguments, and borrows
+            // what it returns, is part of what callers rely on, like its
+            // types.
             let same = function.is_static == declared.is_static
                 && function.is_consuming == declared.is_consuming
+                && function.returns_borrowed == declared.returns_borrowed
                 && signature.params.len() == params.len()
                 && signature
                     .params

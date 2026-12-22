@@ -45,18 +45,32 @@
 //! only the second parameter is `consuming`, which would give the call a
 //! borrowed list that it had also consumed.
 //!
+//! A method that borrows `self` can return `borrowing`, as in `fn first() ->
+//! borrowing Option<Self.Element>`, so what it returns is part of `self`,
+//! like a field, rather than a value of its own. Callers treat it as part of
+//! what they called it on: using it borrows that, so `list.first()` can be
+//! used without consuming `list`, and consuming it consumes that, or can't
+//! if that's borrowed. Called on a new value, such as the result of another
+//! call, it's a new value too. So it's never kept anywhere that `self` might
+//! stop existing first, and the method can return part of `self`, including
+//! what a pattern binds from it, which it otherwise couldn't, since it only
+//! borrows `self`, or a value of its own, but not part of anything else
+//! that's borrowed.
+//!
 //! A generic type's code is checked once, for any arguments, which can be
 //! types that aren't `Copy`, so it treats its parameters as not `Copy`
 //! unless it, or the `impl` the code is in, constrains them to `Copy`. So
 //! does code constrained to a trait with the trait's aliases, which any
 //! `impl` can give types that aren't `Copy`, unless the trait constrains
 //! them. A method in an `impl` constrained to `Copy` can share its name
-//! with one that isn't, which is used for arguments that aren't `Copy`, as
-//! in `List`'s `first`, which only consumes a list whose elements aren't
-//! `Copy`. A function used as a value must have `Copy` parameters, since
-//! its `Fn`'s `call` borrows its arguments.
+//! with one that isn't, which is used for arguments that aren't `Copy`. A
+//! function used as a value must have `Copy` parameters, since its `Fn`'s
+//! `call` borrows its arguments.
 
 use super::*;
+
+/// The local that a method's `self` is, since it's declared first.
+const SELF: usize = 0;
 
 /// Which locals of a function are consumed, where the code being checked is.
 #[derive(Debug, Clone, Default)]
@@ -169,6 +183,13 @@ impl<'a> Checker<'a> {
                 ..Name::new("self")
             },
             ExprKind::Field { receiver, .. } => return self.root(receiver),
+            // A method that returns `borrowing` gives part of its receiver,
+            // like a field.
+            ExprKind::MethodCall { receiver, .. }
+                if self.projections.contains(&(self.cx.file, expr.span)) =>
+            {
+                return self.root(receiver);
+            }
             ExprKind::Paren(value) => return self.root(value),
             _ => return None,
         };
@@ -351,12 +372,44 @@ impl<'a> Checker<'a> {
             .reduce(Flow::join);
         self.set_flow(joined.unwrap_or(before));
     }
-    /// Marks every local from `first` on as borrowed, as `why` says.
-    fn borrow_locals(&mut self, first: usize, why: Borrowed) {
+    /// Marks every local from `first` on as part of a borrowed value: the
+    /// local `of`, or a top-level value if that's `None`.
+    fn borrow_locals(&mut self, first: usize, of: Option<usize>) {
         let function = self.function();
+        // Part of a part of a value is part of that value.
+        let of = of.map(|of| function.parts_of.get(&of).copied().unwrap_or(of));
         for local in first..function.locals.len() {
-            function.borrowed.insert(local, why);
+            function.borrowed.insert(local, Borrowed::Part);
+            if let Some(of) = of {
+                function.parts_of.insert(local, of);
+            }
         }
+    }
+    /// Checks `value`, of type `ty`, returned by a method that returns
+    /// `borrowing`, whose callers borrow it as part of what they called it
+    /// on. So it can be part of `self`, but not of anything else that's
+    /// borrowed, which could stop existing while they still have it. A
+    /// value of its own is consumed, as `return` usually does, and given
+    /// away like a new one.
+    pub(super) fn return_borrowed(&mut self, value: &Expr, ty: Option<&Type>) {
+        let Some(moved) = self.moved(value, ty) else {
+            return;
+        };
+        let name = match &moved.root {
+            Root::Local { local, name } => {
+                let function = self.function();
+                if *function.parts_of.get(local).unwrap_or(local) == SELF {
+                    return;
+                }
+                if !function.borrowed.contains_key(local) {
+                    self.consume(moved, "`return`");
+                    return;
+                }
+                name.clone()
+            }
+            Root::Global(name) => name.clone(),
+        };
+        self.error(moved.span, CheckError::ReturnedBorrowed(name));
     }
     /// What matching `value` with `pattern` consumes when it matches, along
     /// with how that's shown, where the values the pattern binds are the
@@ -382,12 +435,12 @@ impl<'a> Checker<'a> {
         let local = match &root {
             Root::Local { local, .. } => *local,
             Root::Global(_) => {
-                self.borrow_locals(first, Borrowed::Part);
+                self.borrow_locals(first, None);
                 return None;
             }
         };
         if self.function().borrowed.contains_key(&local) {
-            self.borrow_locals(first, Borrowed::Part);
+            self.borrow_locals(first, Some(local));
             return None;
         }
         let moved = Move {

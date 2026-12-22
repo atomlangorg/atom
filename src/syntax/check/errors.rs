@@ -390,6 +390,10 @@ pub enum CheckError {
     /// part of borrows it, so the call would get a value that no longer
     /// exists.
     ConsumedWhileLent(String),
+    /// A method that returns `borrowing` returned a value, part of `name`,
+    /// that's borrowed from something other than `self`, which its callers
+    /// would keep borrowing after it could have stopped existing.
+    ReturnedBorrowed(String),
     /// A function whose parameters, which are `input`, aren't all `Copy` was
     /// used as a value, whose `Fn` would borrow its arguments, which the
     /// function could consume.
@@ -983,6 +987,11 @@ impl fmt::Display for CheckError {
             Self::ConsumedWhileLent(name) => write!(
                 f,
                 "cannot consume `{name}` because the call it's in also borrows it"
+            ),
+            Self::ReturnedBorrowed(name) => write!(
+                f,
+                "a method that returns `borrowing` can only return part of `self`, which its \
+                 callers borrow it from, but `{name}` is borrowed from somewhere else"
             ),
             Self::NotCopyFnInput(input) => write!(
                 f,

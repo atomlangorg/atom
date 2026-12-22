@@ -144,6 +144,17 @@ impl Place {
             _ if function.is_static && function.is_consuming => {
                 Some("a `static fn` can't be `consuming`, since it has no `self` to consume")
             }
+            // What it returns is borrowed from `self`, which callers keep
+            // borrowing from what they called it on.
+            Self::Stmt if function.returns_borrowed => Some(
+                "only a method can return `borrowing`, since what it returns is borrowed from `self`",
+            ),
+            _ if function.is_static && function.returns_borrowed => Some(
+                "a `static fn` can't return `borrowing`, since it has no `self` to borrow from",
+            ),
+            _ if function.is_consuming && function.returns_borrowed => Some(
+                "a `consuming fn` can't return `borrowing`, since it consumes `self` rather than borrowing it",
+            ),
             Self::Trait if is_primitive => Some("a `trait` can't have a `primitive fn`"),
             Self::Trait => None,
             _ if is_primitive && function.body.is_some() => {
@@ -837,14 +848,19 @@ where
     let params = comma_list(param, Token::LParen, Token::RParen);
 
     // `fn name(params) -> Type`, or `fn name(params)`, which returns `Unit`.
+    // A return type can be `borrowing`, written before it, as in `->
+    // borrowing Option<Int>`.
+    let returns = just(Token::Arrow)
+        .ignore_then(just(Token::Borrowing).or_not())
+        .then(type_name.clone());
     let signature = just(Token::Fn)
         .ignore_then(ident)
         .then(params)
-        .then(just(Token::Arrow).ignore_then(type_name.clone()).or_not())
-        .map_with(|((name, params), ret), e| {
+        .then(returns.or_not())
+        .map_with(|((name, params), returns), e| {
             let span = Span::from(e.span());
-            let ret = ret.unwrap_or_else(|| unit_type(span));
-            (name, params, ret, span)
+            let (borrowing, ret) = returns.unwrap_or_else(|| (None, unit_type(span)));
+            (name, params, ret, borrowing.is_some(), span)
         })
         .boxed();
 
@@ -952,20 +968,20 @@ where
             .then(just(Token::Primitive).or_not())
             .then(signature.clone())
             .then(body)
-            .map(
-                |((((is_static, consuming), primitive), (name, params, ret, span)), body)| {
-                    let function = Function {
-                        is_static: is_static.is_some(),
-                        is_consuming: consuming.is_some(),
-                        name,
-                        params,
-                        ret,
-                        body,
-                        span,
-                    };
-                    (function, primitive.is_some())
-                },
-            )
+            .map(|((((is_static, consuming), primitive), signature), body)| {
+                let (name, params, ret, returns_borrowed, span) = signature;
+                let function = Function {
+                    is_static: is_static.is_some(),
+                    is_consuming: consuming.is_some(),
+                    name,
+                    params,
+                    ret,
+                    returns_borrowed,
+                    body,
+                    span,
+                };
+                (function, primitive.is_some())
+            })
             .boxed();
         let function_in = move |place: Place| {
             any_function
@@ -3049,6 +3065,7 @@ mod tests {
                 name: "addFive".to_string(),
                 params: vec![param(Some("to"), Some("value"), "Int")],
                 ret: TypeName::new("Int"),
+                returns_borrowed: false,
                 body: Some(vec![stmt_node(StmtKind::Return(Some(expr_node(
                     ExprKind::Binary(var("value"), BinOp::Add, int(5),)
                 ))))]),
@@ -3075,6 +3092,7 @@ mod tests {
                     param(Some("at"), None, "Int"),
                 ],
                 ret: TypeName::new("Unit"),
+                returns_borrowed: false,
                 body: Some(vec![]),
                 span: Span::default(),
             }))])
@@ -3103,6 +3121,7 @@ mod tests {
                 name: "reset".to_string(),
                 params: vec![],
                 ret: TypeName::new("Unit"),
+                returns_borrowed: false,
                 body: Some(vec![
                     assign("count", expr_node(ExprKind::Int(0))),
                     stmt_node(StmtKind::Return(None))
@@ -3390,6 +3409,7 @@ mod tests {
                 name: "f".to_string(),
                 params: vec![],
                 ret: TypeName::new("Unit"),
+                returns_borrowed: false,
                 body: Some(vec![group_("Inner", vec![])]),
                 span: Span::default(),
             }))])
@@ -3600,6 +3620,7 @@ mod tests {
                 name: "f".to_string(),
                 params: vec![],
                 ret: TypeName::new("Unit"),
+                returns_borrowed: false,
                 body: Some(vec![choice_("Inner", vec![])]),
                 span: Span::default(),
             }))])
@@ -3853,6 +3874,7 @@ mod tests {
                     name: "f".to_string(),
                     params: vec![],
                     ret: TypeName::new("Unit"),
+                    returns_borrowed: false,
                     body: Some(vec![]),
                     span: Span::default(),
                 })),
@@ -3954,6 +3976,7 @@ mod tests {
                     name: "exit".to_string(),
                     params: vec![],
                     ret: TypeName::new("Never"),
+                    returns_borrowed: false,
                     body: None,
                     span: Span::default(),
                 })),
@@ -3963,6 +3986,7 @@ mod tests {
                     name: "wait".to_string(),
                     params: vec![param(Some("for"), Some("seconds"), "Int")],
                     ret: TypeName::new("Unit"),
+                    returns_borrowed: false,
                     body: None,
                     span: Span::default(),
                 })),
@@ -4612,6 +4636,7 @@ mod tests {
                             name: "score".to_string(),
                             params: vec![],
                             ret: TypeName::new("Int"),
+                            returns_borrowed: false,
                             body: Some(vec![stmt_node(StmtKind::Return(Some(method_call(
                                 expr_node(ExprKind::SelfValue),
                                 "base",
@@ -4625,6 +4650,7 @@ mod tests {
                             name: "rename".to_string(),
                             params: vec![param(Some("to"), Some("name"), "Int")],
                             ret: TypeName::new("Unit"),
+                            returns_borrowed: false,
                             body: Some(vec![]),
                             span: Span::default(),
                         },
@@ -4634,6 +4660,7 @@ mod tests {
                             name: "make".to_string(),
                             params: vec![],
                             ret: TypeName::new("User"),
+                            returns_borrowed: false,
                             body: Some(vec![stmt_node(StmtKind::Return(Some(method_call(
                                 *var("User"),
                                 "make",
@@ -4806,6 +4833,7 @@ mod tests {
                             name: "and".to_string(),
                             params: vec![param(None, Some("rhs"), "Self")],
                             ret: TypeName::new("Bool"),
+                            returns_borrowed: false,
                             body: None,
                             span: Span::default()
                         },
@@ -4815,6 +4843,7 @@ mod tests {
                             name: "zero".to_string(),
                             params: vec![],
                             ret: TypeName::new("Self"),
+                            returns_borrowed: false,
                             body: None,
                             span: Span::default()
                         },
@@ -4824,6 +4853,7 @@ mod tests {
                             name: "reset".to_string(),
                             params: vec![param(Some("to"), Some("value"), "Int")],
                             ret: TypeName::new("Unit"),
+                            returns_borrowed: false,
                             body: None,
                             span: Span::default()
                         },
@@ -5129,6 +5159,7 @@ mod tests {
                         span: Span::default()
                     }],
                     ret: TypeName::new("Bool"),
+                    returns_borrowed: false,
                     body: None,
                     span: Span::default(),
                 }],
@@ -5189,6 +5220,20 @@ mod tests {
                 "let pair: (x: consuming Int) = (x: 1)",
                 "only a function's parameters can be `consuming`",
             ),
+            (
+                "fn f() -> borrowing Int {}",
+                "only a method can return `borrowing`, since what it returns is borrowed from \
+                 `self`",
+            ),
+            (
+                "impl Int {\nstatic fn f() -> borrowing Int {}\n}",
+                "a `static fn` can't return `borrowing`, since it has no `self` to borrow from",
+            ),
+            (
+                "trait T {\nconsuming fn f() -> borrowing Int\n}",
+                "a `consuming fn` can't return `borrowing`, since it consumes `self` rather than \
+                 borrowing it",
+            ),
         ] {
             let errs = parse(src).unwrap_err();
             assert_eq!(errs[0].to_string(), message, "{src:?}");
@@ -5225,6 +5270,7 @@ mod tests {
                                 ..param(None, Some("element"), "Unit")
                             }],
                             ret: TypeName::new("Self"),
+                            returns_borrowed: false,
                             body: Some(vec![]),
                             span: Span::default(),
                         },
@@ -5234,6 +5280,7 @@ mod tests {
                             name: "free".to_string(),
                             params: vec![],
                             ret: TypeName::new("Unit"),
+                            returns_borrowed: false,
                             body: None,
                             span: Span::default(),
                         },
@@ -5248,6 +5295,7 @@ mod tests {
                         ..param(Some("list"), Some("list"), "List")
                     }],
                     ret: TypeName::new("Unit"),
+                    returns_borrowed: false,
                     body: Some(vec![]),
                     span: Span::default(),
                 })),
@@ -5260,6 +5308,46 @@ mod tests {
             "impl Int {\nprimitive consuming fn f()\n}",
             "fn f(consuming x: Int) {}",
             "let consuming = 1",
+        ] {
+            assert!(parse(src).is_err(), "{src:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn parses_borrowing_return_types() {
+        assert_eq!(
+            parse(
+                "
+                impl List {
+                    fn first() -> borrowing Self.Element {}
+                }
+                "
+            ),
+            Ok(vec![stmt_node(StmtKind::Impl {
+                ty: Name::new("List"),
+                with: None,
+                opts_out: false,
+                constraints: vec![],
+                aliases: vec![],
+                functions: vec![Function {
+                    is_static: false,
+                    is_consuming: false,
+                    name: "first".to_string(),
+                    params: vec![],
+                    ret: TypeName::SelfParam("Element".to_string(), Span::default()),
+                    returns_borrowed: true,
+                    body: Some(vec![]),
+                    span: Span::default(),
+                }],
+            })])
+        );
+        // `borrowing` only comes before a return type.
+        for src in [
+            "impl Int {\nborrowing fn f() -> Int {}\n}",
+            "impl Int {\nfn f(x: borrowing Int) {}\n}",
+            "impl Int {\nfn f() borrowing -> Int {}\n}",
+            "impl Int {\nfn f() -> borrowing {}\n}",
+            "let borrowing = 1",
         ] {
             assert!(parse(src).is_err(), "{src:?} should not parse");
         }

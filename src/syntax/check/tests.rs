@@ -10958,7 +10958,7 @@ fn borrowed_values_cannot_be_consumed() {
         }
 
         impl Wallet {
-            fn borrowing() -> Self {
+            fn borrowed() -> Self {
                 return self
             }
 
@@ -11858,27 +11858,71 @@ fn types_constrained_to_copy_can_be_copied() {
 }
 
 #[test]
-fn lists_of_elements_that_are_not_copy_are_consumed_to_give_one_away() {
-    // A list of `Copy` elements keeps them, since its functions in the more
-    // specialised `impl` only borrow it.
+fn list_elements_are_part_of_the_list() {
+    // Using an element only borrows the list, so the list can still be used
+    // afterwards, whether or not its elements are `Copy`.
     let src = "
+        var lists = List<List<Int>>.new()
+        lists = lists.append(List<Int>.new().append(3))
+        let value = lists.element(at: 0).unwrap().element(at: 0).unwrap()
+        let count = lists.first().unwrap().count + lists.last().unwrap().count
+        lists = lists.append(List<Int>.new().append(5))
         let numbers = List<Int>.new().append(1)
         let first = numbers.first()
-        let last = numbers.last()
-        let second = numbers.element(at: 1)
+        let last = numbers.last().unwrap()
         let copy = numbers.clone()
-        let lists = List<List<Int>>.new().append(numbers)
-        let inner = lists.first()
+        let longer = numbers.append(2)
+        ";
+    assert_eq!(check_body(src), Ok(()));
+    // Consuming an element consumes the list, like consuming a field.
+    let src = "
+        let lists = List<List<Int>>.new()
+        let inner = lists.first().unwrap()
         let count = lists.count
         ";
     assert_eq!(
         check_body(src),
         Err(vec![used_after_consumed(
             "lists",
-            "`List<List<Int>>.first`",
+            "`let inner`",
             Consumption::Always
         )])
     );
+    assert_eq!(pointed_at_body(src), ["lists"]);
+    // So adding a list's element to it, which would leave two of it, can't
+    // consume the list again.
+    let src = "
+        let lists = List<List<Int>>.new()
+        let more = lists.append(lists.first().unwrap())
+        ";
+    assert_eq!(
+        check_body(src),
+        Err(vec![used_after_consumed(
+            "lists",
+            "`List<List<Int>>.append`",
+            Consumption::Always
+        )])
+    );
+    assert_eq!(pointed_at_body(src), ["lists"]);
+    // A borrowed list's elements are borrowed too.
+    let src = "
+        fn count(of lists: List<List<Int>>) -> IntU {
+            return lists.first().unwrap().count
+        }
+
+        fn taken(from lists: List<List<Int>>) -> List<Int> {
+            return lists.first().unwrap()
+        }
+        ";
+    assert_eq!(pointed_at_top(src), ["lists.first().unwrap()"]);
+    assert_eq!(
+        messages_top(src),
+        [
+            "cannot consume `lists` because it's a parameter, which is borrowed unless it's \
+             declared `consuming`"
+        ]
+    );
+    // Copying a list would copy its elements.
     assert_eq!(
         messages("let lists = List<List<Int>>.new()\nlet copy = lists.clone()"),
         [
@@ -11886,15 +11930,42 @@ fn lists_of_elements_that_are_not_copy_are_consumed_to_give_one_away() {
              `Element` is `List<Int>`"
         ]
     );
-    // Generic code doesn't know whether its elements are `Copy`, so it
-    // consumes the list too.
+}
+
+#[test]
+fn unwrapping_an_option_borrows_it_until_its_value_is_consumed() {
+    let src = "
+        let option = Option<Token>.some.new(Token.new())
+        let id = option.unwrap().id
+        take(Option<Token>.some.new(Token.new()).unwrap())
+        take(option.unwrap())
+        let again = option.unwrap().id
+        ";
+    assert_eq!(
+        check_tokens(src),
+        Err(vec![used_after_consumed(
+            "option",
+            "`take`",
+            Consumption::Always
+        )])
+    );
+}
+
+#[test]
+fn methods_return_part_of_self_with_borrowing() {
+    // Generic code doesn't know whether its elements are `Copy`, so it can
+    // only give one away as part of `self`, or by consuming `self`.
     let src = "
         group Shelf<T> {
             items: List<T>
         }
 
         impl Shelf {
-            fn top() -> Option<Self.T> {
+            fn top() -> borrowing Option<Self.T> {
+                return self.items.last()
+            }
+
+            fn copied() -> Option<Self.T> {
                 return self.items.last()
             }
 
@@ -11909,9 +11980,118 @@ fn lists_of_elements_that_are_not_copy_are_consumed_to_give_one_away() {
             }
         }
         ";
-    assert_eq!(pointed_at_top(src), ["self.items"]);
+    assert_eq!(pointed_at_top(src), ["self.items.last()"]);
     assert_eq!(
         messages_top(src),
         ["cannot consume `self` because it's borrowed in a method that isn't a `consuming fn`"]
+    );
+    // What's returned can be part of `self`, including what a pattern binds
+    // from it, or a value of its own, but not part of something else.
+    let src = &format!(
+        "
+        {TOKENS}
+        group Wallet {{
+            token: Token
+            spare: Slot
+        }}
+
+        impl Wallet {{
+            fn held() -> borrowing Token {{
+                return self.token
+            }}
+
+            fn spareToken() -> borrowing Token {{
+                match self.spare {{
+                    .full.new(let token) => {{
+                        return token
+                    }}
+                    .empty.new(_) => {{
+                        return Token.new()
+                    }}
+                }}
+            }}
+
+            fn whole() -> borrowing Self {{
+                return self
+            }}
+
+            fn other(_ wallet: Wallet) -> borrowing Token {{
+                return wallet.token
+            }}
+
+            fn otherSpare(_ wallet: Wallet) -> borrowing Token {{
+                match wallet.spare {{
+                    .full.new(let token) => {{
+                        return token
+                    }}
+                    .empty.new(_) => {{
+                        return Token.new()
+                    }}
+                }}
+            }}
+        }}
+        "
+    );
+    assert_eq!(
+        check_top(src),
+        Err(vec![
+            CheckError::ReturnedBorrowed("wallet".to_string()),
+            CheckError::ReturnedBorrowed("token".to_string()),
+        ])
+    );
+    assert_eq!(pointed_at_top(src), ["wallet.token", "token"]);
+    assert_eq!(
+        messages_top(src)[0],
+        "a method that returns `borrowing` can only return part of `self`, which its callers \
+         borrow it from, but `wallet` is borrowed from somewhere else"
+    );
+}
+
+#[test]
+fn traits_say_whether_methods_return_borrowing() {
+    let src = &format!(
+        "
+        {TOKENS}
+        trait Peek {{
+            fn peek() -> borrowing Token
+        }}
+
+        group Box {{
+            token: Token
+        }}
+
+        impl Box with Peek {{
+            fn peek() -> Token {{
+                return Token.new()
+            }}
+        }}
+
+        group Holder<T> where T == some Peek {{
+            value: T
+        }}
+
+        impl Holder {{
+            fn peeked() -> borrowing Token {{
+                return self.value.peek()
+            }}
+
+            fn taken() -> Token {{
+                return self.value.peek()
+            }}
+        }}
+        "
+    );
+    assert_eq!(
+        check_top(src),
+        Err(vec![
+            CheckError::TraitFnMismatch {
+                trait_name: "Peek".to_string(),
+                expected: "fn peek() -> borrowing Token".to_string(),
+            },
+            CheckError::ConsumedBorrowed {
+                name: "self".to_string(),
+                borrowed: Borrowed::SelfValue,
+            },
+        ])
     );
 }

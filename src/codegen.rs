@@ -5505,13 +5505,16 @@ mod tests {
 
     #[test]
     fn lists_can_hold_lists() {
-        // Taking out a list that isn't the last one keeps the others, and
-        // taking the last one consumes them, freeing their memory.
+        // Reading an element only borrows the list, which can still be
+        // changed afterwards. Taking out a list that isn't the last one keeps
+        // the others, and taking the last one consumes them.
         let src = "
             fn main() -> Int {
-                let ones = List<Int>.new().append(1).append(2)
-                let tens = List<Int>.new().append(3).append(4)
-                let lists = List<List<Int>>.new().append(ones).append(tens)
+                var lists = List<List<Int>>.new()
+                lists = lists.append(List<Int>.new().append(1).append(2))
+                let two = lists.element(at: 0).unwrap().element(at: 1).unwrap()
+                lists = lists.append(List<Int>.new().append(3).append(two + 2))
+                let counted = lists.first().unwrap().count + lists.last().unwrap().count == 4
                 (list: let rest, removed: let removed) = lists.remove(at: 0)
                 let first = removed.unwrap()
                 let last = rest.last().unwrap()
@@ -5521,7 +5524,7 @@ mod tests {
                 let none = Option<List<Int>>.none.tag()
                 let empty = ChoiceTag.new(List<List<Int>>.new().first()) == none
                 let afterEnd = ChoiceTag.new(List<List<Int>>.new().element(at: 1)) == none
-                if empty & afterEnd {
+                if counted & empty & afterEnd {
                     return total
                 }
                 return 0

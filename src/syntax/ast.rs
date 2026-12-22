@@ -17,7 +17,7 @@
 use std::fmt;
 
 /// Where something is written in its file, as a range of bytes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Span {
     pub start: usize,
     pub end: usize,
@@ -610,6 +610,11 @@ pub struct Function {
     /// The return type. `fn f()` is the same as `fn f() -> Unit`,
     /// so this is `Unit` when no type is written.
     pub ret: TypeName,
+    /// Whether the return type is written `-> borrowing Type`, so what it
+    /// returns is part of `self`, which callers borrow from the value they
+    /// called it on, like a field, rather than a value of its own. Only a
+    /// method that borrows `self` can.
+    pub returns_borrowed: bool,
     /// `None` for a `primitive fn`, which the compiler implements itself.
     /// In a `trait`, it's the default implementation, which an `impl` uses
     /// unless it implements the function itself, or `None` if every `impl`

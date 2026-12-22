@@ -269,6 +269,9 @@ struct Signature<'a> {
     /// Whether it's a `consuming fn`, which consumes the value it's called
     /// on rather than borrowing it.
     consuming: bool,
+    /// Whether it returns `borrowing`, so what it returns is part of the
+    /// value it's called on, which callers borrow like a field of it.
+    returns_borrowed: bool,
 }
 
 /// A function, which a call or a function used as a value refers to.
@@ -704,8 +707,15 @@ struct FnContext<'a> {
     /// outermost. Functions nested in it have their own, so `break` and
     /// `continue` can't leave a function.
     loops: Vec<LoopContext<'a>>,
+    /// Whether it's a method that returns `borrowing`, so it returns part of
+    /// `self` rather than consuming what it returns.
+    returns_borrowed: bool,
     /// The locals that are borrowed, so they can't be consumed, and why.
     borrowed: HashMap<usize, Borrowed>,
+    /// For each local bound by a pattern from part of a borrowed local, the
+    /// parameter or `self` it's part of, or nothing if it's part of a
+    /// top-level value.
+    parts_of: HashMap<usize, usize>,
     /// The locals borrowed by the calls whose operands are being checked,
     /// which can't be consumed until those calls are made.
     lent: Vec<usize>,
@@ -897,6 +907,10 @@ struct Checker<'a> {
     /// The functions in `functions` that stand for a constraint's trait's
     /// methods, by their indexes.
     fn_stand_ins: HashMap<usize, FnStandIn<'a>>,
+    /// The method calls that were last checked as calling a method that
+    /// returns `borrowing`, by their files and where they're written, whose
+    /// values are part of what they're called on, like fields.
+    projections: HashSet<(usize, Span)>,
     /// For each of `functions`, what it compiles to, once its body has been
     /// checked, or `None` if it has an error.
     lowered_functions: Vec<Option<ir::Function>>,

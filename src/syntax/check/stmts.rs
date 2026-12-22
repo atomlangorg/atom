@@ -381,14 +381,23 @@ impl<'a> Checker<'a> {
             StmtKind::Match { value, arms } => self.match_(stmt, value, arms),
             StmtKind::Destructure { pattern, value } => self.destructure(pattern, value),
             StmtKind::Return(value) => {
-                let FnContext { name, returns, .. } = self
+                let FnContext {
+                    name,
+                    returns,
+                    returns_borrowed,
+                    ..
+                } = self
                     .cx
                     .current_fn
                     .clone()
                     .expect("statements are only checked inside functions");
                 let found = value.as_ref().map(|value| {
                     let found = self.expr_as(value, returns.as_ref());
-                    self.consume_expr(value, found.ty.as_ref(), "`return`");
+                    if returns_borrowed {
+                        self.return_borrowed(value, found.ty.as_ref());
+                    } else {
+                        self.consume_expr(value, found.ty.as_ref(), "`return`");
+                    }
                     found
                 });
 

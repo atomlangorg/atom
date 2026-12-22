@@ -23,9 +23,10 @@ choice Option<Value> {
 
 impl Option {
     // The value held by `some`. Stops the program with `exit` if it's `none`.
-    // It consumes the option, since its value can only be given away once
-    // unless it's `Copy`, in which case the option is copied.
-    consuming fn unwrap() -> Self.Value {
+    // It's part of the option, like a field: using it borrows the option,
+    // as in `option.unwrap().count`, and consuming it consumes the option,
+    // as in `let value = option.unwrap()`, unless it's `Copy`.
+    fn unwrap() -> borrowing Self.Value {
         match self {
             .none.new(_) => {
                 exit()

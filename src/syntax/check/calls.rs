@@ -93,6 +93,7 @@ impl<'a> Checker<'a> {
                 template: None,
                 constraints: None,
                 consuming: false,
+                returns_borrowed: false,
             },
         }
     }
@@ -381,6 +382,9 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<&Type>,
     ) -> Typed {
+        // It's only part of its receiver if it's found to call a method that
+        // returns `borrowing` this time, which `root` reads straight after.
+        self.projections.remove(&(self.cx.file, span));
         // A generic type's name can leave out its arguments when they can be
         // worked out from the call.
         if let Some((name, template, call)) = self.generic_call(receiver, method)
@@ -418,9 +422,15 @@ impl<'a> Checker<'a> {
                     // Choosing it only tries its arguments, which consumes
                     // nothing, so this is found as if it were straight after
                     // the receiver was evaluated.
-                    if self.functions[function.index].consuming {
+                    let signature = &self.functions[function.index];
+                    if signature.consuming {
                         consumed = self.moved(receiver, Some(&ty));
                     } else {
+                        // A `Copy` value only holds `Copy` values, so one
+                        // that isn't is a value of its own.
+                        if signature.returns_borrowed && !self.is_copy(&ty) {
+                            self.projections.insert((self.cx.file, span));
+                        }
                         self.lend(receiver, Some(&ty));
                     }
                     let callee = Callee::Method {

@@ -25,8 +25,8 @@
 // crash the program, or make it do anything at all, so types built on
 // `Pointer` must make sure neither happens. Reading or copying a `Value`
 // copies it even if it isn't `Copy`, so they must also make sure only one
-// of the copies is used, as `List` does by consuming itself to give one
-// away. Its address is always a multiple
+// of the copies is used, as `List` does by giving one as part of itself,
+// from a method that returns `borrowing`. Its address is always a multiple
 // of `Value`'s alignment, since `allocate` aligns memory for any type, and
 // `offset` moves by whole `Value`s.
 group Pointer<Value> {

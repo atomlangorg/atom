@@ -332,8 +332,15 @@ fn signature_text(name: &str, signature: &Signature, unit: &Type) -> String {
             element.to_string()
         })
         .collect();
+    let borrowing = if signature.returns_borrowed {
+        "borrowing "
+    } else {
+        ""
+    };
     let returns = match &signature.returns {
-        Some(returns) if returns != unit => format!(" -> {returns}"),
+        Some(returns) if returns != unit || signature.returns_borrowed => {
+            format!(" -> {borrowing}{returns}")
+        }
         _ => String::new(),
     };
     let consuming = if signature.consuming {
