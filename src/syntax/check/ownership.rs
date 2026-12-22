@@ -58,9 +58,13 @@
 //! inserted: Bool)`, so reading that field of it, or binding it with a
 //! pattern, gives what keeps them. Nothing checks that such a function
 //! keeps everything that was part of `self`, without freeing or changing
-//! it, so it must make sure, like code using `Pointer`. One whose body only
-//! returns `self`, or what such a call on it gives, as `append` does, keeps
-//! it without saying so, since nothing else can change it. A trait's
+//! it, so it must make sure, like code using `Pointer`. One keeps it without
+//! saying so if every `return` gives `self`, or what such a call on it
+//! gives, as `append` does, with nothing but conditions before it, which
+//! can't change `self`. Or it keeps it in one option of a choice it returns,
+//! if every `return` that could give that option gives `self` that way, as
+//! `remove` does with `same`, so matching that option, with `match`, `if` or
+//! `require`, holds what `self` held, while other options end it. A trait's
 //! `keeping` still has to be written in its `impl`s. A part that's part
 //! of different locals on paths that meet ends there, since which one could
 //! end it isn't tracked.
@@ -286,6 +290,96 @@ impl Flow {
     }
 }
 
+/// What a `return` keeps of `self`, as `Checker::returned` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Returned {
+    /// All of it, in all of what it returns.
+    Whole,
+    /// All of it, in the value of the option at this index of the choice
+    /// it returns, which it gives.
+    KeptIn(usize),
+    /// Nothing, giving the option at this index of the choice it returns.
+    Other(usize),
+    /// Nothing that's known.
+    Unknown,
+}
+
+/// How running a block from its start can go, as far as finding the
+/// `return`s that only have conditions before them.
+enum Leading {
+    /// Every way through it returns.
+    Ends,
+    /// It can finish having only evaluated conditions.
+    Clean,
+    /// It can run something other than a condition, after which nothing
+    /// counts.
+    Dirty,
+}
+
+/// Adds the values of the `return`s in `stmts` that only have conditions
+/// before them to `early`, returning how running `stmts` can go.
+fn early_returns<'b>(stmts: &'b [Stmt], early: &mut Vec<&'b Expr>) -> Leading {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Return(value) => {
+                early.extend(value.as_ref());
+                return Leading::Ends;
+            }
+            StmtKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                let then = early_returns(then_block, early);
+                let otherwise = match else_block {
+                    Some(block) => early_returns(block, early),
+                    None => Leading::Clean,
+                };
+                match (then, otherwise) {
+                    (Leading::Dirty, _) | (_, Leading::Dirty) => return Leading::Dirty,
+                    (Leading::Ends, Leading::Ends) => return Leading::Ends,
+                    _ => {}
+                }
+            }
+            // Its `else` block never finishes, so only its condition runs
+            // before what comes after it.
+            StmtKind::Require { else_block, .. } => {
+                early_returns(else_block, early);
+            }
+            _ => return Leading::Dirty,
+        }
+    }
+    Leading::Clean
+}
+
+/// Adds the values of every `return` in `stmts` to `all`, or `None` for one
+/// without a value. Functions declared in them return from themselves.
+fn all_returns<'b>(stmts: &'b [Stmt], all: &mut Vec<Option<&'b Expr>>) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Return(value) => all.push(value.as_ref()),
+            StmtKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                all_returns(then_block, all);
+                if let Some(block) = else_block {
+                    all_returns(block, all);
+                }
+            }
+            StmtKind::Require { else_block, .. } => all_returns(else_block, all),
+            StmtKind::Loop { body, .. } => all_returns(body, all),
+            StmtKind::Match { arms, .. } => {
+                for arm in arms {
+                    all_returns(&arm.body, all);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Whether `expr` is a whole local or top-level value, rather than part of
 /// one.
 pub(super) fn is_whole(expr: &Expr) -> bool {
@@ -494,31 +588,21 @@ impl<'a> Checker<'a> {
             }
         }
     }
-    /// Works out which `consuming fn`s keep all of `self` without saying so:
-    /// those whose body only returns `self`, or what a call that keeps all of
-    /// it gives, as `List`'s `append` returns `self.insert(element, at:
-    /// self.count).list`. Nothing can change `self` before then, since the
-    /// call's arguments only borrow it, so it's kept as surely as the calls
-    /// keep it. A body that does anything else could change or free part of
-    /// `self` first, as code using pointers can, so it has to say it returns
-    /// `keeping` itself. Each one found can let others be found.
+    /// Works out which `consuming fn`s keep all of `self` without saying so,
+    /// as `body_keeps` says, such as `List`'s `append`, which returns
+    /// `self.insert(element, at: self.count).list`, and `remove`, whose `same`
+    /// is `self`. Each one found can let others be found.
     pub(super) fn infer_keeping(&mut self) {
-        let candidates: Vec<_> = self
+        let mut unknown: Vec<_> = self
             .pending
             .iter()
             .filter_map(|(_, pending)| match pending {
                 Pending::Fn {
                     index,
-                    body:
-                        [
-                            Stmt {
-                                kind: StmtKind::Return(Some(value)),
-                                ..
-                            },
-                        ],
+                    body,
                     kind: FnKind::Method(Some(owner)),
                     ..
-                } => Some((*index, value, owner.clone())),
+                } => Some((*index, *body, owner.clone())),
                 _ => None,
             })
             .filter(|(index, ..)| {
@@ -526,15 +610,14 @@ impl<'a> Checker<'a> {
                 signature.consuming && signature.keeps.is_none()
             })
             .collect();
-        let mut unknown = candidates;
         loop {
             let before = unknown.len();
             let mut still = vec![];
-            for (index, value, owner) in unknown {
-                if self.keeps_self(value, &owner).is_some() {
-                    self.functions[index].keeps = Some(Keeps::Whole);
-                } else {
-                    still.push((index, value, owner));
+            for (index, body, owner) in unknown {
+                let returns = self.functions[index].returns.clone();
+                match self.body_keeps(body, &owner, returns.as_ref()) {
+                    Some(keeps) => self.functions[index].keeps = Some(keeps),
+                    None => still.push((index, body, owner)),
                 }
             }
             unknown = still;
@@ -542,6 +625,106 @@ impl<'a> Checker<'a> {
                 break;
             }
         }
+    }
+    /// What `body`, of a `consuming fn` that returns `returns`, keeps all of
+    /// `self`, whose type is `owner`, in, if it does: all of what it returns,
+    /// if every `return` gives `self`, or what a call that keeps all of it
+    /// gives, or the value of one option of the choice it returns, if every
+    /// `return` that might give that option gives `self` as it. Only a
+    /// `return` with nothing but conditions before it counts, since nothing
+    /// can have changed `self` before it, as anything else could, such as
+    /// code using pointers freeing part of it. A condition only borrows
+    /// `self`, or consumes it, after which it can't be returned.
+    fn body_keeps(&mut self, body: &[Stmt], owner: &Type, returns: Option<&Type>) -> Option<Keeps> {
+        let mut early = vec![];
+        early_returns(body, &mut early);
+        let mut all = vec![];
+        all_returns(body, &mut all);
+        let returned: Vec<_> = all
+            .into_iter()
+            .map(|value| {
+                let is_early = value
+                    .is_some_and(|value| early.iter().any(|early| std::ptr::eq(*early, value)));
+                self.returned(value, is_early, owner, returns)
+            })
+            .collect();
+        if !returned.is_empty() && returned.iter().all(|kept| *kept == Returned::Whole) {
+            return Some(Keeps::Whole);
+        }
+        let option = returned.iter().find_map(|kept| match kept {
+            Returned::KeptIn(option) => Some(*option),
+            _ => None,
+        })?;
+        let keeps = returned.iter().all(|kept| match kept {
+            Returned::Whole => true,
+            Returned::KeptIn(kept) => *kept == option,
+            Returned::Other(given) => *given != option,
+            Returned::Unknown => false,
+        });
+        keeps.then_some(Keeps::Option(option))
+    }
+    /// What a `return` of `value`, or of nothing if it's `None`, which only
+    /// has conditions before it if `is_early`, keeps of `self`, whose type
+    /// is `owner`, where it returns `returns`.
+    fn returned(
+        &mut self,
+        value: Option<&Expr>,
+        is_early: bool,
+        owner: &Type,
+        returns: Option<&Type>,
+    ) -> Returned {
+        let Some(value) = value else {
+            return Returned::Unknown;
+        };
+        if is_early && self.keeps_self(value, owner).is_some() {
+            return Returned::Whole;
+        }
+        // `.option.new(value)` gives that option of the choice it returns.
+        if let ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } = &value.kind
+            && method == "new"
+            && let [arg] = args.as_slice()
+            && let ExprKind::Field { receiver, field } = &receiver.kind
+            && let ExprKind::ImplicitType = receiver.kind
+        {
+            let Some((index, _)) = returns.and_then(|returns| self.option(returns, field)) else {
+                return Returned::Unknown;
+            };
+            if is_early && self.keeps_self(&arg.value, owner).is_some() {
+                return Returned::KeptIn(index);
+            }
+            return Returned::Other(index);
+        }
+        // So does a call that keeps all of `self` in one.
+        if is_early
+            && let ExprKind::MethodCall {
+                receiver, method, ..
+            } = &value.kind
+            && let Some(ty) = self.keeps_self(receiver, owner)
+            && let Some(option) = self.kept_option(&ty, method)
+        {
+            return Returned::KeptIn(option);
+        }
+        Returned::Unknown
+    }
+    /// The option of the choice that calling `method` on a value of `ty`
+    /// gives that keeps all of the value it's called on, when it gives that
+    /// option, if every method of `ty` called that keeps it in the same one.
+    fn kept_option(&mut self, ty: &Type, method: &str) -> Option<usize> {
+        let mut kept = None;
+        for function in self.declared_methods(ty, method, false) {
+            let Some(Keeps::Option(option)) = self.functions[function.index].keeps else {
+                return None;
+            };
+            if kept.is_some_and(|kept| kept != option) {
+                return None;
+            }
+            kept = Some(option);
+        }
+        kept
     }
     /// The type of `value`, if it keeps all of `self`, whose type is `owner`:
     /// `self` itself, or what a call that keeps all of what it's called on
@@ -624,7 +807,13 @@ impl<'a> Checker<'a> {
                 Some(element) => &element.pattern,
                 None => return,
             },
-            (Keeps::Element(_), _) => return,
+            // Only the option that keeps them does.
+            (Keeps::Option(_), PatternKind::Option { option, value, .. })
+                if kept.label.as_ref() == Some(option) =>
+            {
+                value
+            }
+            (Keeps::Element(_) | Keeps::Option(_), _) => return,
         };
         let PatternKind::Binding(name) = &pattern.kind else {
             return;

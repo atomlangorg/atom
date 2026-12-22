@@ -272,8 +272,12 @@ impl<'a> Checker<'a> {
                 // first block, which is the only one where its pattern
                 // matched.
                 self.cx.scopes.push(HashMap::new());
-                let (cond, never) = self.condition(cond, "if");
+                let (checked, never) = self.condition(cond, "if");
                 let before = self.flow();
+                // So it only holds what its value keeps there.
+                if let Condition::Match { value, pattern } = cond {
+                    self.keep_matched(value, pattern);
+                }
                 let (then_block, then_returns) = self.stmts(then_block);
                 self.cx.scopes.pop();
                 let then_flow = self.set_flow(before.clone());
@@ -284,7 +288,7 @@ impl<'a> Checker<'a> {
                 let else_flow = self.flow();
                 let paths = vec![(then_flow, then_returns), (else_flow, else_returns)];
                 self.join_paths(paths, before);
-                let lowered = cond.map(|cond| cond.branch(then_block, else_block));
+                let lowered = checked.map(|cond| cond.branch(then_block, else_block));
                 (lowered, never || then_returns && else_returns)
             }
             // Compiles to an `if` that does nothing when `cond` holds.
@@ -295,7 +299,7 @@ impl<'a> Checker<'a> {
                 // The `else` block never finishes, so what it consumes is
                 // never consumed after it.
                 self.cx.scopes.push(HashMap::new());
-                let (cond, never) = self.condition(cond, "require");
+                let (checked, never) = self.condition(cond, "require");
                 let bindings = self.cx.scopes.pop().expect("pushed above");
                 let before = self.flow();
                 let (else_block, else_returns) = self.block(else_block);
@@ -310,7 +314,11 @@ impl<'a> Checker<'a> {
                     .last_mut()
                     .expect("statements are only checked inside functions")
                     .extend(bindings);
-                let lowered = cond.map(|cond| cond.branch(vec![], else_block));
+                // They hold what its value keeps there too.
+                if let Condition::Match { value, pattern } = cond {
+                    self.keep_matched(value, pattern);
+                }
+                let lowered = checked.map(|cond| cond.branch(vec![], else_block));
                 (lowered, never)
             }
             StmtKind::Loop { label, body } => {

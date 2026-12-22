@@ -629,9 +629,10 @@ pub struct Function {
     /// `self` are part of what it returns instead. Only a `consuming fn` can
     /// return one, or one element of a tuple it returns can be `keeping`
     /// instead. Nothing checks that it does, so it must make sure of it,
-    /// like code using `Pointer`. A `consuming fn` whose body only returns
-    /// `self`, or what a call that keeps it gives, keeps it without saying
-    /// so.
+    /// like code using `Pointer`. A `consuming fn` whose `return`s only give
+    /// `self`, or what a call that keeps it gives, with nothing but
+    /// conditions before them, keeps it without saying so, as can one option
+    /// of a choice it returns.
     pub returns_kept: bool,
     /// `None` for a `primitive fn`, which the compiler implements itself.
     /// In a `trait`, it's the default implementation, which an `impl` uses
@@ -677,6 +678,9 @@ pub enum Keeps {
     Whole,
     /// The element at this index of the tuple it returns.
     Element(usize),
+    /// The value of the option at this index of the choice it returns, when
+    /// it returns that option, which is only ever worked out from its body.
+    Option(usize),
 }
 
 /// `alias Name = Type`: another name for a type, or in a `trait`, `alias

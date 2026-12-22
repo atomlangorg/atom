@@ -496,12 +496,14 @@ impl<'a> Checker<'a> {
             None => self.kept(receiver),
         };
         if let Some((keeps, kept)) = keeps.zip(kept) {
+            let returned = called.ty.as_ref();
             let label = match keeps {
-                Keeps::Element(index) => called
-                    .ty
-                    .as_ref()
+                Keeps::Element(index) => returned
                     .and_then(|ty| self.elements(ty.id))
                     .and_then(|elements| elements.get(index)?.label.clone()),
+                Keeps::Option(index) => returned
+                    .and_then(|ty| self.options(ty.id))
+                    .and_then(|options| Some(options.get(index)?.decl.name.clone())),
                 Keeps::Whole => None,
             };
             let kept = kept.called(keeps, label);

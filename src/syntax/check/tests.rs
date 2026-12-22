@@ -12699,3 +12699,126 @@ fn consuming_fns_that_only_return_what_keeps_self_keep_it() {
         );
     }
 }
+
+#[test]
+fn removing_from_a_list_only_ends_its_parts_if_it_changes() {
+    let src = |body: &str| {
+        format!(
+            "
+            fn body() {{
+                let lists = List<List<Int>>.new().append(List<Int>.new().append(3))
+                let inner = lists.first().unwrap()
+                {body}
+            }}
+            "
+        )
+    };
+    // `same` is the list it was called on, so what was part of that is part
+    // of `same`. `changed` gave an element away, which could have been
+    // anything that was part of it.
+    let body = "
+        match lists.remove(at: 5) {
+            .same.new(let same) => {
+                let first = inner.first()
+            }
+            .changed.new((list: let rest, removed: let removed)) => {
+                let first = inner.first()
+            }
+        }
+        let first = inner.first()
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        [
+            "cannot use `inner` because it's part of `lists`, which was consumed by \
+             `List<List<Int>>.remove`",
+            "cannot use `inner` because it's part of `lists`, which might have been consumed by \
+             `List<List<Int>>.remove`",
+        ]
+    );
+    // Likewise for `require` and `if`, and `removeLast`, which gives what
+    // `remove` does.
+    let body = "
+        require lists.remove(at: 5) => .same.new(let same) else {
+            return
+        }
+        let first = inner.first()
+        if same.removeLast() => .same.new(let still) {
+            let again = inner.first()
+        } else {
+            let again = inner.first()
+        }
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        [
+            "cannot use `inner` because it's part of `same`, which was consumed by \
+             `List<List<Int>>.removeLast`"
+        ]
+    );
+}
+
+#[test]
+fn options_only_keep_self_when_every_return_giving_them_keeps_it() {
+    let src = |method: &str| {
+        format!(
+            "
+            group Shelf {{
+                items: List<List<Int>>
+            }}
+
+            choice Taken {{
+                kept: Shelf
+                emptied: Shelf
+            }}
+
+            impl Shelf {{
+                static fn new() -> Self {{
+                    return Self {{ items: List<List<Int>>.new() }}
+                }}
+
+                // Nothing changes it before it's returned.
+                consuming fn early(_ ready: Bool) -> Taken {{
+                    if ready {{
+                        return .kept.new(self)
+                    }}
+                    return .emptied.new(Self.new())
+                }}
+
+                // Anything else could have changed it.
+                consuming fn late() -> Taken {{
+                    let shelf = self
+                    return .kept.new(shelf)
+                }}
+
+                // Another way of giving `kept` doesn't keep it.
+                consuming fn mixed(_ ready: Bool) -> Taken {{
+                    if ready {{
+                        return .kept.new(self)
+                    }}
+                    return .kept.new(Self.new())
+                }}
+            }}
+
+            fn body() {{
+                let shelf = Shelf.new()
+                let items = shelf.items
+                require shelf.{method} => .kept.new(let kept) else {{
+                    return
+                }}
+                let first = items.first()
+            }}
+            "
+        )
+    };
+    assert_eq!(check_top(&src("early(true)")), Ok(()));
+    for (method, name) in [("late()", "late"), ("mixed(true)", "mixed")] {
+        assert_eq!(
+            messages_top(&src(method)),
+            [format!(
+                "cannot use `items` because it's part of `shelf`, which was consumed by \
+                 `Shelf.{name}`"
+            )]
+        );
+    }
+}

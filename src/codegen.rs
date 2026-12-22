@@ -5573,6 +5573,27 @@ mod tests {
     }
 
     #[test]
+    fn lists_keep_their_elements_when_removing_nothing() {
+        let src = "
+            fn main() -> Int {
+                let lists = List<List<Int>>.new().append(List<Int>.new().append(4).append(2))
+                let inner = lists.first().unwrap()
+                require lists.remove(at: 1) => .same.new(let same) else {
+                    return 0
+                }
+                let total = inner.first().unwrap() * 10 + inner.last().unwrap()
+                require same.removeLast() => .changed.new((list: let empty, removed: let removed)) else {
+                    return 0
+                }
+                removed.deallocate()
+                empty.deallocate()
+                return total
+            }
+            ";
+        assert_eq!(run(src), 42);
+    }
+
+    #[test]
     fn lists_keep_their_elements_when_they_grow() {
         // An element taken from a list is still there once the list grows,
         // even after it moves its elements to more memory, which happens on

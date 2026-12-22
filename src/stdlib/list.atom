@@ -151,7 +151,8 @@ impl List {
     // Removes the element at `index`, moving the elements after it back by
     // one, giving the list without it along with the element as `changed`,
     // or the same list as `same`, without changing anything, if there isn't
-    // one.
+    // one. `same` keeps the elements as they were, so what was part of the
+    // list is part of `same`, while `changed` ends it.
     consuming fn remove(at index: IntU) -> ListAfterRemove<Self.Element> {
         if index >= self.count {
             return .same.new(self)
