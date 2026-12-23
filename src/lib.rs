@@ -17,9 +17,10 @@
 //! Atom's compiler.
 //!
 //! The front end, which parses and checks a program, builds for any target,
-//! including WebAssembly. Compiling a checked program to machine code needs
-//! LLVM, so `codegen` is only built with the `llvm` feature, and the `atom`
-//! command, in `cli`, only with the `cli` feature.
+//! including WebAssembly, and so does `wasm`, which compiles a checked program
+//! to a WebAssembly module. Compiling one to machine code needs LLVM, so
+//! `codegen` is only built with the `llvm` feature, and the `atom` command, in
+//! `cli`, only with the `cli` feature.
 
 #[cfg(feature = "cli")]
 pub mod cli;
@@ -28,6 +29,7 @@ pub mod codegen;
 pub mod diagnostic;
 pub mod ir;
 pub mod syntax;
+pub mod wasm;
 
 pub use diagnostic::Diagnostic;
 

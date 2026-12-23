@@ -1403,7 +1403,10 @@ mod tests {
     use inkwell::{execution_engine::ExecutionEngine, values::AnyValue};
 
     use super::*;
-    use crate::syntax::{self, File as AtomFile, parser::parse};
+    use crate::{
+        syntax::{self, File as AtomFile, parser::parse},
+        wasm::{self, Stop},
+    };
 
     fn machine() -> TargetMachine {
         host_machine().expect("LLVM should support this computer")
@@ -1492,7 +1495,7 @@ mod tests {
     /// Compiles the files, then runs them with LLVM's JIT, returning the
     /// exit code. A program that traps would stop the tests, so those use
     /// `traps` instead. The program must free all the memory it allocates,
-    /// exactly once.
+    /// exactly once, and give the same exit code as a WebAssembly module.
     fn run_files(files: &[(&str, &str)]) -> i32 {
         let context = Context::create();
         let module = compile_files(&context, &machine(), files);
@@ -1515,6 +1518,8 @@ mod tests {
         let heap = HEAP.with(|heap| std::mem::take(&mut *heap.borrow_mut()));
         assert_eq!(heap.bad_frees, 0, "memory should only be freed once");
         assert_eq!(heap.allocated.len(), 0, "every allocation should be freed");
+        let result = wasm::tests::run_files(files, pointer_width(&machine()));
+        assert_eq!(result.map(|result| result as i32), Ok(code));
         code
     }
 
@@ -1535,7 +1540,7 @@ mod tests {
     }
 
     /// Builds `src` as the only module, `/main`, into an executable called
-    /// `name`, then runs it.
+    /// `name`, then runs it. A WebAssembly module must stop the same way.
     fn run_executable(name: &str, src: &str) -> ExitStatus {
         let dir = env::temp_dir().join(format!("atom-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("should create the temporary directory");
@@ -1547,6 +1552,12 @@ mod tests {
         write_executable(&module, &machine, &path).expect("should build an executable");
         let status = Command::new(&path).status().expect("should run");
         fs::remove_file(&path).expect("should remove the executable");
+        let code = match wasm::tests::run_files(&[("/main", src)], pointer_width(&machine)) {
+            Ok(result) => Some(i32::from(result as u8)),
+            Err(Some(Stop::Exit)) => Some(1),
+            Err(_) => None,
+        };
+        assert_eq!(status.code(), code);
         status
     }
 
