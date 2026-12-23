@@ -28,7 +28,7 @@ The directory defaults to the current one. `atom run` exits with the program's e
 
 ### Without LLVM
 
-Code generation is behind the `llvm` feature, and the `atom` command is behind `cli`. Both are on by default. Without them, the library only has the front end, which parses and checks programs and renders their errors. That's enough to build for WebAssembly:
+Generating machine code is behind the `llvm` feature, and the `atom` command is behind `cli`. Both are on by default. Without them, the library has everything that doesn't need LLVM: the front end, which parses and checks programs and renders their errors, and `wasm`, which compiles checked programs to WebAssembly modules. That's enough to build the compiler itself for WebAssembly, so it can compile and run programs in a browser:
 
 ```sh
 cargo build --lib --no-default-features --target wasm32-unknown-unknown

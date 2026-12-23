@@ -12,9 +12,9 @@ required-features = ["cli"]
 default = ["cli"]
 # The command-line interface, which builds native executables.
 cli = ["llvm", "dep:clap"]
-# Code generation with LLVM. Without it, only the front end is built, which
-# parses and checks programs, so the library can be built for targets LLVM
-# can't run on, such as WebAssembly.
+# Generating machine code with LLVM. Without it, programs can still be checked
+# and compiled to WebAssembly, so the library can be built for targets LLVM
+# can't run on, such as WebAssembly itself.
 llvm = ["dep:inkwell"]
 
 [dependencies]
@@ -23,3 +23,9 @@ chumsky = { version = "0.13.0", features = ["pratt"] }
 clap = { version = "4.6.10", features = ["derive"], optional = true }
 inkwell = { version = "0.11.0", features = ["llvm23-1"], optional = true }
 logos = "0.16.1"
+wasm-encoder = "0.264.0"
+
+[dev-dependencies]
+# Its default dispatch relies on tail calls, which overflow the stack in
+# unoptimised builds.
+wasmi = { version = "2.0.6", default-features = false, features = ["portable-dispatch", "std", "validate"] }
