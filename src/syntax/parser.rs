@@ -665,9 +665,12 @@ where
             });
         choice((
             just(Token::Underscore).to(PatternKind::Any),
-            just(Token::Let)
-                .ignore_then(ident)
-                .map(PatternKind::Binding),
+            select! {
+                Token::Let => Mutability::Let,
+                Token::Var => Mutability::Var,
+            }
+            .then(ident)
+            .map(|(mutability, name)| PatternKind::Binding { mutability, name }),
             select! { Token::Bool(b) => PatternKind::Bool(b) },
             int,
             comma_list(element, Token::LParen, Token::RParen).map(PatternKind::Tuple),
@@ -1059,7 +1062,7 @@ where
         });
 
         // A tuple pattern, then a value for it to match, as in
-        // `(let a, let b) = (y, x)`. Only a tuple pattern starts with `(`,
+        // `(let a, var b) = (y, x)`. Only a tuple pattern starts with `(`,
         // which a call such as `(x: 1).f()` can too, so it's tried first.
         let destructure = just(Token::LParen)
             .rewind()
@@ -1291,6 +1294,18 @@ mod tests {
         Stmt {
             kind,
             span: Span::default(),
+        }
+    }
+
+    /// `let name` as a pattern.
+    fn let_binding(name: &str) -> PatternKind {
+        binding(Mutability::Let, name)
+    }
+
+    fn binding(mutability: Mutability, name: &str) -> PatternKind {
+        PatternKind::Binding {
+            mutability,
+            name: name.to_string(),
         }
     }
 
@@ -2003,9 +2018,10 @@ mod tests {
             pattern,
         };
         assert_eq!(pattern("_"), pattern_node(PatternKind::Any));
+        assert_eq!(pattern("let x"), pattern_node(let_binding("x")));
         assert_eq!(
-            pattern("let x"),
-            pattern_node(PatternKind::Binding("x".to_string()))
+            pattern("var x"),
+            pattern_node(binding(Mutability::Var, "x"))
         );
         assert_eq!(pattern("true"), pattern_node(PatternKind::Bool(true)));
         assert_eq!(
@@ -2049,10 +2065,7 @@ mod tests {
                         negative: false,
                     })
                 ),
-                element(
-                    Some("y"),
-                    pattern_node(PatternKind::Binding("y".to_string()))
-                ),
+                element(Some("y"), pattern_node(let_binding("y"))),
                 element(None, pattern_node(PatternKind::Any)),
             ]))
         );
@@ -2109,7 +2122,7 @@ mod tests {
                 pattern: pattern_node(PatternKind::Tuple(vec![
                     TuplePattern {
                         label: None,
-                        pattern: pattern_node(PatternKind::Binding("a".to_string())),
+                        pattern: pattern_node(let_binding("a")),
                     },
                     TuplePattern {
                         label: None,
@@ -2120,6 +2133,22 @@ mod tests {
                     arg(None, *var("y")),
                     arg(None, *var("x"))
                 ])),
+            })])
+        );
+        assert_eq!(
+            parse_body("(var a, let b) = x"),
+            Ok(vec![stmt_node(StmtKind::Destructure {
+                pattern: pattern_node(PatternKind::Tuple(vec![
+                    TuplePattern {
+                        label: None,
+                        pattern: pattern_node(binding(Mutability::Var, "a")),
+                    },
+                    TuplePattern {
+                        label: None,
+                        pattern: pattern_node(let_binding("b")),
+                    },
+                ])),
+                value: *var("x"),
             })])
         );
         // A call on a tuple still starts with `(`.
@@ -2629,7 +2658,7 @@ mod tests {
             pattern: pattern_node(PatternKind::Option {
                 ty: None,
                 option: "some".to_string(),
-                value: Box::new(pattern_node(PatternKind::Binding(name.to_string()))),
+                value: Box::new(pattern_node(let_binding(name))),
             }),
         }
     }
@@ -2667,7 +2696,7 @@ mod tests {
                             },
                             TuplePattern {
                                 label: None,
-                                pattern: pattern_node(PatternKind::Binding("n".to_string())),
+                                pattern: pattern_node(let_binding("n")),
                             },
                         ])),
                     },
@@ -3719,7 +3748,7 @@ mod tests {
     /// any value otherwise, as in `Shape.empty.new(_)`.
     fn match_option(ty: &str, name: &str, binding: Option<&str>, body: Vec<Stmt>) -> MatchArm {
         let value = match binding {
-            Some(binding) => PatternKind::Binding(binding.to_string()),
+            Some(binding) => let_binding(binding),
             None => PatternKind::Any,
         };
         MatchArm {
@@ -3799,7 +3828,7 @@ mod tests {
                         pattern: pattern_node(PatternKind::Option {
                             ty: Some(TypeName::Named(qualified("other", "Shape",))),
                             option: "circle".to_string(),
-                            value: Box::new(pattern_node(PatternKind::Binding("r".to_string()))),
+                            value: Box::new(pattern_node(let_binding("r"))),
                         }),
                         body: vec![stmt_node(StmtKind::Return(Some(*var("r"))))],
                     },
@@ -3826,10 +3855,10 @@ mod tests {
             // An option's value is always matched.
             "match s { Shape.a => {} }",
             "match s { Shape.a.new => {} }",
-            // Only `let` bindings of a name are allowed.
+            // Bindings need `let` or `var`, and a name.
             "match s { Shape.a.new(r) => {} }",
-            "match s { Shape.a.new(var r) => {} }",
             "match s { Shape.a.new(let) => {} }",
+            "match s { Shape.a.new(var) => {} }",
             "match s { Shape.a.new(_)(_) => {} }",
             // Options need blocks.
             "match s { Shape.a.new(_) => f() }",

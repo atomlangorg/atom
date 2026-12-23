@@ -7594,6 +7594,48 @@ fn match_bindings_have_their_options_types() {
 }
 
 #[test]
+fn var_patterns_bind_variables() {
+    // `var` bindings can be given new values in every kind of pattern,
+    // unlike `let` ones.
+    let src = "
+        fn f(pair: (left: Int, right: Bool), maybe: Option<Int>) -> Int {
+            (left: var left, right: let right) = pair
+            left = left + 1
+            match maybe {
+                .some.new(var value) => {
+                    value = value + left
+                }
+                .none.new(_) => {}
+            }
+            if maybe => .some.new(var value) {
+                value = 2
+            }
+            require maybe => .some.new(var value) else {
+                return left
+            }
+            value = value * 2
+            return value
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    assert_eq!(
+        messages_top(
+            "
+            fn f(pair: (left: Int, right: Bool)) {
+                (left: var left, right: let right) = pair
+                right = false
+                left = true
+            }
+            "
+        ),
+        [
+            "cannot assign to `right` because it was declared with `let`",
+            "cannot assign `Bool` to `left`, which has type `Int`",
+        ]
+    );
+}
+
+#[test]
 fn match_bindings_are_constants_in_their_own_option() {
     assert_eq!(
         messages_top(&format!(
@@ -11414,6 +11456,84 @@ fn patterns_bind_parts_of_what_they_match() {
         messages_tokens(src),
         ["cannot use `pair.left` because `left`, which is the same value, was consumed by `take`"]
     );
+}
+
+#[test]
+fn var_patterns_take_what_they_bind() {
+    // A `var` can be given a new value, so it takes what it binds out of
+    // what it matches, rather than borrowing it like a `let`.
+    let src = "
+        let slot = Slot.full.new(Token.new())
+        match slot {
+            .full.new(var token) => {
+                token = Token.new()
+                take(token)
+            }
+            .empty.new(_) => {}
+        }
+        let again = slot
+        ";
+    assert_eq!(
+        messages_tokens(src),
+        [
+            "cannot use `slot` because `token`, which is part of it, might have been consumed by \
+          `var token`"
+        ]
+    );
+    let src = "
+        let pair = (left: Token.new(), right: Token.new())
+        (left: var left, right: let right) = pair
+        left = Token.new()
+        let id = pair.right.id
+        let again = pair.left
+        ";
+    assert_eq!(
+        messages_tokens(src),
+        [
+            "cannot use `pair.left` because `left`, which is the same value, was consumed by `var left`"
+        ]
+    );
+    // Binding all of a local consumes it.
+    let src = "
+        let token = Token.new()
+        match token {
+            var held => {}
+        }
+        let again = token
+        ";
+    assert_eq!(
+        messages_tokens(src),
+        ["cannot use `token` because it was consumed by `var held`"]
+    );
+    // What's borrowed can't be taken.
+    let src = "
+        fn f(slot: Slot) {
+            if slot => .full.new(var token) {}
+        }
+        ";
+    assert_eq!(
+        messages_top(&format!("{TOKENS}{src}")),
+        [
+            "cannot consume `slot` because it's a parameter, which is borrowed unless it's \
+             declared `consuming`"
+        ]
+    );
+    // A `Copy` value is copied, and a new value is the `var`'s already.
+    let src = "
+        let slot = Slot.full.new(Token.new())
+        if slot => .full.new(var token) {
+            take(token)
+        }
+        require Slot.full.new(Token.new()) => .full.new(var token) else {
+            return
+        }
+        token = Token.new()
+        let point = (x: 1, y: 2)
+        (x: var x, y: _) = point
+        x = 3
+        let again = point
+        ";
+    assert_eq!(messages_tokens(src), Vec::<String>::new());
 }
 
 #[test]

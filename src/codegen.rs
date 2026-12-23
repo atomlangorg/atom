@@ -5985,6 +5985,48 @@ mod tests {
     }
 
     #[test]
+    fn var_patterns_own_what_they_bind() {
+        // A `var` takes what it binds out of what it matches, so a local
+        // drops only what's left of it, and the `var` drops its value when
+        // it's given a new one, and when its scope ends.
+        let src = "
+            fn counted(_ which: Int) -> Int {
+                let pair = (left: lists(), right: lists())
+                (left: var left, right: let right) = pair
+                left = left.append(List<Int>.new())
+                if which == 0 {
+                    left = lists()
+                }
+                return look(at: left) * 10 + look(at: right)
+            }
+
+            fn removed() -> Int {
+                match lists().remove(at: 0) {
+                    .same.new(_) => {
+                        return 0
+                    }
+                    .changed.new((list: var rest, removed: var removed)) => {
+                        removed = removed.append(5)
+                        rest = rest.append(List<Int>.new()).append(List<Int>.new())
+                        return look(at: rest) * 10 + IntS.new(removed.count).unwrap()
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                var total = counted(0) * 1000 + counted(1) * 10
+                let held = Option.some.new(lists())
+                if held => .some.new(var inner) {
+                    inner = lists().append(List<Int>.new())
+                    total = total + look(at: inner) * 100000
+                }
+                return total + removed() * 1000000
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 32322320);
+    }
+
+    #[test]
     fn values_with_parts_taken_out_drop_the_rest() {
         let src = "
             group Pair {

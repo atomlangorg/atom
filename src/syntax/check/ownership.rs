@@ -1404,7 +1404,7 @@ impl<'a> Checker<'a> {
         pattern: &'p Pattern,
     ) -> Option<&'p Pattern> {
         match (&pattern.kind, keeps) {
-            (PatternKind::Binding(_), _) => self.holds_all(keeps, ty).then_some(pattern),
+            (PatternKind::Binding { .. }, _) => self.holds_all(keeps, ty).then_some(pattern),
             // A choice is only the value of its option.
             (PatternKind::Option { value, .. }, Keeps::Whole) => {
                 self.holder(&Keeps::Whole, None, value)
@@ -1430,7 +1430,7 @@ impl<'a> Checker<'a> {
         let Some(pattern) = self.holder(&kept.keeps, kept.ty.as_ref(), pattern) else {
             return;
         };
-        let PatternKind::Binding(name) = &pattern.kind else {
+        let PatternKind::Binding { name, .. } = &pattern.kind else {
             return;
         };
         let binding = Name {
@@ -1716,6 +1716,48 @@ impl<'a> Checker<'a> {
     pub(super) fn bind_part(&mut self, place: Option<Place>, local: usize) {
         self.bind_parts_of(place, vec![(local, Path::WHOLE)]);
     }
+    /// Makes `bound`, the locals that `bindings` in a pattern bound from a
+    /// value at `place`, found before they were declared, along with where
+    /// each is in that value, part of it, as `bind_parts_of` says, if they're
+    /// `let`s. A `var` can be changed, so it needs a value of its own, and
+    /// takes what it binds out of the value instead, consuming it, as
+    /// `var name = value` does, unless it's `Copy`. Nothing else has a new
+    /// value, without a place, so what's bound from that is already theirs.
+    fn bind_pattern(
+        &mut self,
+        place: Option<Place>,
+        bound: Vec<(usize, Path)>,
+        bindings: &[(&str, Mutability, Span)],
+    ) {
+        let (lets, vars): (Vec<_>, Vec<_>) = bound
+            .into_iter()
+            .zip(bindings)
+            .partition(|(_, (_, mutability, _))| *mutability == Mutability::Let);
+        let lets = lets.into_iter().map(|(bound, _)| bound).collect();
+        self.bind_parts_of(place.clone(), lets);
+        let Some(place) = place else {
+            return;
+        };
+        for ((local, inner), (name, _, span)) in vars {
+            let ty = self.function().locals[local].clone();
+            if ty.is_none_or(|ty| self.is_copy(&ty)) {
+                continue;
+            }
+            // Using what it matched was checked when it was matched, which
+            // was just before.
+            let moved = Move {
+                root: place.root.clone(),
+                path: place.path.then(&inner),
+                span: *span,
+                shown: name.to_string(),
+                live: false,
+            };
+            let by = format!("`var {name}`");
+            let parts = self.consume(moved, &by);
+            // All of a local moved into it keeps what's part of that.
+            self.keep_parts(Kept::new(parts, by), local, name);
+        }
+    }
     /// Makes `bound`, locals that a `let` or a pattern bound from a value at
     /// `place`, found before they were declared, along with where each is in
     /// that value, parts of what it's part of too, unless they're `Copy`. So
@@ -1836,9 +1878,9 @@ impl<'a> Checker<'a> {
         let mut unused = vec![];
         let elements = match matched {
             Matched::Value(place) => {
-                let end = first + bindings(pattern).len();
-                let bound = bound_paths(first, end, lowered.as_deref());
-                self.bind_parts_of(place.clone(), bound);
+                let bindings = bindings(pattern);
+                let bound = bound_paths(first, first + bindings.len(), lowered.as_deref());
+                self.bind_pattern(place.clone(), bound, &bindings);
                 if place.is_none()
                     && let Some((lowered, ty)) = lowered.zip(ty)
                 {
@@ -1857,10 +1899,11 @@ impl<'a> Checker<'a> {
                 };
                 let mut start = first;
                 for (index, ((place, _), element)) in elements.iter().zip(patterns).enumerate() {
-                    let end = start + bindings(&element.pattern).len();
+                    let bindings = bindings(&element.pattern);
+                    let end = start + bindings.len();
                     let mut found = lowered.as_mut().and_then(|lowered| lowered.get_mut(index));
                     let bound = bound_paths(start, end, found.as_deref());
-                    self.bind_parts_of(place.clone(), bound);
+                    self.bind_pattern(place.clone(), bound, &bindings);
                     if place.is_none()
                         && let Some((lowered, ty)) = found.take().zip(types.get(index))
                     {
@@ -1869,7 +1912,7 @@ impl<'a> Checker<'a> {
                     start = end;
                 }
             }
-            (PatternKind::Binding(_), _) => {
+            (PatternKind::Binding { .. }, _) => {
                 let by = format!("the pattern `{pattern}`");
                 for (_, moved) in elements {
                     if let Some(moved) = moved.clone() {
