@@ -14,141 +14,185 @@
  * limitations under the License.
  */
 
-mod codegen;
-mod ir;
-mod syntax;
+//! The `atom` command, which checks, builds and runs programs.
 
-use std::{fs, io, ops::Range, path::Path};
+use std::{
+    env, fmt, fs,
+    io::{self, IsTerminal},
+    path::{Path, PathBuf},
+    process::{self, ExitCode},
+};
 
-use ariadne::{Color, Config, IndexType, Label, Report, ReportKind, Source};
-use inkwell::context::Context;
-use syntax::File;
+use atom::{SourceFile, codegen, file_name, ir};
+use clap::{Parser, Subcommand};
+use inkwell::{context::Context, targets::TargetMachine};
 
-fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("example");
-    let AtomFiles { files, symlinks } = match read_atom_files(&root) {
-        Ok(found) => found,
-        Err(err) => {
-            eprintln!("error reading {}: {err}", root.display());
-            return;
+/// Checks, builds and runs programs written in Atom.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Builds a program and runs it, exiting with the code it exits with.
+    Run {
+        /// The program's root directory, which has `main.atom` in it.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Builds a program into an executable.
+    Build {
+        /// The program's root directory, which has `main.atom` in it.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Where to write the executable. By default, it's written to the
+        /// program's root directory, named after that directory.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Checks a program for errors, without building it.
+    Check {
+        /// The program's root directory, which has `main.atom` in it.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    let result = match Cli::parse().command {
+        Command::Run { dir } => run(&dir),
+        Command::Build { dir, output } => {
+            let output = output.unwrap_or_else(|| default_output(&dir));
+            build(&dir, &output).map(|()| {
+                println!("built {}", output.display());
+                ExitCode::SUCCESS
+            })
+        }
+        Command::Check { dir } => {
+            host_machine().and_then(|machine| load(&dir, &machine).map(|_| ExitCode::SUCCESS))
         }
     };
+    result.unwrap_or(ExitCode::FAILURE)
+}
+
+/// An error that's already been reported.
+struct Failed;
+
+/// Reports `err`, which isn't about a particular place in a program.
+fn fail(err: impl fmt::Display) -> Failed {
+    eprintln!("error: {err}");
+    Failed
+}
+
+/// Builds the program in `dir` into a temporary directory, and runs it.
+fn run(dir: &Path) -> Result<ExitCode, Failed> {
+    let temp = env::temp_dir().join(format!("atom-run-{}", process::id()));
+    let executable = temp.join(format!("main{}", env::consts::EXE_SUFFIX));
+    let status = build(dir, &executable).and_then(|()| {
+        process::Command::new(&executable)
+            .status()
+            .map_err(|err| fail(format!("couldn't run {}: {err}", executable.display())))
+    });
+    // The executable is only needed to run it once, so failing to remove it
+    // doesn't matter.
+    let _ = fs::remove_dir_all(&temp);
+    let status = status?;
+
+    match status.code() {
+        // Only the low 8 bits of a code reach the parent process on Unix, so
+        // codes are passed on the same way everywhere.
+        Some(code) => Ok(ExitCode::from(code as u8)),
+        None => {
+            // A process only has no code on Unix, when a signal stopped it,
+            // such as `SIGABRT` when arithmetic overflows. Shells exit with
+            // 128 more than the signal's number when that happens.
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(signal) = status.signal() {
+                    eprintln!("error: the program was stopped by signal {signal}");
+                    return Ok(ExitCode::from(128u8.wrapping_add(signal as u8)));
+                }
+            }
+            Err(fail(format!("the program stopped with {status}")))
+        }
+    }
+}
+
+/// Where `atom build` writes the executable for the program in `dir` if
+/// it's not told where: in `dir`, named after it.
+fn default_output(dir: &Path) -> PathBuf {
+    let name = dir
+        .canonicalize()
+        .ok()
+        .and_then(|dir| {
+            dir.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "main".to_string());
+    dir.join(format!("{name}{}", env::consts::EXE_SUFFIX))
+}
+
+/// Builds the program in `dir` into an executable at `output`.
+fn build(dir: &Path, output: &Path) -> Result<(), Failed> {
+    let machine = host_machine()?;
+    let program = load(dir, &machine)?;
+    if output.is_dir() {
+        return Err(fail(format!(
+            "{} is a directory, so the executable can't be written there",
+            output.display()
+        )));
+    }
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| fail(format!("couldn't create {}: {err}", parent.display())))?;
+    }
+
+    let context = Context::create();
+    let module = codegen::compile(&context, &program, &machine);
+    codegen::optimize(&module, &machine).map_err(fail)?;
+    codegen::write_executable(&module, &machine, output).map_err(fail)
+}
+
+/// The machine programs are built for, which is the one the compiler is
+/// running on.
+fn host_machine() -> Result<TargetMachine, Failed> {
+    codegen::host_machine().map_err(fail)
+}
+
+/// Reads and checks the program in `dir`, for `machine`, since that decides
+/// how wide some integers are. Reports every error found.
+fn load(dir: &Path, machine: &TargetMachine) -> Result<ir::Program, Failed> {
+    if !dir.join("main.atom").is_file() {
+        return Err(fail(format!(
+            "{} isn't a program's root directory, since it doesn't have `main.atom` in it",
+            dir.display()
+        )));
+    }
+    let AtomFiles { files, symlinks } = read_atom_files(dir)
+        .map_err(|err| fail(format!("couldn't read {}: {err}", dir.display())))?;
     for symlink in &symlinks {
         eprintln!("warning: `{symlink}` is a symlink, so it won't be read");
     }
 
-    let mut parsed_files = vec![];
-    let mut parsed = true;
-    for (path, src) in &files {
-        let file = file_name(path);
-        match syntax::parse(src) {
-            Ok(program) => parsed_files.push(File {
-                path: path.clone(),
-                program,
-            }),
-            Err(errs) => {
-                parsed = false;
-                for err in errs {
-                    let report = report(&file, err.span().into_range(), &err.to_string());
-                    print_report(&report, &file, src);
-                }
-            }
+    atom::check(&files, codegen::pointer_width(machine)).map_err(|errs| {
+        let color = io::stderr().is_terminal();
+        for err in errs {
+            err.write(&files, color, io::stderr())
+                .expect("can write to stderr");
         }
-    }
-    if !parsed {
-        return;
-    }
-
-    // The program is checked for the computer it's built for, since that
-    // decides how wide some integers are.
-    let machine = match codegen::host_machine() {
-        Ok(machine) => machine,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return;
-        }
-    };
-    let program = match syntax::check(&parsed_files, codegen::pointer_width(&machine)) {
-        Ok(program) => program,
-        Err(errs) => {
-            for err in errs {
-                let report = report(
-                    &err.file,
-                    err.span.start..err.span.end,
-                    &err.error.to_string(),
-                );
-                print_report(&report, &err.file, file_source(&files, &err.file));
-            }
-            return;
-        }
-    };
-    if program.main.is_none() {
-        eprintln!("error in /main: expected `fn main() -> Int`");
-        return;
-    }
-
-    let context = Context::create();
-    let file = codegen::compile(&context, &program, &machine);
-    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/atom/example");
-    if let Err(err) = fs::create_dir_all(output.parent().expect("has a parent directory")) {
-        eprintln!("error creating {}: {err}", output.display());
-        return;
-    }
-    if let Err(err) = codegen::optimize(&file, &machine) {
-        eprintln!("error: {err}");
-        return;
-    }
-    match codegen::write_executable(&file, &machine, &output) {
-        Ok(()) => println!("built {}", output.display()),
-        Err(err) => eprintln!("error: {err}"),
-    }
+        Failed
+    })
 }
 
-/// The name that the file at `path` is shown with, such as `/dir/other`.
-fn file_name(path: &[String]) -> String {
-    format!("/{}", path.join("/"))
-}
-
-/// The source of the file shown as `file`, which is one of `files` or part
-/// of the standard library.
-fn file_source<'a>(files: &'a [(Vec<String>, String)], file: &str) -> &'a str {
-    files
-        .iter()
-        .find(|(path, _)| file_name(path) == file)
-        .map(|(_, src)| src.as_str())
-        .or_else(|| syntax::stdlib_source(file))
-        .expect("errors are in files that exist")
-}
-
-/// A report of an error at `span`, a range of bytes in the source of `file`.
-fn report<'a>(
-    file: &'a str,
-    span: Range<usize>,
-    message: &str,
-) -> Report<'a, (&'a str, Range<usize>)> {
-    Report::build(ReportKind::Error, (file, span.clone()))
-        .with_config(Config::new().with_index_type(IndexType::Byte))
-        .with_message(message)
-        .with_label(
-            Label::new((file, span))
-                .with_message("here")
-                .with_color(Color::Red),
-        )
-        .finish()
-}
-
-fn print_report(report: &Report<(&str, Range<usize>)>, file: &str, src: &str) {
-    report
-        .eprint((file, Source::from(src)))
-        .expect("can write to stderr");
-}
-
-/// What's found by reading a project's root.
+/// What's found by reading a program's root directory.
 #[derive(Debug, PartialEq, Eq)]
 struct AtomFiles {
-    /// Each `.atom` file's path from the root without `.atom`, such as
-    /// `["dir", "other"]`, along with its source.
-    files: Vec<(Vec<String>, String)>,
+    /// Every `.atom` file, sorted by path.
+    files: Vec<SourceFile>,
     /// The path of each symlink that wasn't followed, such as `/dir/link`, if it
     /// looks like it could have led to `.atom` files.
     symlinks: Vec<String>,
@@ -180,8 +224,10 @@ fn read_atom_files(root: &Path) -> io::Result<AtomFiles> {
             } else if file_type.is_dir() {
                 dirs.push(path);
             } else if is_atom(&path) {
-                let src = fs::read_to_string(&path)?;
-                files.push((segments(&path.with_extension("")), src));
+                files.push(SourceFile {
+                    path: segments(&path.with_extension("")),
+                    src: fs::read_to_string(&path)?,
+                });
             }
         }
     }
@@ -198,45 +244,10 @@ mod tests {
 
     use super::*;
 
-    /// Renders the first error found in `src`.
-    fn render(src: &str) -> String {
-        let errs = syntax::parse(src).expect_err("source should have an error");
-        let span = errs[0].span().into_range();
-        let report = report("/test", span, &errs[0].to_string());
-        let mut output = vec![];
-        report
-            .write(("/test", Source::from(src)), &mut output)
-            .expect("can write to a buffer");
-        String::from_utf8(output).expect("reports are UTF-8")
-    }
-
     #[test]
-    fn reports_show_the_location_of_a_check_error() {
-        let src = "
-            fn main() -> Int {
-                return true
-            }
-        ";
-        let path = vec!["main".to_string()];
-        let program = syntax::parse(src);
-        let parsed_files = [File {
-            path: path.clone(),
-            program: program.expect("source should parse"),
-        }];
-        let errs =
-            syntax::check(&parsed_files, ir::IntWidth::Bits64).expect_err("`true` isn't an `Int`");
-
-        let files = [(path, src.to_string())];
-        let source = file_source(&files, &errs[0].file);
-        let span = errs[0].span.start..errs[0].span.end;
-        let report = report(&errs[0].file, span, "wrong type");
-        let mut output = vec![];
-        report
-            .write((errs[0].file.as_str(), Source::from(source)), &mut output)
-            .expect("can write to a buffer");
-        let output = String::from_utf8(output).expect("reports are UTF-8");
-        assert!(output.contains("/main:3:24"));
-        assert!(output.contains("wrong type"));
+    fn the_cli_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
     }
 
     #[test]
@@ -265,9 +276,9 @@ mod tests {
         fs::remove_dir_all(&temp).unwrap();
 
         let files = [(vec!["dir", "other"], "other"), (vec!["main"], "main")]
-            .map(|(path, src)| {
-                let path = path.into_iter().map(str::to_string).collect::<Vec<_>>();
-                (path, src.to_string())
+            .map(|(path, src)| SourceFile {
+                path: path.into_iter().map(str::to_string).collect(),
+                src: src.to_string(),
             })
             .to_vec();
         let symlinks = ["/dir/loop", "/gone.atom", "/linked", "/linked.atom"]
@@ -277,32 +288,15 @@ mod tests {
     }
 
     #[test]
-    fn file_sources_are_found_in_files_and_the_standard_library() {
-        let files = [(
-            vec!["dir".to_string(), "other".to_string()],
-            "x".to_string(),
-        )];
-        assert_eq!(file_source(&files, "/dir/other"), "x");
-        assert!(file_source(&files, "stdlib/bool").contains("primitive"));
-    }
-
-    #[test]
-    fn reports_show_the_location_of_an_error() {
-        let output = render("let x = )");
-        assert!(output.contains("/test:1:9"));
-        assert!(output.contains("here"));
-    }
-
-    #[test]
-    fn reports_count_columns_after_non_ascii_text() {
-        let output = render("/* é 日本語 */ let x = )");
-        assert!(output.contains("/test:1:21"));
-    }
-
-    #[test]
-    fn reports_show_errors_at_the_end_of_the_source() {
-        let output = render("let x =");
-        assert!(output.contains("/test:1:8"));
-        assert!(output.contains("here"));
+    fn executables_are_named_after_their_directory_by_default() {
+        let dir = std::env::temp_dir().join(format!("atom-output-{}", std::process::id()));
+        let program = dir.join("hello");
+        fs::create_dir_all(&program).unwrap();
+        let output = default_output(&program);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            output,
+            program.join(format!("hello{}", env::consts::EXE_SUFFIX))
+        );
     }
 }
