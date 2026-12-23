@@ -299,11 +299,14 @@ impl<'a> Checker<'a> {
         }
         // Operators work on integers, which may be signed, `Bool`s and
         // `ChoiceTag`s, and are named after the functions they call.
-        let signed = match &kind {
-            FnKind::Method(Some(ty)) => self.int_type(ty).is_some_and(|(_, signed)| signed),
-            _ => false,
+        // Integers divide with `idiv` rather than `/`, so nothing's `divide`
+        // is primitive.
+        let int = match &kind {
+            FnKind::Method(Some(ty)) => self.int_type(ty),
+            _ => None,
         };
-        let is_binary = |op: &BinOp| op.trait_function().1 == name;
+        let signed = int.is_some_and(|(_, signed)| signed);
+        let is_binary = |op: &BinOp| *op != BinOp::Div && op.trait_function().1 == name;
         let is_unary = |op: &UnOp| op.trait_function().1 == name;
         let Signature {
             name: full_name,
@@ -319,6 +322,7 @@ impl<'a> Checker<'a> {
             (Some(_), _) if let Some(op) = UnOp::ALL.into_iter().find(is_unary) => {
                 ir::PrimitiveFn::Unary(op)
             }
+            (Some(_), "idiv") if int.is_some() => ir::PrimitiveFn::IntDivide { signed },
             (Some("Fn"), "call") => ir::PrimitiveFn::CallFn,
             (Some("ChoiceTag"), "new") => ir::PrimitiveFn::ChoiceTag,
             (Some("ChoiceOption"), "new") => ir::PrimitiveFn::NewChoice,

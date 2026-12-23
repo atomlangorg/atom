@@ -99,8 +99,12 @@ const NO_ERRORS: &str = "the program has no errors";
 const STDLIB_PACKAGE: &str = "stdlib";
 
 /// The source of each file of the standard library, by its path within it.
-const STDLIB_FILES: [(&str, &str); 29] = [
+const STDLIB_FILES: [(&str, &str); 30] = [
     ("operators", include_str!("../../stdlib/operators.atom")),
+    (
+        "integerdivide",
+        include_str!("../../stdlib/integerdivide.atom"),
+    ),
     ("bool", include_str!("../../stdlib/bool.atom")),
     ("int", include_str!("../../stdlib/int.atom")),
     ("intu", include_str!("../../stdlib/intu.atom")),

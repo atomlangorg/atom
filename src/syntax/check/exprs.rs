@@ -331,10 +331,15 @@ impl<'a> Checker<'a> {
         ty: &Type,
         span: Span,
     ) -> Option<FnRef> {
-        let not_implemented = CheckError::NotImplemented {
-            op,
-            trait_name,
-            found: ty.clone(),
+        let found = ty.clone();
+        let not_implemented = if op == BinOp::Div.symbol() && self.int_type(ty).is_some() {
+            CheckError::DividedInteger { found }
+        } else {
+            CheckError::NotImplemented {
+                op,
+                trait_name,
+                found,
+            }
         };
         self.trait_method(trait_name, method, ty, span, not_implemented)
     }

@@ -240,6 +240,7 @@ impl<'a> Checker<'a> {
                 ir::Body::Primitive(
                     ir::PrimitiveFn::Exit
                     | ir::PrimitiveFn::Binary { .. }
+                    | ir::PrimitiveFn::IntDivide { .. }
                     | ir::PrimitiveFn::Unary(_)
                     | ir::PrimitiveFn::CallFn
                     | ir::PrimitiveFn::ChoiceTag

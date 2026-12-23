@@ -65,8 +65,8 @@ impl IntS8 with Multiply {
     primitive fn multiply(by rhs: Self) -> Self
 }
 
-impl IntS8 with Divide {
-    primitive fn divide(by rhs: Self) -> Self
+impl IntS8 with IntegerDivide {
+    primitive fn idiv(_ divisor: Self) -> Self
 }
 
 impl IntS8 with Negate {

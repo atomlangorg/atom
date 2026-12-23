@@ -564,6 +564,7 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                     .into()
             }
             PrimitiveFn::Binary { op, signed } => self.binary(op, signed, int(0), int(1))?.into(),
+            PrimitiveFn::IntDivide { signed } => self.divide(int(0), int(1), signed)?.into(),
             // Negating the smallest integer overflows.
             PrimitiveFn::Unary(UnOp::Neg) => {
                 let zero = int(0).get_type().const_zero();
@@ -877,7 +878,7 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
             BinOp::Add => self.checked(&format!("llvm.{sign}add.with.overflow"), lhs, rhs)?,
             BinOp::Sub => self.checked(&format!("llvm.{sign}sub.with.overflow"), lhs, rhs)?,
             BinOp::Mul => self.checked(&format!("llvm.{sign}mul.with.overflow"), lhs, rhs)?,
-            BinOp::Div => self.divide(lhs, rhs, signed)?,
+            BinOp::Div => unreachable!("integers divide with `idiv`, which isn't an operator"),
             BinOp::Eq => self.builder.build_int_compare(EQ, lhs, rhs, "")?,
             BinOp::Ne => self.builder.build_int_compare(NE, lhs, rhs, "")?,
             BinOp::Lt => self
@@ -1598,14 +1599,19 @@ mod tests {
 
     #[test]
     fn evaluates_arithmetic() {
-        assert_eq!(run("fn main() -> Int { return -1 + 2 * 3 - 10 / 4 }"), 3);
+        assert_eq!(
+            run("fn main() -> Int { return -1 + 2 * 3 - 10.idiv(4) }"),
+            3
+        );
         assert_eq!(run("fn main() -> Int { return (1 + 2) * -(3 - 5) }"), 6);
     }
 
     #[test]
     fn division_rounds_towards_zero() {
-        assert_eq!(run("fn main() -> Int { return -7 / 2 }"), -3);
-        assert_eq!(run("fn main() -> Int { return 7 / -2 }"), -3);
+        assert_eq!(run("fn main() -> Int { return (-7).idiv(2) }"), -3);
+        assert_eq!(run("fn main() -> Int { return 7.idiv(-2) }"), -3);
+        assert_eq!(run("fn main() -> Int { return (-7).idiv(-2) }"), 3);
+        assert_eq!(run("fn main() -> Int { return 7.idiv(2) }"), 3);
     }
 
     #[test]
@@ -1683,7 +1689,7 @@ mod tests {
         let src = "
             fn main() -> Int {
                 return 1
-                return 1 / 0
+                return 1.idiv(0)
             }
             ";
         assert_eq!(run(src), 1);
@@ -1719,7 +1725,7 @@ mod tests {
                     if n > 10 {
                         break
                     }
-                    if n / 2 * 2 == n {
+                    if n.idiv(2) * 2 == n {
                         continue
                     }
                     total = total + n
@@ -1892,7 +1898,7 @@ mod tests {
                     }
                     n = n + 1
                 }
-                return n / 100000
+                return n.idiv(100000)
             }
             ";
         assert_eq!(run(src), 100);
@@ -2511,6 +2517,39 @@ mod tests {
     }
 
     #[test]
+    fn generic_types_divide_integers_with_integer_divide() {
+        let src = "
+            group Pair<T> {
+                first: T
+                second: T
+            }
+
+            impl Pair {
+                static fn of(_ first: consuming Self.T, over second: consuming Self.T) -> Self {
+                    return Self { first: first, second: second }
+                }
+            }
+
+            impl Pair where Self.T == some IntegerDivide<Rhs = Self.T, Output = Self.T> {
+                fn ratio() -> Self.T {
+                    return self.first.idiv(self.second)
+                }
+            }
+
+            fn main() -> Int {
+                let byte: IntU8 = 200
+                let bytes = Pair.of(byte, over: 3)
+                let ints = Pair.of(-7, over: 2)
+                if bytes.ratio() == 66 {
+                    return ints.ratio()
+                }
+                return 0
+            }
+            ";
+        assert_eq!(run(src), -3);
+    }
+
+    #[test]
     fn generic_types_call_their_constrained_arguments_functions() {
         // `made` is whatever `T`'s `Output` is, which is only known once
         // `total` is made for a `T`.
@@ -2913,7 +2952,7 @@ mod tests {
         // they're evaluated, in an order that works.
         let src = "
             let a = b * 2
-            let b = 1 / 0
+            let b = 1.idiv(0)
             fn main() -> Int {
                 return 0
             }
@@ -3181,12 +3220,15 @@ mod tests {
 
     #[test]
     fn invalid_division_traps() {
-        assert!(traps("by_zero", &main_returning("1 / 0")));
+        assert!(traps("by_zero", &main_returning("1.idiv(0)")));
         assert!(traps(
             "min_by_minus_one",
-            &main_returning(&format!("{MIN} / -1"))
+            &main_returning(&format!("{MIN}.idiv(-1)"))
         ));
-        assert!(!traps("min_by_one", &main_returning(&format!("{MIN} / 1"))));
+        assert!(!traps(
+            "min_by_one",
+            &main_returning(&format!("{MIN}.idiv(1)"))
+        ));
     }
 
     /// Compiles `src` as the only module, `/main`, and runs it, then reads
@@ -4024,11 +4066,11 @@ mod tests {
                 let byte: IntU8 = 200
                 let small: IntS8 = -128
                 let huge: IntU64 = 18446744073709551615
-                let a = bit(byte / 3 == 66, at: 1)
+                let a = bit(byte.idiv(3) == 66, at: 1)
                 let b = bit(byte + 55 == 255, at: 2)
-                let c = bit(small / 2 == -64, at: 4)
+                let c = bit(small.idiv(2) == -64, at: 4)
                 let d = bit(-(small + 1) == 127, at: 8)
-                let e = bit(huge / 2 == 9223372036854775807, at: 16)
+                let e = bit(huge.idiv(2) == 9223372036854775807, at: 16)
                 let f = bit(huge != 0, at: 32)
                 return a + b + c + d + e + f
             }
@@ -4163,7 +4205,7 @@ mod tests {
                 require n > 0 else {
                     return 0
                 }
-                return n / 2
+                return n.idiv(2)
             }
 
             fn main() -> Int {
@@ -4533,6 +4575,12 @@ mod tests {
                 }
             }
 
+            impl Money with Divide {
+                fn divide(by rhs: Int) -> Self {
+                    return Money.of(cents: self.cents.idiv(rhs))
+                }
+            }
+
             impl Money with Compare {
                 fn compare(to rhs: Self) -> Comparison {
                     return self.cents.compare(to: rhs.cents)
@@ -4540,7 +4588,7 @@ mod tests {
             }
 
             fn main() -> Int {
-                let total = Money.of(cents: 30) + Money.of(cents: 12)
+                let total = (Money.of(cents: 30) + Money.of(cents: 54)) / 2
                 if total > Money.of(cents: 41) {
                     return total.cents
                 }
@@ -4792,7 +4840,7 @@ mod tests {
     fn destructuring_declares_constants() {
         let src = "
             fn split(_ n: Int) -> (tens: Int, ones: Int) {
-                return (tens: n / 10, ones: n - n / 10 * 10)
+                return (tens: n.idiv(10), ones: n - n.idiv(10) * 10)
             }
 
             fn main() -> Int {
@@ -6296,7 +6344,7 @@ mod tests {
                         if runs > 5 {
                             break rows
                         }
-                        if runs / 2 * 2 == runs {
+                        if runs.idiv(2) * 2 == runs {
                             continue rows
                         }
                     }
@@ -6702,7 +6750,7 @@ mod tests {
             let result = divider(10, by: 2)
 
             fn divide(_ value: Int, by divisor: Int) -> Int {
-                return value / divisor
+                return value.idiv(divisor)
             }
 
             fn main() -> Int {
@@ -6804,10 +6852,10 @@ mod tests {
             ("u8_add", "let x: IntU8 = 255\nlet y = x + 1"),
             ("u8_sub", "let x: IntU8 = 0\nlet y = x - 1"),
             ("u8_mul", "let x: IntU8 = 16\nlet y = x * 16"),
-            ("u8_div", "let x: IntU8 = 1\nlet y = x / 0"),
+            ("u8_div", "let x: IntU8 = 1\nlet y = x.idiv(0)"),
             ("s8_add", "let x: IntS8 = 127\nlet y = x + 1"),
             ("s8_neg", "let x: IntS8 = -128\nlet y = -x"),
-            ("s8_div", "let x: IntS8 = -128\nlet y = x / -1"),
+            ("s8_div", "let x: IntS8 = -128\nlet y = x.idiv(-1)"),
             (
                 "u64_add",
                 "let x: IntU64 = 18446744073709551615\nlet y = x + 1",

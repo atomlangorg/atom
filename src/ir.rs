@@ -150,12 +150,19 @@ pub enum PrimitiveFn {
     Exit,
     /// The function that a binary operator calls on two integers, `Bool`s or
     /// `ChoiceTag`s of the same type, such as `add` for `+`. Shifts are only
-    /// on unsigned integers, by an integer of any type.
+    /// on unsigned integers, by an integer of any type. It's never `/`, since
+    /// integers divide with `idiv`.
     Binary {
         op: BinOp,
         /// Whether the operands are signed integers, which decides when
-        /// arithmetic overflows, how it divides, and how integers are
-        /// ordered.
+        /// arithmetic overflows, and how integers are ordered.
+        signed: bool,
+    },
+    /// `idiv` on an integer type, which divides by another of the same type,
+    /// rounding towards zero.
+    IntDivide {
+        /// Whether they're signed integers, for which dividing the smallest
+        /// one by -1 overflows.
         signed: bool,
     },
     /// The function that an operator before a value calls on an integer or a
