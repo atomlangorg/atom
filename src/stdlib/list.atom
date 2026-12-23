@@ -40,8 +40,12 @@
 // be used. So do `remove` and `replace` when they give the same list.
 //
 // Elements are numbered from 0, so an element's index is from 0 to one less
-// than `count`. Functions given an index past that give `none` or `false`,
-// without changing anything, rather than stopping the program.
+// than `count`. Functions given an index past that give `none`, or `same`
+// along with the list, without changing anything, rather than stopping the
+// program. Where an index can't be past it, `assumeInserted`,
+// `assumeReplaced` and `assumeRemoved` give the changed list instead, so
+// changes can be chained, as in
+// `list.insert(1, at: 0).assumeInserted().remove(at: 2).assumeRemoved()`.
 group List<Element> {
     // Where its elements are.
     elements: MutablePointer<Element>
@@ -108,17 +112,9 @@ impl List {
 
     // Adds `element` to the end, giving the longer list, which keeps the
     // other elements as they were, like `insert`.
-    consuming fn append(_ element: consuming Self.Element) -> keeping Self {
-        // `count` is never past the end, so it's always `changed`, and either
-        // list is what `insert` keeps everything in.
-        match self.insert(element, at: self.count) {
-            .same.new((list: let list, inserting: _)) => {
-                return list
-            }
-            .changed.new(let list) => {
-                return list
-            }
-        }
+    consuming fn append(_ element: consuming Self.Element) -> Self {
+        // `count` is never past the end, so it's always `changed`.
+        return self.insert(element, at: self.count).assumeInserted()
     }
 
     // Adds `element` at `index`, moving the elements from there on along by
@@ -236,6 +232,23 @@ choice ListAfterInsert<Element> {
     changed: List<Element>
 }
 
+impl ListAfterInsert {
+    // The list with the element added, for when the index can't have been
+    // past its end, as in `list.insert(1, at: 0).assumeInserted()`. Stops
+    // the program with `exit` if it's `same`. It keeps what the list kept,
+    // so what was part of the list is part of it.
+    consuming fn assumeInserted() -> keeping List<Self.Element> {
+        match self {
+            .same.new(_) => {
+                exit()
+            }
+            .changed.new(let list) => {
+                return list
+            }
+        }
+    }
+}
+
 // What `List`'s `replace` gives: the same list, along with the element it
 // was replacing with, if the index was past its end, or the list with the
 // element replaced, along with the element it replaced.
@@ -244,10 +257,46 @@ choice ListAfterReplace<Element> {
     changed: (list: List<Element>, replaced: Element)
 }
 
+impl ListAfterReplace {
+    // The list with the element replaced, for when the index can't have
+    // been past its end, as in `list.replace(at: 0, with: 1).assumeReplaced()`.
+    // Stops the program with `exit` if it's `same`. The element it replaced
+    // isn't given, so, like `removeAll`, it doesn't free it if it isn't
+    // `Copy`, which needs `match` instead.
+    consuming fn assumeReplaced() -> List<Self.Element> {
+        match self {
+            .same.new(_) => {
+                exit()
+            }
+            .changed.new((list: let list, replaced: _)) => {
+                return list
+            }
+        }
+    }
+}
+
 // What `List`'s `remove` gives: the same list, if it had no element to
 // remove, or the list without the element, along with the element, which is
 // the caller's to use or free.
 choice ListAfterRemove<Element> {
     same: List<Element>
     changed: (list: List<Element>, removed: Element)
+}
+
+impl ListAfterRemove {
+    // The list without the element, for when the index can't have been past
+    // its end, as in `list.remove(at: 0).assumeRemoved()`. Stops the program
+    // with `exit` if it's `same`. The element isn't given, so, like
+    // `removeAll`, it doesn't free it if it isn't `Copy`, which needs `match`
+    // instead.
+    consuming fn assumeRemoved() -> List<Self.Element> {
+        match self {
+            .same.new(_) => {
+                exit()
+            }
+            .changed.new((list: let list, removed: _)) => {
+                return list
+            }
+        }
+    }
 }

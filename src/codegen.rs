@@ -5501,6 +5501,50 @@ mod tests {
     }
 
     #[test]
+    fn list_changes_assumed_to_happen_chain() {
+        let src = "
+            fn main() -> Int {
+                let digits = List<Int>.new().append(1).append(3).insert(2, at: 1).assumeInserted()
+                let changed = digits.replace(at: 0, with: 4).assumeReplaced().remove(at: 2).assumeRemoved()
+                let chained = changed.append(3).insert(5, at: 0).assumeInserted().remove(at: 3).assumeRemoved()
+                let total = number(from: chained)
+                chained.deallocate()
+                return total
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 542);
+    }
+
+    #[test]
+    fn list_changes_assumed_to_happen_exit_when_they_do_not() {
+        // Each index is past the end, so the list stays the same.
+        for (name, change) in [
+            ("assume_inserted", "insert(2, at: 2).assumeInserted()"),
+            (
+                "assume_replaced",
+                "replace(at: 1, with: 2).assumeReplaced()",
+            ),
+            ("assume_removed", "remove(at: 1).assumeRemoved()"),
+        ] {
+            let src = format!(
+                "
+                fn main() -> Int {{
+                    let list = List<Int>.new().append(1).{change}
+                    let count = list.count
+                    list.deallocate()
+                    return IntS.new(count).unwrap()
+                }}
+                "
+            );
+            assert_eq!(
+                run_executable(name, &src).code(),
+                Some(1),
+                "{name} should exit"
+            );
+        }
+    }
+
+    #[test]
     fn cloned_lists_have_elements_of_their_own() {
         let src = "
             fn main() -> Int {
@@ -5633,10 +5677,7 @@ mod tests {
                 var lists = List<List<Int>>.new().append(List<Int>.new().append(1).append(2))
                 let inner = lists.first().unwrap()
                 lists = lists.append(List<Int>.new())
-                require lists.insert(List<Int>.new(), at: 0) => .changed.new(let inserted) else {
-                    return 0
-                }
-                lists = inserted
+                lists = lists.insert(List<Int>.new(), at: 0).assumeInserted()
                 lists = lists.append(List<Int>.new()).append(List<Int>.new())
                 if lists.count == 5 {
                     return inner.first().unwrap() * 100 + number(from: inner)
@@ -5651,9 +5692,7 @@ mod tests {
     fn executables_use_lists() {
         let src = "
             fn main() -> Int {
-                require List<Int>.new().append(40).insert(2, at: 0) => .changed.new(let numbers) else {
-                    return 0
-                }
+                let numbers = List<Int>.new().append(40).insert(2, at: 0).assumeInserted()
                 let total = numbers.first().unwrap() + numbers.last().unwrap()
                 numbers.deallocate()
                 return total

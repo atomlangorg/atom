@@ -12953,6 +12953,57 @@ fn replacing_in_a_list_only_ends_its_parts_if_it_changes() {
 }
 
 #[test]
+fn list_changes_assumed_to_happen_only_keep_parts_if_the_change_does() {
+    let src = |body: &str| {
+        format!(
+            "
+            fn body() {{
+                var lists = List<List<Int>>.new().append(List<Int>.new().append(3))
+                let inner = lists.first().unwrap()
+                {body}
+            }}
+            "
+        )
+    };
+    // `assumeInserted` gives the list that `insert` keeps everything in,
+    // whether it's called on what `insert` gives or on a local holding it.
+    let body = "
+        lists = lists.insert(List<Int>.new(), at: 0).assumeInserted()
+        let first = inner.first()
+        let inserted = lists.insert(List<Int>.new(), at: 0)
+        let longer = inserted.assumeInserted()
+        let again = inner.first()
+        longer.deallocate()
+        let last = inner.first()
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        [
+            "cannot use `inner` because it's part of `longer`, which was consumed by \
+             `List<List<Int>>.deallocate`"
+        ]
+    );
+    // `assumeRemoved` and `assumeReplaced` give a list that gave an element
+    // away, which could have been anything that was part of it.
+    for (change, name) in [
+        ("remove(at: 0).assumeRemoved()", "remove"),
+        (
+            "replace(at: 0, with: List<Int>.new()).assumeReplaced()",
+            "replace",
+        ),
+    ] {
+        let body = format!("let changed = lists.{change}\nlet first = inner.first()");
+        assert_eq!(
+            messages_top(&src(&body)),
+            [format!(
+                "cannot use `inner` because it's part of `lists`, which was consumed by \
+                 `List<List<Int>>.{name}`"
+            )]
+        );
+    }
+}
+
+#[test]
 fn tuples_that_are_matched_only_borrow_what_they_are_built_from() {
     // Matching one is like matching each element on its own, so what's
     // bound from a borrowed value is borrowed too.
