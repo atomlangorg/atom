@@ -18,8 +18,11 @@
 //!
 //! The front end, which parses and checks a program, builds for any target,
 //! including WebAssembly. Compiling a checked program to machine code needs
-//! LLVM, so `codegen` is only built with the `llvm` feature.
+//! LLVM, so `codegen` is only built with the `llvm` feature, and the `atom`
+//! command, in `cli`, only with the `cli` feature.
 
+#[cfg(feature = "cli")]
+pub mod cli;
 #[cfg(feature = "llvm")]
 pub mod codegen;
 pub mod diagnostic;
