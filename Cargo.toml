@@ -3,8 +3,23 @@ name = "atom"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "atom"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# The command-line interface, which builds native executables.
+cli = ["llvm", "dep:clap"]
+# Code generation with LLVM. Without it, only the front end is built, which
+# parses and checks programs, so the library can be built for targets LLVM
+# can't run on, such as WebAssembly.
+llvm = ["dep:inkwell"]
+
 [dependencies]
 ariadne = "0.6.0"
 chumsky = { version = "0.13.0", features = ["pratt"] }
-inkwell = { version = "0.11.0", features = ["llvm23-1"] }
+clap = { version = "4.6.10", features = ["derive"], optional = true }
+inkwell = { version = "0.11.0", features = ["llvm23-1"], optional = true }
 logos = "0.16.1"
