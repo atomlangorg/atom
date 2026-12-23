@@ -673,7 +673,8 @@ impl<'a> Checker<'a> {
     /// Checks the condition of the statement starting with `keyword`, which
     /// is either a `Bool`, or a value and a pattern, which doesn't have to
     /// match every value it could be. The values the pattern binds are
-    /// declared in the current scope, as parts of what the value is part of.
+    /// declared in the current scope, with `let`s as parts of what the value
+    /// is part of, and `var`s taking what they bind out of it.
     /// Returns what it compiles to, or `None` if its pattern has an error or
     /// its value's type is unknown, along with whether it evaluates a
     /// `Never`.
@@ -753,7 +754,8 @@ impl<'a> Checker<'a> {
         let mut spaces = vec![];
         let mut returns = true;
         // Each arm starts with what was consumed before the `match`. Its
-        // pattern's bindings are parts of what the value is part of.
+        // pattern's `let`s are parts of what the value is part of, and its
+        // `var`s take what they bind out of it.
         let candidates = self.in_scope(0);
         let before = self.flow();
         let mut paths = vec![];

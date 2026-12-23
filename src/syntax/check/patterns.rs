@@ -38,10 +38,11 @@ pub(super) enum Ctor {
     Option(usize),
 }
 
-/// The names of the values that `pattern` binds, in order.
-pub(super) fn bindings(pattern: &Pattern) -> Vec<(&str, Span)> {
+/// The names of the values that `pattern` binds, in order, along with
+/// whether each is a `let` or a `var`.
+pub(super) fn bindings(pattern: &Pattern) -> Vec<(&str, Mutability, Span)> {
     match &pattern.kind {
-        PatternKind::Binding(name) => vec![(name, pattern.span)],
+        PatternKind::Binding { mutability, name } => vec![(name, *mutability, pattern.span)],
         PatternKind::Tuple(elements) => elements
             .iter()
             .flat_map(|element| bindings(&element.pattern))
@@ -77,9 +78,8 @@ impl<'a> Checker<'a> {
         };
         match &pattern.kind {
             PatternKind::Any => (Some(ir::Pattern::Any), Space::Any),
-            PatternKind::Binding(name) => {
-                let local =
-                    self.declare_local(name, pattern.span, Mutability::Let, Some(ty.clone()));
+            PatternKind::Binding { mutability, name } => {
+                let local = self.declare_local(name, pattern.span, *mutability, Some(ty.clone()));
                 (Some(ir::Pattern::Binding(local)), Space::Any)
             }
             PatternKind::Int { value, negative } => {
@@ -179,8 +179,8 @@ impl<'a> Checker<'a> {
     /// Declares the values that `pattern` binds, without types, for when it
     /// has an error, so their uses aren't reported as undeclared.
     pub(super) fn declare_bindings(&mut self, pattern: &'a Pattern) {
-        for (binding, span) in bindings(pattern) {
-            self.declare_local(binding, span, Mutability::Let, None);
+        for (binding, mutability, span) in bindings(pattern) {
+            self.declare_local(binding, span, mutability, None);
         }
     }
     /// Finds the option called `option` of `type_name`, which must be `ty`,

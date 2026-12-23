@@ -443,6 +443,15 @@ pub enum Mutability {
     Var,
 }
 
+impl fmt::Display for Mutability {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Let => write!(f, "let"),
+            Self::Var => write!(f, "var"),
+        }
+    }
+}
+
 /// A statement, along with where it's written. For one holding a block or a
 /// list of declarations, its span stops before them, at the part that says
 /// what it is, such as `fn f()`, `if x` or `group Point`, so that's what errors
@@ -590,9 +599,9 @@ pub enum StmtKind {
     /// possible value, and each must match something the ones before it
     /// don't.
     Match { value: Expr, arms: Vec<MatchArm> },
-    /// `(let a, let b) = value`: matches `value` against a tuple pattern,
-    /// declaring the values it binds as `let` constants. The pattern must
-    /// match every value it could be given.
+    /// `(let a, var b) = value`: matches `value` against a tuple pattern,
+    /// declaring the values it binds as `let` constants or `var` variables,
+    /// as it says. The pattern must match every value it could be given.
     Destructure { pattern: Pattern, value: Expr },
     /// `return` or `return value`
     Return(Option<Expr>),
@@ -791,8 +800,14 @@ pub struct Pattern {
 pub enum PatternKind {
     /// `_`: matches anything.
     Any,
-    /// `let name`: matches anything, giving it a name in the block.
-    Binding(String),
+    /// `let name` or `var name`: matches anything, giving it a name in the
+    /// block. A `var` can be given a new value, so it needs a value of its
+    /// own, rather than being part of what's matched, like a `var` declared
+    /// with `var name = value`.
+    Binding {
+        mutability: Mutability,
+        name: String,
+    },
     /// An integer, such as `0` or `-1`, which matches only itself.
     Int { value: u64, negative: bool },
     /// `true` or `false`.
@@ -818,7 +833,7 @@ impl fmt::Display for Pattern {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match &self.kind {
             PatternKind::Any => write!(f, "_"),
-            PatternKind::Binding(name) => write!(f, "let {name}"),
+            PatternKind::Binding { mutability, name } => write!(f, "{mutability} {name}"),
             PatternKind::Int { value, negative } => {
                 write!(f, "{}{value}", if *negative { "-" } else { "" })
             }
