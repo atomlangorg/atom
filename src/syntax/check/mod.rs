@@ -58,8 +58,8 @@ use std::{
 use super::{
     ast::{
         self as ast, Arg, BinOp, ChoiceOption, Condition, Expr, ExprKind, Field, FieldValue,
-        Function, Import, ImportPath, MatchArm, Mutability, Name, Pattern, PatternKind, Program,
-        Span, Stmt, StmtKind, TupleElement, TypeName, UnOp,
+        Function, Import, ImportPath, Keeps, MatchArm, Mutability, Name, Pattern, PatternKind,
+        Program, Span, Stmt, StmtKind, TupleElement, TypeName, UnOp,
     },
     parser::parse,
 };
@@ -73,6 +73,7 @@ mod functions;
 mod imports;
 mod instantiate;
 mod overloads;
+mod ownership;
 mod patterns;
 mod stmts;
 #[cfg(test)]
@@ -80,10 +81,14 @@ mod tests;
 mod traits;
 mod types;
 
-pub use errors::{CheckError, MemberKind};
+pub use errors::{Borrowed, CheckError, Consumption, MemberKind, Overlap};
 use exprs::{Member, Receiver, Typed, call, split};
 use overloads::OverloadCall;
-use patterns::Space;
+use ownership::{
+    Flow, Kept, Matched, Path, Place, Step, drop_before_breaks, field_path_base, is_whole,
+    taken_paths,
+};
+use patterns::{Space, bindings};
 use types::int_range;
 
 /// Why something that must exist would, since the program is only compiled
@@ -94,7 +99,7 @@ const NO_ERRORS: &str = "the program has no errors";
 const STDLIB_PACKAGE: &str = "stdlib";
 
 /// The source of each file of the standard library, by its path within it.
-const STDLIB_FILES: [(&str, &str); 25] = [
+const STDLIB_FILES: [(&str, &str); 29] = [
     ("operators", include_str!("../../stdlib/operators.atom")),
     ("bool", include_str!("../../stdlib/bool.atom")),
     ("int", include_str!("../../stdlib/int.atom")),
@@ -113,12 +118,22 @@ const STDLIB_FILES: [(&str, &str); 25] = [
     ("exit", include_str!("../../stdlib/exit.atom")),
     ("call", include_str!("../../stdlib/call.atom")),
     ("tuple", include_str!("../../stdlib/tuple.atom")),
+    ("copy", include_str!("../../stdlib/copy.atom")),
+    ("drop", include_str!("../../stdlib/drop.atom")),
     ("rawpointer", include_str!("../../stdlib/rawpointer.atom")),
+    (
+        "mutablerawpointer",
+        include_str!("../../stdlib/mutablerawpointer.atom"),
+    ),
     (
         "memorylayout",
         include_str!("../../stdlib/memorylayout.atom"),
     ),
     ("pointer", include_str!("../../stdlib/pointer.atom")),
+    (
+        "mutablepointer",
+        include_str!("../../stdlib/mutablepointer.atom"),
+    ),
     ("functions", include_str!("../../stdlib/functions.atom")),
     ("choices", include_str!("../../stdlib/choices.atom")),
     ("option", include_str!("../../stdlib/option.atom")),
@@ -263,6 +278,15 @@ struct Signature<'a> {
     /// functions. A method or static function is only a type's if the
     /// type's arguments meet them.
     constraints: Option<usize>,
+    /// Whether it's a `consuming fn`, which consumes the value it's called
+    /// on rather than borrowing it.
+    consuming: bool,
+    /// Whether it returns `borrowing`, so what it returns is part of the
+    /// value it's called on, which callers borrow like a field of it.
+    returns_borrowed: bool,
+    /// What holds everything it consumes, if it's a `consuming fn` that
+    /// returns `keeping`, or that `Checker::infer_keeping` finds keeps it.
+    keeps: Option<Keeps>,
 }
 
 /// A function, which a call or a function used as a value refers to.
@@ -285,6 +309,10 @@ struct ParamSignature<'a> {
     span: Span,
     /// `None` if the parameter's type is unknown.
     ty: Option<Type>,
+    /// Whether it consumes its argument rather than borrowing it, as a
+    /// `consuming` parameter does, and so does an element of a tuple that
+    /// arguments build.
+    consuming: bool,
 }
 
 impl<'a> ParamSignature<'a> {
@@ -295,6 +323,7 @@ impl<'a> ParamSignature<'a> {
             name: element.name.as_deref(),
             span: element.span,
             ty,
+            consuming: element.is_consuming,
         }
     }
 }
@@ -396,6 +425,13 @@ struct TypeInfo<'a> {
     /// functions are those of the type made from the generic type with its
     /// own parameters, with the arguments standing for them.
     instance: Option<(usize, Vec<Type>)>,
+    /// Whether it opts out of `Copy`, with `impl Name with ~Copy {}`, or
+    /// stands for a generic type's parameter or a constraint's alias, which
+    /// can be types that aren't `Copy`. A type made from a generic type opts
+    /// out if the generic type does, as `Template::not_copy` says, and a type
+    /// holding one that isn't `Copy` isn't either, as `Checker::is_copy`
+    /// says.
+    not_copy: bool,
 }
 
 /// What a type is made of.
@@ -461,6 +497,9 @@ struct Template<'a> {
     /// reported once. Other types made from it are made by putting their
     /// arguments in place of `stand_ins`, and share its functions.
     generic: Option<Type>,
+    /// Whether it opts out of `Copy`, so that no type made from it is
+    /// `Copy`.
+    not_copy: bool,
 }
 
 /// A trait, whose functions an `impl` with it must implement exactly.
@@ -683,6 +722,54 @@ struct FnContext<'a> {
     /// outermost. Functions nested in it have their own, so `break` and
     /// `continue` can't leave a function.
     loops: Vec<LoopContext<'a>>,
+    /// Whether it's a method that returns `borrowing`, so it returns part of
+    /// `self` rather than consuming what it returns.
+    returns_borrowed: bool,
+    /// Where the value being returned is written, while it's checked, if the
+    /// function returns `borrowing`. A group built there with `Self { ... }`
+    /// can be built from part of `self`, as `Checker::construct` says.
+    returning: Option<Span>,
+    /// Where the value being matched with patterns is written, while it's
+    /// checked. A tuple written there isn't built, as `Checker::matched`
+    /// says.
+    matching: Option<Span>,
+    /// The locals that are borrowed, so they can't be consumed, and why.
+    borrowed: HashMap<usize, Borrowed>,
+    /// The part that the field read being checked copies a `Copy` value out
+    /// of, which it holds itself, so it can be read even once what it's
+    /// part of has been consumed or given a new value.
+    copying_out: Option<usize>,
+    /// What the calls whose operands are being checked borrow, which can't
+    /// be consumed until those calls are made: locals that aren't parts of
+    /// others, and where in them.
+    lent: Vec<(usize, Path)>,
+    /// Where the local is written whose use the read of a field of it, or of
+    /// a field of one, being checked, checks instead, as only using that
+    /// part of it.
+    path_base: Option<Span>,
+    /// Where in `self` each `return` so far of a method that returns
+    /// `borrowing` gives part of it, if that's known, for
+    /// `Checker::places`.
+    returned: Vec<Option<Vec<Step>>>,
+    /// Which of its locals are consumed where the code being checked is.
+    flow: Flow,
+    /// The locals declared in each of its scopes around the code being
+    /// checked, from the outermost, which are dropped when their scope ends,
+    /// as `Checker::exit_scope` says.
+    drops: Vec<Vec<usize>>,
+    /// The index in `drops` of the scope that the statement being checked
+    /// is in, which holds the values it stashes.
+    statement_scope: usize,
+    /// The locals that the statements being checked have stashed values in,
+    /// as `Checker::stash` says, in the order they were stashed.
+    temps: Vec<usize>,
+    /// The local each value that's been stashed is in, by where the value
+    /// is written, which is what it's part of.
+    stashed: HashMap<Span, usize>,
+    /// Whether it's the `drop` of an `impl` of `Drop`, so its `self` isn't
+    /// dropped, which would run it again, but its fields are, as
+    /// `Checker::drop_local` says.
+    drops_self: bool,
 }
 
 /// A loop that the code being checked is inside.
@@ -693,6 +780,31 @@ struct LoopContext<'a> {
     label: Option<&'a str>,
     /// Whether a `break` leaves it, so the code after it can run.
     broken: bool,
+    /// How many locals its function had when it started, so the locals
+    /// before that are declared outside it.
+    first_local: usize,
+    /// For each local declared outside it, the first place its block uses
+    /// it before giving it a new value, along with its name, as long as it
+    /// wasn't consumed when the loop started. Its block runs again with
+    /// whatever was consumed by the end of the last run, so that's where a
+    /// local consumed in an earlier run is used.
+    exposed: HashMap<usize, (String, Span)>,
+    /// Like `exposed`, the first place its block only copies a `Copy` value
+    /// out of a part's own fields, which is only a use if the part itself
+    /// was consumed, rather than what it's part of.
+    copied: HashMap<usize, (String, Span)>,
+    /// Like `exposed`, each place its block uses part of a local declared
+    /// outside it that isn't part of another, with where in it, in the order
+    /// they're written, in case it takes part of the local out later.
+    used: Vec<(usize, Path, String, Span)>,
+    /// Which locals are consumed at the end of each run of its block, and at
+    /// each `continue`, which start it again.
+    repeats: Vec<Flow>,
+    /// Which locals are consumed at each `break` that leaves it.
+    breaks: Vec<Flow>,
+    /// How many scopes its function's `FnContext::drops` had when it
+    /// started, so the ones from there on are inside it.
+    scope_depth: usize,
 }
 
 /// What kind of function a body belongs to, which decides whether it has
@@ -855,9 +967,30 @@ struct Checker<'a> {
     /// The functions in `functions` that stand for a constraint's trait's
     /// methods, by their indexes.
     fn_stand_ins: HashMap<usize, FnStandIn<'a>>,
+    /// The method calls that were last checked as calling a method that
+    /// returns `borrowing`, by their files and where they're written, whose
+    /// values are part of what they're called on, like fields, with where
+    /// in that, which isn't known unless the method's body says, as
+    /// `places` does.
+    projections: HashMap<(usize, Span), Path>,
+    /// Where in `self` each method that returns `borrowing` returns part of
+    /// it, by its index in `functions`, where its body says so, since
+    /// every `return` gives what's at the same place in it.
+    places: HashMap<usize, Vec<Step>>,
+    /// The index of the field that each read of a field reads, in the order
+    /// its group or tuple declares them, by its file and where it's
+    /// written, for `place`.
+    fields_read: HashMap<(usize, Span), usize>,
+    /// The method calls that were last checked as calling a `consuming fn`
+    /// that returns `keeping` on a local or on what keeps one, by their
+    /// files and where they're written, with what they keep.
+    kept_calls: HashMap<(usize, Span), Kept>,
     /// For each of `functions`, what it compiles to, once its body has been
     /// checked, or `None` if it has an error.
     lowered_functions: Vec<Option<ir::Function>>,
+    /// The functions in `functions` that are the `drop` of an `impl` of
+    /// `Drop`, by their indexes.
+    drop_fns: HashSet<usize>,
     /// Whether a `Never` has been evaluated since `evaluating` started
     /// checking some expressions.
     evaluated_never: bool,
@@ -1031,6 +1164,29 @@ impl<'a> Checker<'a> {
             self.check_not_recursive(ty.id, &ty.name, span);
         }
 
+        // Whether a type is `Copy` is known before any `impl` is declared,
+        // since an `impl` with a trait can't give its aliases types that
+        // aren't `Copy` unless its own type isn't either. A type that
+        // implements `Drop` isn't either.
+        for file in 0..self.files.len() {
+            self.cx.file = file;
+            for stmt in self.files[file].program {
+                if let StmtKind::Impl {
+                    ty,
+                    with: Some(with),
+                    opts_out,
+                    constraints,
+                    ..
+                } = &stmt.kind
+                {
+                    match opts_out {
+                        true => self.opt_out(ty, with),
+                        false => self.drop_impl(ty, with, constraints),
+                    }
+                }
+            }
+        }
+
         // Functions, methods and values come after groups, since their types
         // can be groups.
         for file in 0..self.files.len() {
@@ -1063,12 +1219,16 @@ impl<'a> Checker<'a> {
                             },
                         ));
                     }
+                    // Opting out of a trait was done above, and is all it
+                    // does.
+                    StmtKind::Impl { opts_out: true, .. } => {}
                     StmtKind::Impl {
                         ty,
                         with,
                         constraints,
                         aliases,
                         functions,
+                        ..
                     } => {
                         // A generic type's `impl` is for the type made from
                         // it with its own parameters, whose functions every
@@ -1126,8 +1286,17 @@ impl<'a> Checker<'a> {
         for unchecked in std::mem::take(&mut self.unchecked_impls) {
             self.check_impl_constraints(unchecked);
         }
+        // Calls to them can be checked before their bodies are.
+        self.infer_keeping();
 
-        for (file, pending) in std::mem::take(&mut self.pending) {
+        // The bodies of methods that return `borrowing` say where in `self`
+        // what they return is, which their callers need, so they're checked
+        // first.
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.sort_by_key(|(_, pending)| {
+            !matches!(pending, Pending::Fn { index, .. } if self.functions[*index].returns_borrowed)
+        });
+        for (file, pending) in pending {
             self.cx.file = file;
             match pending {
                 Pending::Global(index) => {
@@ -1415,8 +1584,19 @@ impl<'a> Checker<'a> {
         local
     }
     /// Adds a local of type `ty` to the current function, without a name,
-    /// returning its index.
+    /// returning its index. It's dropped when the current scope ends, as
+    /// `Checker::exit_scope` says.
     fn add_local(&mut self, ty: Option<Type>) -> usize {
+        let local = self.push_local(ty);
+        let function = self.function();
+        if let Some(scope) = function.drops.last_mut() {
+            scope.push(local);
+        }
+        local
+    }
+    /// Adds a local of type `ty` to the current function like `add_local`,
+    /// but in no scope, so it's never dropped when one ends.
+    fn push_local(&mut self, ty: Option<Type>) -> usize {
         let locals = &mut self
             .cx
             .current_fn

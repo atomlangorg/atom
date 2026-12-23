@@ -21,7 +21,9 @@
 // `fn add(a: Int, b: Int) -> Int`, or `Fn<(_: Int), Int>` for
 // `fn negate(_ value: Int) -> Int`. A function called by name is called
 // directly, and as a value it uses `Call`, so `adder(a: 3, b: 5)`, where
-// `adder` is `add`, is `adder.call(input: (a: 3, b: 5))`.
+// `adder` is `add`, is `adder.call(input: (a: 3, b: 5))`. Only a function
+// whose parameters are `Copy` can be used as a value, since `call` borrows
+// its `Input`, which the function could consume.
 group Fn<Input, Output> where Input == some Tuple {
     // Where the function's code is.
     pointer: RawPointer

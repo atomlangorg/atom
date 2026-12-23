@@ -48,7 +48,8 @@ impl<'a> Checker<'a> {
         self.templates[template].constraints = constraints;
     }
     /// Checks that the arguments of `unchecked` meet its generic type's
-    /// constraints, reporting the first they don't. Returns whether they do.
+    /// constraints, reporting the first they don't. Returns whether they
+    /// meet them.
     pub(super) fn check_instance(&mut self, unchecked: UncheckedInstance) -> bool {
         let UncheckedInstance {
             file,
@@ -178,9 +179,12 @@ impl<'a> Checker<'a> {
                 let name = declared.name.as_str();
                 let alias = match given.remove(name) {
                     Some(ty) => ConstraintAlias::Given(ty),
+                    // The implementation can give it a type that isn't
+                    // `Copy`, so it's only `Copy` if it's constrained to be.
                     None => {
                         let shown = format!("{param}.{name}");
                         let id = self.add_type(shown.clone(), file, TypeKind::Group(vec![]));
+                        self.types[id].not_copy = true;
                         ConstraintAlias::Any(Type {
                             id,
                             name: shown,
@@ -378,6 +382,9 @@ impl<'a> Checker<'a> {
                 returns,
                 template: Some(template),
                 constraints: Some(index),
+                consuming: declared.is_consuming,
+                returns_borrowed: declared.returns_borrowed,
+                keeps: declared.keeps(),
             });
             self.lowered_functions.push(None);
             let function = self.functions.len() - 1;

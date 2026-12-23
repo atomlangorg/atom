@@ -101,6 +101,18 @@ fn unit_type(span: Span) -> TypeName {
     })
 }
 
+/// What's wrong with `element`'s modifier, where it can only be `consuming`
+/// if `consuming`, and `keeping` if `keeping`, if anything.
+fn modifier_error(element: &TupleElement, consuming: bool, keeping: bool) -> Option<&'static str> {
+    if element.is_consuming && !consuming {
+        return Some("only a function's parameters can be `consuming`");
+    }
+    if element.is_keeping && !keeping {
+        return Some("only an element of the tuple a function returns can be `keeping`");
+    }
+    None
+}
+
 /// A line in an `impl` or `trait`, which are collected into its aliases and
 /// functions.
 enum Member {
@@ -138,6 +150,31 @@ impl Place {
             Self::Stmt if function.is_static => {
                 Some("only an `impl` or `trait` can have a `static fn`")
             }
+            Self::Stmt if function.is_consuming => {
+                Some("only an `impl` or `trait` can have a `consuming fn`")
+            }
+            _ if function.is_static && function.is_consuming => {
+                Some("a `static fn` can't be `consuming`, since it has no `self` to consume")
+            }
+            // What it returns is borrowed from `self`, which callers keep
+            // borrowing from what they called it on.
+            Self::Stmt if function.returns_borrowed => Some(
+                "only a method can return `borrowing`, since what it returns is borrowed from `self`",
+            ),
+            _ if function.is_static && function.returns_borrowed => Some(
+                "a `static fn` can't return `borrowing`, since it has no `self` to borrow from",
+            ),
+            _ if function.is_consuming && function.returns_borrowed => Some(
+                "a `consuming fn` can't return `borrowing`, since it consumes `self` rather than borrowing it",
+            ),
+            // What it returns holds what it consumes, and only a `consuming
+            // fn` consumes `self`.
+            _ if function.keeps().is_some() && !function.is_consuming => Some(
+                "only a `consuming fn` can return `keeping`, since what it returns holds what it consumes",
+            ),
+            _ if function.keeps_more_than_once() => Some(
+                "a return type can only be `keeping` once, since that holds everything the function consumed",
+            ),
             Self::Trait if is_primitive => Some("a `trait` can't have a `primitive fn`"),
             Self::Trait => None,
             _ if is_primitive && function.body.is_some() => {
@@ -354,25 +391,51 @@ where
     // value: a label, then optionally a name, then its type, where `_` is
     // neither. With only a label, as in `x: Int`, it's also the name, so
     // `_: Int` has neither.
+    //
+    // Only a function's parameter can be `consuming`, which is written before
+    // its type, as in `_ list: consuming List<Int>`, so it takes its argument
+    // rather than borrowing it. Only an element of the tuple a function
+    // returns can be `keeping`, written the same way.
     let label_or_blank = ident.map(Some).or(just(Token::Underscore).to(None));
-    let element = label_or_blank
+    let modifier = just(Token::Consuming).or(just(Token::Keeping));
+    let any_element = label_or_blank
         .clone()
         .then(label_or_blank.or_not())
         .then_ignore(just(Token::Colon))
+        .then(modifier.or_not())
         .then(type_name.clone())
-        .try_map(|((label, name), ty), span| match (label, name) {
-            (None, Some(None)) => Err(Rich::custom(
-                span,
-                "`_ _` is written `_`, since neither has a name",
-            )),
-            (label, name) => Ok(TupleElement {
-                name: name.unwrap_or_else(|| label.clone()),
-                label,
-                ty,
-                span: Span::from(span),
-            }),
-        })
+        .try_map(
+            |(((label, name), modifier), ty), span| match (label, name) {
+                (None, Some(None)) => Err(Rich::custom(
+                    span,
+                    "`_ _` is written `_`, since neither has a name",
+                )),
+                (label, name) => Ok(TupleElement {
+                    name: name.unwrap_or_else(|| label.clone()),
+                    label,
+                    ty,
+                    is_consuming: modifier == Some(Token::Consuming),
+                    is_keeping: modifier == Some(Token::Keeping),
+                    span: Span::from(span),
+                }),
+            },
+        )
         .boxed();
+    // Each place an element can be allows only some modifiers.
+    let allowing = |consuming: bool, keeping: bool| {
+        any_element
+            .clone()
+            .validate(move |element, e, emitter| {
+                if let Some(message) = modifier_error(&element, consuming, keeping) {
+                    emitter.emit(Rich::custom(e.span(), message));
+                }
+                element
+            })
+            .boxed()
+    };
+    let param = allowing(true, false);
+    let returned_element = allowing(false, true);
+    let element = allowing(false, false);
     let self_param = just(Token::SelfType)
         .ignore_then(just(Token::Dot))
         .ignore_then(ident)
@@ -808,17 +871,24 @@ where
         });
 
     // Written like a tuple type, as in `(to value: Int)`.
-    let params = comma_list(element, Token::LParen, Token::RParen);
+    let params = comma_list(param, Token::LParen, Token::RParen);
 
     // `fn name(params) -> Type`, or `fn name(params)`, which returns `Unit`.
+    // A return type can be `borrowing` or `keeping`, written before it, as in
+    // `-> borrowing Option<Int>`, and an element of a tuple it returns can be
+    // `keeping` instead, as in `-> (list: keeping Self, inserted: Bool)`.
+    let returned_tuple = comma_list(returned_element, Token::LParen, Token::RParen);
+    let returns = just(Token::Arrow)
+        .ignore_then(just(Token::Borrowing).or(just(Token::Keeping)).or_not())
+        .then(returned_tuple.map(TypeName::Tuple).or(type_name.clone()));
     let signature = just(Token::Fn)
         .ignore_then(ident)
         .then(params)
-        .then(just(Token::Arrow).ignore_then(type_name.clone()).or_not())
-        .map_with(|((name, params), ret), e| {
+        .then(returns.or_not())
+        .map_with(|((name, params), returns), e| {
             let span = Span::from(e.span());
-            let ret = ret.unwrap_or_else(|| unit_type(span));
-            (name, params, ret, span)
+            let (modifier, ret) = returns.unwrap_or_else(|| (None, unit_type(span)));
+            (name, params, ret, modifier, span)
         })
         .boxed();
 
@@ -911,9 +981,9 @@ where
                 span,
             });
 
-        // `fn name(params) -> Type { ... }`, which can be a `static fn` in an
-        // `impl` or `trait`, or a `primitive fn`, which has no body. In a
-        // `trait`, its body is optional.
+        // `fn name(params) -> Type { ... }`, which can be a `static fn` or a
+        // `consuming fn` in an `impl` or `trait`, or a `primitive fn`, which
+        // has no body. In a `trait`, its body is optional.
         // It has a body only if one starts, so a body with an error isn't
         // left out instead.
         let body = block
@@ -922,22 +992,25 @@ where
             .or(just(Token::LBrace).not().to(None));
         let any_function = just(Token::Static)
             .or_not()
+            .then(just(Token::Consuming).or_not())
             .then(just(Token::Primitive).or_not())
             .then(signature.clone())
             .then(body)
-            .map(
-                |(((is_static, primitive), (name, params, ret, span)), body)| {
-                    let function = Function {
-                        is_static: is_static.is_some(),
-                        name,
-                        params,
-                        ret,
-                        body,
-                        span,
-                    };
-                    (function, primitive.is_some())
-                },
-            )
+            .map(|((((is_static, consuming), primitive), signature), body)| {
+                let (name, params, ret, modifier, span) = signature;
+                let function = Function {
+                    is_static: is_static.is_some(),
+                    is_consuming: consuming.is_some(),
+                    name,
+                    params,
+                    ret,
+                    returns_borrowed: modifier == Some(Token::Borrowing),
+                    returns_kept: modifier == Some(Token::Keeping),
+                    body,
+                    span,
+                };
+                (function, primitive.is_some())
+            })
             .boxed();
         let function_in = move |place: Place| {
             any_function
@@ -1085,23 +1158,42 @@ where
         .or(function_in(Place::Impl).map(Member::Function));
     // `with` is only special here, so it can still be a label. Only a named
     // type can have an `impl`, and only a trait can follow
-    // `with`.
+    // `with`. `with ~Trait` opts the type out of the trait, which is all it
+    // does, so it has nothing else.
     let impl_ = just(Token::Impl)
         .ignore_then(type_path.clone().labelled("type"))
         .then(
             just(Token::Ident("with"))
-                .ignore_then(type_path.clone().labelled("trait"))
+                .ignore_then(just(Token::Tilde).or_not())
+                .then(type_path.clone().labelled("trait"))
                 .or_not(),
         )
         .then(where_.clone())
         .map_with(|head, e| (head, Span::from(e.span())))
         .then(braced_lines(impl_member))
-        .map(|((((ty, with), constraints), span), members)| {
+        .validate(|((((ty, with), constraints), span), members), e, emitter| {
+            let (opts_out, with) = match with {
+                Some((tilde, with)) => (tilde.is_some(), Some(with)),
+                None => (false, None),
+            };
+            if opts_out && !constraints.is_empty() {
+                emitter.emit(Rich::custom(
+                    e.span(),
+                    "an `impl` that opts out of a trait can't have a `where`",
+                ));
+            }
+            if opts_out && !members.is_empty() {
+                emitter.emit(Rich::custom(
+                    e.span(),
+                    "an `impl` that opts out of a trait can't have aliases or functions",
+                ));
+            }
             let (aliases, functions) = split(members);
             Stmt {
                 kind: StmtKind::Impl {
                     ty,
                     with,
+                    opts_out,
                     constraints,
                     aliases,
                     functions,
@@ -1178,6 +1270,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::syntax::ast::Keeps;
 
     /// Parses `src` with every span empty, like the ASTs these tests expect,
     /// so that they're compared by what they say rather than where it's
@@ -1678,6 +1771,8 @@ mod tests {
             label: label.map(str::to_string),
             name: name.map(str::to_string),
             ty,
+            is_consuming: false,
+            is_keeping: false,
             span: Span::default(),
         };
         assert_eq!(
@@ -1759,6 +1854,8 @@ mod tests {
                             label: Some("x".to_string()),
                             name: Some("x".to_string()),
                             ty: TypeName::new("Int"),
+                            is_consuming: false,
+                            is_keeping: false,
                             span: Span::default(),
                         }])],
                     ),
@@ -2964,6 +3061,8 @@ mod tests {
             label: label.map(str::to_string),
             name: name.map(str::to_string),
             ty: TypeName::new(ty),
+            is_consuming: false,
+            is_keeping: false,
             span: Span::default(),
         }
     }
@@ -2995,9 +3094,12 @@ mod tests {
             ),
             Ok(vec![stmt_node(StmtKind::Fn(Function {
                 is_static: false,
+                is_consuming: false,
                 name: "addFive".to_string(),
                 params: vec![param(Some("to"), Some("value"), "Int")],
                 ret: TypeName::new("Int"),
+                returns_borrowed: false,
+                returns_kept: false,
                 body: Some(vec![stmt_node(StmtKind::Return(Some(expr_node(
                     ExprKind::Binary(var("value"), BinOp::Add, int(5),)
                 ))))]),
@@ -3012,6 +3114,7 @@ mod tests {
             parse_body("fn f(a: Int, to b: Bool, _ c: Int, _: Int, at _: Int) {}"),
             Ok(vec![stmt_node(StmtKind::Fn(Function {
                 is_static: false,
+                is_consuming: false,
                 name: "f".to_string(),
                 params: vec![
                     // A single name is both the label and the parameter name.
@@ -3023,6 +3126,8 @@ mod tests {
                     param(Some("at"), None, "Int"),
                 ],
                 ret: TypeName::new("Unit"),
+                returns_borrowed: false,
+                returns_kept: false,
                 body: Some(vec![]),
                 span: Span::default(),
             }))])
@@ -3047,9 +3152,12 @@ mod tests {
             ),
             Ok(vec![stmt_node(StmtKind::Fn(Function {
                 is_static: false,
+                is_consuming: false,
                 name: "reset".to_string(),
                 params: vec![],
                 ret: TypeName::new("Unit"),
+                returns_borrowed: false,
+                returns_kept: false,
                 body: Some(vec![
                     assign("count", expr_node(ExprKind::Int(0))),
                     stmt_node(StmtKind::Return(None))
@@ -3333,9 +3441,12 @@ mod tests {
             ),
             Ok(vec![stmt_node(StmtKind::Fn(Function {
                 is_static: false,
+                is_consuming: false,
                 name: "f".to_string(),
                 params: vec![],
                 ret: TypeName::new("Unit"),
+                returns_borrowed: false,
+                returns_kept: false,
                 body: Some(vec![group_("Inner", vec![])]),
                 span: Span::default(),
             }))])
@@ -3438,12 +3549,16 @@ mod tests {
                                 label: Some("width".to_string()),
                                 name: Some("width".to_string()),
                                 ty: TypeName::new("Int"),
+                                is_consuming: false,
+                                is_keeping: false,
                                 span: Span::default(),
                             },
                             TupleElement {
                                 label: Some("height".to_string()),
                                 name: Some("height".to_string()),
                                 ty: TypeName::new("Int"),
+                                is_consuming: false,
+                                is_keeping: false,
                                 span: Span::default(),
                             },
                         ]),
@@ -3511,12 +3626,16 @@ mod tests {
                                 label: Some("first".to_string()),
                                 name: Some("first".to_string()),
                                 ty: TypeName::new("Int"),
+                                is_consuming: false,
+                                is_keeping: false,
                                 span: Span::default(),
                             },
                             TupleElement {
                                 label: Some("second".to_string()),
                                 name: Some("second".to_string()),
                                 ty: TypeName::new("Int"),
+                                is_consuming: false,
+                                is_keeping: false,
                                 span: Span::default(),
                             },
                         ]),
@@ -3538,9 +3657,12 @@ mod tests {
             ),
             Ok(vec![stmt_node(StmtKind::Fn(Function {
                 is_static: false,
+                is_consuming: false,
                 name: "f".to_string(),
                 params: vec![],
                 ret: TypeName::new("Unit"),
+                returns_borrowed: false,
+                returns_kept: false,
                 body: Some(vec![choice_("Inner", vec![])]),
                 span: Span::default(),
             }))])
@@ -3790,9 +3912,12 @@ mod tests {
                 ),
                 stmt_node(StmtKind::Fn(Function {
                     is_static: false,
+                    is_consuming: false,
                     name: "f".to_string(),
                     params: vec![],
                     ret: TypeName::new("Unit"),
+                    returns_borrowed: false,
+                    returns_kept: false,
                     body: Some(vec![]),
                     span: Span::default(),
                 })),
@@ -3890,17 +4015,23 @@ mod tests {
             Ok(vec![
                 stmt_node(StmtKind::Fn(Function {
                     is_static: false,
+                    is_consuming: false,
                     name: "exit".to_string(),
                     params: vec![],
                     ret: TypeName::new("Never"),
+                    returns_borrowed: false,
+                    returns_kept: false,
                     body: None,
                     span: Span::default(),
                 })),
                 stmt_node(StmtKind::Fn(Function {
                     is_static: false,
+                    is_consuming: false,
                     name: "wait".to_string(),
                     params: vec![param(Some("for"), Some("seconds"), "Int")],
                     ret: TypeName::new("Unit"),
+                    returns_borrowed: false,
+                    returns_kept: false,
                     body: None,
                     span: Span::default(),
                 })),
@@ -4540,14 +4671,18 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("User"),
                     with: None,
+                    opts_out: false,
                     constraints: vec![],
                     aliases: vec![],
                     functions: vec![
                         Function {
                             is_static: false,
+                            is_consuming: false,
                             name: "score".to_string(),
                             params: vec![],
                             ret: TypeName::new("Int"),
+                            returns_borrowed: false,
+                            returns_kept: false,
                             body: Some(vec![stmt_node(StmtKind::Return(Some(method_call(
                                 expr_node(ExprKind::SelfValue),
                                 "base",
@@ -4557,17 +4692,23 @@ mod tests {
                         },
                         Function {
                             is_static: false,
+                            is_consuming: false,
                             name: "rename".to_string(),
                             params: vec![param(Some("to"), Some("name"), "Int")],
                             ret: TypeName::new("Unit"),
+                            returns_borrowed: false,
+                            returns_kept: false,
                             body: Some(vec![]),
                             span: Span::default(),
                         },
                         Function {
                             is_static: true,
+                            is_consuming: false,
                             name: "make".to_string(),
                             params: vec![],
                             ret: TypeName::new("User"),
+                            returns_borrowed: false,
+                            returns_kept: false,
                             body: Some(vec![stmt_node(StmtKind::Return(Some(method_call(
                                 *var("User"),
                                 "make",
@@ -4580,6 +4721,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: qualified("user", "User"),
                     with: None,
+                    opts_out: false,
                     constraints: vec![],
                     aliases: vec![],
                     functions: vec![],
@@ -4735,25 +4877,34 @@ mod tests {
                     functions: vec![
                         Function {
                             is_static: false,
+                            is_consuming: false,
                             name: "and".to_string(),
                             params: vec![param(None, Some("rhs"), "Self")],
                             ret: TypeName::new("Bool"),
+                            returns_borrowed: false,
+                            returns_kept: false,
                             body: None,
                             span: Span::default()
                         },
                         Function {
                             is_static: true,
+                            is_consuming: false,
                             name: "zero".to_string(),
                             params: vec![],
                             ret: TypeName::new("Self"),
+                            returns_borrowed: false,
+                            returns_kept: false,
                             body: None,
                             span: Span::default()
                         },
                         Function {
                             is_static: false,
+                            is_consuming: false,
                             name: "reset".to_string(),
                             params: vec![param(Some("to"), Some("value"), "Int")],
                             ret: TypeName::new("Unit"),
+                            returns_borrowed: false,
+                            returns_kept: false,
                             body: None,
                             span: Span::default()
                         },
@@ -4777,6 +4928,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Custom"),
                     with: Some(Name::new("And")),
+                    opts_out: false,
                     constraints: vec![],
                     aliases: vec![],
                     functions: vec![],
@@ -4784,6 +4936,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Int"),
                     with: Some(qualified("logic", "And")),
+                    opts_out: false,
                     constraints: vec![],
                     aliases: vec![],
                     functions: vec![],
@@ -4816,6 +4969,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Pair"),
                     with: Some(Name::new("Equal")),
+                    opts_out: false,
                     constraints: vec![
                         constraint(param("A"), Name::new("Equal"), vec![rhs]),
                         constraint(param("B"), qualified("other", "Compare"), vec![]),
@@ -4826,6 +4980,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Pair"),
                     with: None,
+                    opts_out: false,
                     constraints: vec![constraint(param("A"), Name::new("Add"), vec![])],
                     aliases: vec![],
                     functions: vec![],
@@ -4847,6 +5002,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Pair"),
                     with: None,
+                    opts_out: false,
                     constraints: vec![
                         equal(param("A"), TypeName::new("Unit")),
                         equal(
@@ -4863,6 +5019,7 @@ mod tests {
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Pair"),
                     with: None,
+                    opts_out: false,
                     constraints: vec![
                         equal(param("A"), TypeName::new("Int")),
                         constraint(param("B"), Name::new("Equal"), vec![]),
@@ -5038,18 +5195,24 @@ mod tests {
             Ok(vec![stmt_node(StmtKind::Impl {
                 ty: Name::new("Bool"),
                 with: Some(Name::new("And")),
+                opts_out: false,
                 constraints: vec![],
                 aliases: vec![],
                 functions: vec![Function {
                     is_static: false,
+                    is_consuming: false,
                     name: "and".to_string(),
                     params: vec![TupleElement {
                         label: None,
                         name: Some("rhs".to_string()),
                         ty: TypeName::new("Self"),
+                        is_consuming: false,
+                        is_keeping: false,
                         span: Span::default()
                     }],
                     ret: TypeName::new("Bool"),
+                    returns_borrowed: false,
+                    returns_kept: false,
                     body: None,
                     span: Span::default(),
                 }],
@@ -5094,9 +5257,275 @@ mod tests {
                 "trait T {\nalias A = Int\n}",
                 "a `trait`'s alias has no type, since each `impl` gives one",
             ),
+            (
+                "consuming fn f() {}",
+                "only an `impl` or `trait` can have a `consuming fn`",
+            ),
+            (
+                "impl Int {\nstatic consuming fn f() {}\n}",
+                "a `static fn` can't be `consuming`, since it has no `self` to consume",
+            ),
+            (
+                "trait T {\nstatic consuming fn f()\n}",
+                "a `static fn` can't be `consuming`, since it has no `self` to consume",
+            ),
+            (
+                "let pair: (x: consuming Int) = (x: 1)",
+                "only a function's parameters can be `consuming`",
+            ),
+            (
+                "fn f() -> borrowing Int {}",
+                "only a method can return `borrowing`, since what it returns is borrowed from \
+                 `self`",
+            ),
+            (
+                "impl Int {\nstatic fn f() -> borrowing Int {}\n}",
+                "a `static fn` can't return `borrowing`, since it has no `self` to borrow from",
+            ),
+            (
+                "trait T {\nconsuming fn f() -> borrowing Int\n}",
+                "a `consuming fn` can't return `borrowing`, since it consumes `self` rather than \
+                 borrowing it",
+            ),
+            (
+                "impl Int {\nfn f() -> keeping Int {}\n}",
+                "only a `consuming fn` can return `keeping`, since what it returns holds what it \
+                 consumes",
+            ),
+            (
+                "fn f() -> (a: keeping Int) {}",
+                "only a `consuming fn` can return `keeping`, since what it returns holds what it \
+                 consumes",
+            ),
+            (
+                "impl Int {\nconsuming fn f() -> (a: keeping Int, b: keeping Int) {}\n}",
+                "a return type can only be `keeping` once, since that holds everything the \
+                 function consumed",
+            ),
+            (
+                "impl Int {\nconsuming fn f() -> keeping (a: keeping Int) {}\n}",
+                "a return type can only be `keeping` once, since that holds everything the \
+                 function consumed",
+            ),
+            (
+                "impl Int {\nconsuming fn f(a: keeping Int) {}\n}",
+                "only an element of the tuple a function returns can be `keeping`",
+            ),
+            (
+                "impl Int {\nconsuming fn f() -> (a: (b: keeping Int)) {}\n}",
+                "only an element of the tuple a function returns can be `keeping`",
+            ),
+            (
+                "impl Int {\nconsuming fn f() -> (a: consuming Int) {}\n}",
+                "only a function's parameters can be `consuming`",
+            ),
+            (
+                "let pair: (x: keeping Int) = (x: 1)",
+                "only an element of the tuple a function returns can be `keeping`",
+            ),
         ] {
             let errs = parse(src).unwrap_err();
             assert_eq!(errs[0].to_string(), message, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn parses_consuming_fns_and_params() {
+        assert_eq!(
+            parse(
+                "
+                impl List {
+                    consuming fn append(_ element: consuming Self.Element) -> Self {}
+                    consuming primitive fn free()
+                }
+                fn keep(list: consuming List) {}
+                "
+            ),
+            Ok(vec![
+                stmt_node(StmtKind::Impl {
+                    ty: Name::new("List"),
+                    with: None,
+                    opts_out: false,
+                    constraints: vec![],
+                    aliases: vec![],
+                    functions: vec![
+                        Function {
+                            is_static: false,
+                            is_consuming: true,
+                            name: "append".to_string(),
+                            params: vec![TupleElement {
+                                is_consuming: true,
+                                is_keeping: false,
+                                ty: TypeName::SelfParam("Element".to_string(), Span::default()),
+                                ..param(None, Some("element"), "Unit")
+                            }],
+                            ret: TypeName::new("Self"),
+                            returns_borrowed: false,
+                            returns_kept: false,
+                            body: Some(vec![]),
+                            span: Span::default(),
+                        },
+                        Function {
+                            is_static: false,
+                            is_consuming: true,
+                            name: "free".to_string(),
+                            params: vec![],
+                            ret: TypeName::new("Unit"),
+                            returns_borrowed: false,
+                            returns_kept: false,
+                            body: None,
+                            span: Span::default(),
+                        },
+                    ],
+                }),
+                stmt_node(StmtKind::Fn(Function {
+                    is_static: false,
+                    is_consuming: false,
+                    name: "keep".to_string(),
+                    params: vec![TupleElement {
+                        is_consuming: true,
+                        is_keeping: false,
+                        ..param(Some("list"), Some("list"), "List")
+                    }],
+                    ret: TypeName::new("Unit"),
+                    returns_borrowed: false,
+                    returns_kept: false,
+                    body: Some(vec![]),
+                    span: Span::default(),
+                })),
+            ])
+        );
+        // `consuming` only comes before `fn` and a parameter's type.
+        for src in [
+            "impl Int {\nfn consuming() {}\n}",
+            "impl Int {\nconsuming consuming fn f() {}\n}",
+            "impl Int {\nprimitive consuming fn f()\n}",
+            "fn f(consuming x: Int) {}",
+            "let consuming = 1",
+        ] {
+            assert!(parse(src).is_err(), "{src:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn parses_keeping_return_types() {
+        let program = parse(
+            "
+            impl List {
+                consuming fn append() -> keeping Self {}
+                consuming fn insert() -> (list: keeping Self, inserted: Bool) {}
+            }
+            ",
+        );
+        let Ok(program) = program else {
+            panic!("should parse: {program:?}");
+        };
+        let StmtKind::Impl { functions, .. } = &program[0].kind else {
+            panic!("expected an impl");
+        };
+        assert!(functions[0].returns_kept);
+        assert_eq!(functions[0].keeps(), Some(Keeps::Whole));
+        assert!(!functions[1].returns_kept);
+        assert_eq!(functions[1].keeps(), Some(Keeps::Element(0)));
+        assert_eq!(
+            functions[1].ret.to_string(),
+            "(list: keeping Self, inserted: Bool)"
+        );
+        // `keeping` only comes before a return type or one of its elements.
+        for src in [
+            "impl Int {\nkeeping fn f() -> Int {}\n}",
+            "impl Int {\nconsuming fn f() keeping -> Int {}\n}",
+            "let keeping = 1",
+        ] {
+            assert!(parse(src).is_err(), "{src:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn parses_borrowing_return_types() {
+        assert_eq!(
+            parse(
+                "
+                impl List {
+                    fn first() -> borrowing Self.Element {}
+                }
+                "
+            ),
+            Ok(vec![stmt_node(StmtKind::Impl {
+                ty: Name::new("List"),
+                with: None,
+                opts_out: false,
+                constraints: vec![],
+                aliases: vec![],
+                functions: vec![Function {
+                    is_static: false,
+                    is_consuming: false,
+                    name: "first".to_string(),
+                    params: vec![],
+                    ret: TypeName::SelfParam("Element".to_string(), Span::default()),
+                    returns_borrowed: true,
+                    returns_kept: false,
+                    body: Some(vec![]),
+                    span: Span::default(),
+                }],
+            })])
+        );
+        // `borrowing` only comes before a return type.
+        for src in [
+            "impl Int {\nborrowing fn f() -> Int {}\n}",
+            "impl Int {\nfn f(x: borrowing Int) {}\n}",
+            "impl Int {\nfn f() borrowing -> Int {}\n}",
+            "impl Int {\nfn f() -> borrowing {}\n}",
+            "let borrowing = 1",
+        ] {
+            assert!(parse(src).is_err(), "{src:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn parses_opting_out_of_traits() {
+        assert_eq!(
+            parse("impl List with ~Copy {}\nimpl List with Copy {}"),
+            Ok(vec![
+                stmt_node(StmtKind::Impl {
+                    ty: Name::new("List"),
+                    with: Some(Name::new("Copy")),
+                    opts_out: true,
+                    constraints: vec![],
+                    aliases: vec![],
+                    functions: vec![],
+                }),
+                stmt_node(StmtKind::Impl {
+                    ty: Name::new("List"),
+                    with: Some(Name::new("Copy")),
+                    opts_out: false,
+                    constraints: vec![],
+                    aliases: vec![],
+                    functions: vec![],
+                }),
+            ])
+        );
+        // Opting out is all it does.
+        for (src, message) in [
+            (
+                "impl List with ~Copy where Self.Element == Int {}",
+                "an `impl` that opts out of a trait can't have a `where`",
+            ),
+            (
+                "impl List with ~Copy {\nfn f() {}\n}",
+                "an `impl` that opts out of a trait can't have aliases or functions",
+            ),
+            (
+                "impl List with ~Copy {\nalias T = Int\n}",
+                "an `impl` that opts out of a trait can't have aliases or functions",
+            ),
+        ] {
+            let errs = parse(src).unwrap_err();
+            assert_eq!(errs[0].to_string(), message, "{src:?}");
+        }
+        // `~` only comes before the trait.
+        for src in ["impl ~List {}", "impl List ~with Copy {}", "let x = ~1"] {
+            assert!(parse(src).is_err(), "{src:?} should not parse");
         }
     }
 

@@ -114,7 +114,8 @@ impl<'a> Checker<'a> {
                 // Each argument takes its type from its parameter, so they're
                 // checked as each function's arguments.
                 None => {
-                    let ((found, _), failed) = self.trial(|checker| checker.args(args, &params));
+                    let ((found, _), failed) =
+                        self.trial(|checker| checker.args(args, &signature.params, ""));
                     !failed && fits(&found, &params)
                 }
             };
@@ -245,7 +246,7 @@ impl<'a> Checker<'a> {
     /// they could be for were chosen.
     fn check_unchosen(&mut self, found: Option<&[Option<Type>]>, args: &[Arg]) {
         if found.is_none() {
-            self.args(args, &[]);
+            self.args(args, &[], "");
         }
     }
     /// Runs `check` to see what it would find, then forgets the errors it
@@ -254,12 +255,27 @@ impl<'a> Checker<'a> {
     pub(super) fn trial<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> (T, bool) {
         let start = self.errors.len();
         let evaluated_never = self.evaluated_never;
+        // What it consumes is forgotten too, and so are the values it
+        // stashes.
+        let flow = self.cx.current_fn.as_ref().map(|function| {
+            let stashing = (function.drops.clone(), function.temps.len());
+            (function.flow.clone(), stashing, function.stashed.clone())
+        });
+        let lent = self.lent_count();
         self.trials += 1;
         let checked = check(self);
         self.trials -= 1;
         let failed = self.errors.len() > start;
         self.errors.truncate(start);
         self.evaluated_never = evaluated_never;
+        if let Some((flow, (drops, temps), stashed)) = flow {
+            self.set_flow(flow);
+            let function = self.function();
+            function.drops = drops;
+            function.temps.truncate(temps);
+            function.stashed = stashed;
+        }
+        self.forget_lent(lent);
         if self.trials == 0 {
             let kept = std::mem::take(&mut self.kept);
             self.errors.extend(kept);
@@ -314,14 +330,28 @@ fn signature_text(name: &str, signature: &Signature, unit: &Type) -> String {
                 label: param.label.clone(),
                 name: param.name.map(str::to_string),
                 ty: TypeName::new(ty),
+                is_consuming: param.consuming,
+                is_keeping: false,
                 span: Span::default(),
             };
             element.to_string()
         })
         .collect();
+    let borrowing = match (signature.returns_borrowed, &signature.keeps) {
+        (true, _) => "borrowing ",
+        (false, Some(Keeps::Whole)) => "keeping ",
+        (false, _) => "",
+    };
     let returns = match &signature.returns {
-        Some(returns) if returns != unit => format!(" -> {returns}"),
+        Some(returns) if returns != unit || !borrowing.is_empty() => {
+            format!(" -> {borrowing}{returns}")
+        }
         _ => String::new(),
     };
-    format!("fn {name}({}){returns}", params.join(", "))
+    let consuming = if signature.consuming {
+        "consuming "
+    } else {
+        ""
+    };
+    format!("{consuming}fn {name}({}){returns}", params.join(", "))
 }

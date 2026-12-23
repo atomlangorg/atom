@@ -44,12 +44,12 @@
 //!
 //! The executable is linked with C's standard library, libc, which `cc`
 //! links by default. Besides `exit` and `abort`, it provides `malloc`,
-//! `calloc`, `realloc` and `free`, which `RawPointer`'s functions call to
-//! allocate memory while the program runs, and `memmove`, which LLVM's
-//! `llvm.memmove` calls for `RawPointer.copy` when it doesn't copy the bytes
-//! itself. `Pointer.read` and `Pointer.write`
-//! load and store values at an address, which is turned back into an LLVM
-//! pointer, since a `RawPointer` holds it as an integer.
+//! `calloc`, `realloc` and `free`, which `MutableRawPointer`'s functions call
+//! to allocate memory while the program runs, and `memmove`, which LLVM's
+//! `llvm.memmove` calls for the raw pointers' `copy` when it doesn't copy the
+//! bytes itself. `read` and `MutablePointer.write` load and store values at
+//! an address, which is turned back into an LLVM pointer, since the raw
+//! pointers hold it as an integer.
 
 use std::{fmt, io, num::NonZeroU32, path::Path, process::Command};
 
@@ -650,7 +650,8 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                     .build_memmove(destination, 1, source, 1, int(1))?;
                 self.types[returns].const_zero()
             }
-            // A `Pointer` only holds its `RawPointer`.
+            // A `Pointer` or `MutablePointer` only holds its raw pointer, which
+            // only holds its address.
             PrimitiveFn::Read => {
                 let raw = self
                     .builder
@@ -1101,6 +1102,12 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                 self.builder
                     .build_extract_value(receiver, self.slot(group, index), "")?
             }
+            Expr::Stash { local, value } => {
+                let value = self.expr(value)?;
+                self.builder.build_store(self.locals[*local].0, value)?;
+                value
+            }
+            Expr::Drop { .. } => unreachable!("drops are calls by the time they're compiled"),
             Expr::Error => unreachable!("programs with mistakes aren't compiled"),
         })
     }
@@ -1387,7 +1394,10 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs, os::unix::process::ExitStatusExt, process::ExitStatus};
+    use std::{
+        cell::RefCell, collections::HashSet, env, ffi::c_void, fs,
+        os::unix::process::ExitStatusExt, process::ExitStatus,
+    };
 
     use inkwell::{execution_engine::ExecutionEngine, values::AnyValue};
 
@@ -1417,16 +1427,94 @@ mod tests {
         compile(context, &program, machine)
     }
 
+    /// The memory that the program being run on this thread has allocated
+    /// and not freed, by its address, and how many times it's freed memory
+    /// it hadn't allocated, or had already freed.
+    #[derive(Default)]
+    struct Heap {
+        allocated: HashSet<usize>,
+        bad_frees: usize,
+    }
+
+    thread_local! {
+        static HEAP: RefCell<Heap> = RefCell::default();
+    }
+
+    unsafe extern "C" {
+        fn malloc(bytes: usize) -> *mut c_void;
+        fn calloc(count: usize, bytes: usize) -> *mut c_void;
+        fn realloc(pointer: *mut c_void, bytes: usize) -> *mut c_void;
+        fn free(pointer: *mut c_void);
+    }
+
+    /// Records that `pointer` has been allocated, giving it.
+    fn allocated(pointer: *mut c_void) -> *mut c_void {
+        HEAP.with(|heap| heap.borrow_mut().allocated.insert(pointer as usize));
+        pointer
+    }
+
+    /// Whether `pointer` was allocated and not freed, which it no longer is.
+    fn freed(pointer: *mut c_void) -> bool {
+        HEAP.with(|heap| {
+            let mut heap = heap.borrow_mut();
+            let freed = heap.allocated.remove(&(pointer as usize));
+            if !freed {
+                heap.bad_frees += 1;
+            }
+            freed
+        })
+    }
+
+    extern "C" fn tracked_malloc(bytes: usize) -> *mut c_void {
+        allocated(unsafe { malloc(bytes) })
+    }
+
+    extern "C" fn tracked_calloc(count: usize, bytes: usize) -> *mut c_void {
+        allocated(unsafe { calloc(count, bytes) })
+    }
+
+    // Memory that wasn't allocated can't be reallocated, so new memory is
+    // allocated instead, which leaves the program running to be checked.
+    extern "C" fn tracked_realloc(pointer: *mut c_void, bytes: usize) -> *mut c_void {
+        match freed(pointer) {
+            true => allocated(unsafe { realloc(pointer, bytes) }),
+            false => tracked_malloc(bytes),
+        }
+    }
+
+    extern "C" fn tracked_free(pointer: *mut c_void) {
+        if freed(pointer) {
+            unsafe { free(pointer) }
+        }
+    }
+
     /// Compiles the files, then runs them with LLVM's JIT, returning the
     /// exit code. A program that traps would stop the tests, so those use
-    /// `traps` instead.
+    /// `traps` instead. The program must free all the memory it allocates,
+    /// exactly once.
     fn run_files(files: &[(&str, &str)]) -> i32 {
         let context = Context::create();
         let module = compile_files(&context, &machine(), files);
         let engine = module
             .create_jit_execution_engine(OptimizationLevel::None)
             .expect("the JIT should start");
-        unsafe { call(&engine, "main") }
+        let tracked: [(&str, usize); 4] = [
+            ("malloc", tracked_malloc as *const () as usize),
+            ("calloc", tracked_calloc as *const () as usize),
+            ("realloc", tracked_realloc as *const () as usize),
+            ("free", tracked_free as *const () as usize),
+        ];
+        for (name, tracker) in tracked {
+            if let Some(function) = module.get_function(name) {
+                engine.add_global_mapping(&function, tracker);
+            }
+        }
+        HEAP.with(|heap| *heap.borrow_mut() = Heap::default());
+        let code = unsafe { call(&engine, "main") };
+        let heap = HEAP.with(|heap| std::mem::take(&mut *heap.borrow_mut()));
+        assert_eq!(heap.bad_frees, 0, "memory should only be freed once");
+        assert_eq!(heap.allocated.len(), 0, "every allocation should be freed");
+        code
     }
 
     /// Calls the function called `name`, which takes no arguments, from code
@@ -1762,7 +1850,7 @@ mod tests {
     #[test]
     fn generic_types_can_loop() {
         let src = "
-            group Repeater<Value> {
+            group Repeater<Value> where Value == some Copy {
                 value: Value
             }
 
@@ -1771,13 +1859,13 @@ mod tests {
                     return Self { value: value }
                 }
 
-                fn repeated(times count: Int) -> List<Self.Value> {
-                    let values = List<Self.Value>.new()
+                fn repeated(times count: IntU) -> List<Self.Value> {
+                    var values = List<Self.Value>.new()
                     fill: loop {
-                        if values.count() == count {
+                        if values.count == count {
                             break fill
                         }
-                        values.append(self.value)
+                        values = values.append(self.value)
                     }
                     return values
                 }
@@ -1785,8 +1873,7 @@ mod tests {
 
             fn main() -> Int {
                 let sevens = Repeater<Int>.of(7).repeated(times: 3)
-                let total = sevens.count() * 100 + sevens.last().unwrap()
-                sevens.deallocate()
+                let total = IntS.new(sevens.count).unwrap() * 100 + sevens.last().unwrap()
                 return total
             }
             ";
@@ -2387,12 +2474,13 @@ mod tests {
             }
 
             impl Box {
-                static fn of(_ value: Self.T) -> Self {
+                static fn of(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
             }
 
-            impl Box with Equal where Self.T == some Equal<Rhs = Self.T> {
+            // Building `Option`s copies the values.
+            impl Box with Equal where Self.T == some Equal<Rhs = Self.T>, Self.T == some Copy {
                 fn isEqual(to rhs: Self) -> Bool {
                     return Option.some.new(self.value) == Option.some.new(rhs.value)
                 }
@@ -2439,7 +2527,7 @@ mod tests {
             }
 
             impl Factory {
-                static fn of(_ maker: Self.T) -> Self {
+                static fn of(_ maker: consuming Self.T) -> Self {
                     return Self { maker: maker }
                 }
 
@@ -2516,7 +2604,7 @@ mod tests {
             }
 
             impl Factory {
-                static fn of(_ outer: Self.T) -> Self {
+                static fn of(_ outer: consuming Self.T) -> Self {
                     return Self { outer: outer }
                 }
 
@@ -3277,11 +3365,11 @@ mod tests {
             }
 
             impl Box {
-                static fn of(_ value: Self.T) -> Self {
+                static fn of(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
 
-                fn get() -> Self.T {
+                consuming fn get() -> Self.T {
                     return self.value
                 }
 
@@ -3582,11 +3670,14 @@ mod tests {
             }
 
             impl Box {
-                static fn of(_ value: Self.T) -> Self {
+                static fn of(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
 
-                static fn holding(_ value: Self.T, fallback: Optional<Self.T>) -> Self {
+                static fn holding(
+                    _ value: consuming Self.T,
+                    fallback: consuming Optional<Self.T>,
+                ) -> Self {
                     match fallback {
                         Optional.some.new(let found) => {
                             return Self { value: found }
@@ -4730,15 +4821,15 @@ mod tests {
             }
 
             impl Box {
-                static fn of(_ value: Self.T) -> Self {
+                static fn of(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
 
-                fn get() -> Self.T {
+                consuming fn get() -> Self.T {
                     return self.value
                 }
 
-                fn maybe() -> Optional<Self.T> {
+                consuming fn maybe() -> Optional<Self.T> {
                     return Optional.some.new(self.value)
                 }
             }
@@ -4749,7 +4840,7 @@ mod tests {
             }
 
             impl Pair {
-                static fn of(_ first: Self.A, _ second: Self.B) -> Self {
+                static fn of(_ first: consuming Self.A, _ second: consuming Self.B) -> Self {
                     return Self { first: first, second: second }
                 }
             }
@@ -4988,7 +5079,7 @@ mod tests {
     fn pointers_read_what_was_last_written_to_allocated_memory() {
         let src = "
             fn main() -> Int {
-                let numbers = Pointer<Int>.allocate(count: 3)
+                let numbers = MutablePointer<Int>.allocate(count: 3)
                 numbers.write(1)
                 numbers.offset(by: 1).write(7)
                 numbers.offset(by: 2).write(11)
@@ -5026,21 +5117,21 @@ mod tests {
             }
 
             fn main() -> Int {
-                let bytes = Pointer<IntU8>.allocate(count: 2)
+                let bytes = MutablePointer<IntU8>.allocate(count: 2)
                 bytes.write(200)
                 bytes.offset(by: 1).write(7)
 
-                let flags = Pointer<Bool>.allocate(count: 2)
+                let flags = MutablePointer<Bool>.allocate(count: 2)
                 flags.write(true)
                 flags.offset(by: 1).write(false)
 
-                let groups = Pointer<Scattered>.allocate(count: 2)
+                let groups = MutablePointer<Scattered>.allocate(count: 2)
                 groups.write(Scattered.new(first: 1, wide: -2, last: 3))
                 groups.offset(by: 1).write(Scattered.new(first: 4, wide: 5, last: 6))
                 let first = groups.read()
                 let second = groups.offset(by: 1).read()
 
-                let options = Pointer<Option<IntS32>>.allocate(count: 2)
+                let options = MutablePointer<Option<IntS32>>.allocate(count: 2)
                 options.write(Option<IntS32>.some.new(9))
                 options.offset(by: 1).write(Option<IntS32>.none.new())
 
@@ -5065,10 +5156,10 @@ mod tests {
     fn memory_can_be_allocated_for_values_that_take_up_no_space() {
         let src = "
             fn main() -> Int {
-                let units = Pointer<Unit>.allocate(count: 3)
+                let units = MutablePointer<Unit>.allocate(count: 3)
                 units.offset(by: 2).write(())
                 let unit: Unit = units.offset(by: 2).read()
-                let empty = RawPointer.allocate(bytes: 0)
+                let empty = MutableRawPointer.allocate(bytes: 0)
                 let allocated = empty.address != 0
                 units.deallocate()
                 empty.deallocate()
@@ -5098,12 +5189,12 @@ mod tests {
             }
 
             fn main() -> Int {
-                let one = RawPointer.allocate(bytes: 1)
-                let three = RawPointer.allocate(bytes: 3)
-                let many = RawPointer.allocate(bytes: 100)
-                let a = bit(isAligned(one), at: 1)
-                let b = bit(isAligned(three), at: 2)
-                let c = bit(isAligned(many), at: 4)
+                let one = MutableRawPointer.allocate(bytes: 1)
+                let three = MutableRawPointer.allocate(bytes: 3)
+                let many = MutableRawPointer.allocate(bytes: 100)
+                let a = bit(isAligned(RawPointer.new(one)), at: 1)
+                let b = bit(isAligned(RawPointer.new(three)), at: 2)
+                let c = bit(isAligned(RawPointer.new(many)), at: 4)
                 one.deallocate()
                 three.deallocate()
                 many.deallocate()
@@ -5117,12 +5208,15 @@ mod tests {
     fn generic_types_can_hold_their_values_in_allocated_memory() {
         let src = "
             group Pair<Element> {
-                items: Pointer<Element>
+                items: MutablePointer<Element>
             }
 
             impl Pair {
-                static fn of(_ first: Self.Element, and second: Self.Element) -> Self {
-                    let items = Pointer<Self.Element>.allocate(count: 2)
+                static fn of(
+                    _ first: consuming Self.Element,
+                    and second: consuming Self.Element,
+                ) -> Self {
+                    let items = MutablePointer<Self.Element>.allocate(count: 2)
                     items.write(first)
                     items.offset(by: 1).write(second)
                     return Self { items: items }
@@ -5132,7 +5226,7 @@ mod tests {
                     return self.items.offset(by: 1).read()
                 }
 
-                fn deallocate() {
+                consuming fn deallocate() {
                     self.items.deallocate()
                 }
             }
@@ -5153,7 +5247,7 @@ mod tests {
     fn executables_allocate_memory_with_libc() {
         let src = "
             fn main() -> Int {
-                let numbers = Pointer<Int>.allocate(count: 2)
+                let numbers = MutablePointer<Int>.allocate(count: 2)
                 numbers.write(20)
                 numbers.offset(by: 1).write(22)
                 let total = numbers.read() + numbers.offset(by: 1).read()
@@ -5169,7 +5263,7 @@ mod tests {
     fn reallocated_memory_keeps_what_it_held() {
         let src = "
             fn main() -> Int {
-                let small = Pointer<Int>.allocate(count: 2)
+                let small = MutablePointer<Int>.allocate(count: 2)
                 small.write(3)
                 small.offset(by: 1).write(4)
                 // Growing this much is likely to move it.
@@ -5202,16 +5296,16 @@ mod tests {
                 // allocated again for the same size, so zeroed memory can't
                 // just happen to be 0. It's 8 KiB, since some allocators, such
                 // as macOS's, clear smaller memory when it's deallocated.
-                let used = Pointer<Int>.allocate(count: 1024)
+                let used = MutablePointer<Int>.allocate(count: 1024)
                 used.offset(by: 512).write(-1)
                 used.offset(by: 1023).write(-1)
                 used.deallocate()
 
-                let numbers = Pointer<Int>.allocateZeroed(count: 1024)
-                let flags = Pointer<Bool>.allocateZeroed(count: 2)
-                let tuples = Pointer<(count: IntU16, ready: Bool)>.allocateZeroed(count: 3)
+                let numbers = MutablePointer<Int>.allocateZeroed(count: 1024)
+                let flags = MutablePointer<Bool>.allocateZeroed(count: 2)
+                let tuples = MutablePointer<(count: IntU16, ready: Bool)>.allocateZeroed(count: 3)
                 let tuple = tuples.offset(by: 2).read()
-                let empty = RawPointer.allocateZeroed(bytes: 0)
+                let empty = MutableRawPointer.allocateZeroed(bytes: 0)
 
                 let a = bit(numbers.offset(by: 512).read() == 0 & numbers.offset(by: 1023).read() == 0, at: 1)
                 let b = bit(!flags.read() & !flags.offset(by: 1).read(), at: 2)
@@ -5235,27 +5329,27 @@ mod tests {
         let allocations = [
             (
                 "allocate_too_much",
-                format!("RawPointer.allocate(bytes: {huge})"),
+                format!("MutableRawPointer.allocate(bytes: {huge})"),
             ),
             (
                 "allocate_too_many",
-                format!("Pointer<Int>.allocate(count: {huge})"),
+                format!("MutablePointer<Int>.allocate(count: {huge})"),
             ),
             (
                 "allocate_zeroed_too_much",
-                format!("RawPointer.allocateZeroed(bytes: {huge})"),
+                format!("MutableRawPointer.allocateZeroed(bytes: {huge})"),
             ),
             (
                 "allocate_zeroed_too_many",
-                format!("Pointer<Int>.allocateZeroed(count: {huge})"),
+                format!("MutablePointer<Int>.allocateZeroed(count: {huge})"),
             ),
             (
                 "reallocate_too_much",
-                format!("RawPointer.allocate(bytes: 8).reallocate(bytes: {huge})"),
+                format!("MutableRawPointer.allocate(bytes: 8).reallocate(bytes: {huge})"),
             ),
             (
                 "reallocate_too_many",
-                format!("Pointer<Int>.allocate(count: 1).reallocate(count: {huge})"),
+                format!("MutablePointer<Int>.allocate(count: 1).reallocate(count: {huge})"),
             ),
         ];
         for (name, allocation) in allocations {
@@ -5279,7 +5373,7 @@ mod tests {
             }
 
             fn main() -> Int {
-                let digits = Pointer<IntU8>.allocate(count: 5)
+                let digits = MutablePointer<IntU8>.allocate(count: 5)
                 digits.write(1)
                 digits.offset(by: 1).write(2)
                 digits.offset(by: 2).write(3)
@@ -5288,14 +5382,35 @@ mod tests {
                 // Forwards onto the values being copied, then backwards.
                 digits.copy(count: 3, to: digits.offset(by: 1))
                 digits.offset(by: 2).copy(count: 3, to: digits)
-                let high = digit(of: digits, at: 0) * 10000 + digit(of: digits, at: 1) * 1000
-                let low = digit(of: digits, at: 2) * 100 + digit(of: digits, at: 3) * 10
-                let total = high + low + digit(of: digits, at: 4)
+                // Only reading them needs a pointer that can't change them.
+                let read = Pointer.new(digits)
+                let high = digit(of: read, at: 0) * 10000 + digit(of: read, at: 1) * 1000
+                let low = digit(of: read, at: 2) * 100 + digit(of: read, at: 3) * 10
+                let total = high + low + digit(of: read, at: 4)
                 digits.deallocate()
                 return total
             }
             ";
         assert_eq!(run(src), 23535);
+    }
+
+    #[test]
+    fn pointers_that_only_read_copy_to_ones_that_write() {
+        let src = "
+            fn main() -> Int {
+                let source = MutablePointer<Int>.allocate(count: 2)
+                source.write(4)
+                source.offset(by: 1).write(2)
+                let destination = MutablePointer<Int>.allocate(count: 2)
+                Pointer.new(source).copy(count: 2, to: destination)
+                let read = Pointer.new(destination)
+                let total = read.read() * 10 + read.offset(by: 1).read()
+                source.deallocate()
+                destination.deallocate()
+                return total
+            }
+            ";
+        assert_eq!(run(src), 42);
     }
 
     #[test]
@@ -5310,16 +5425,16 @@ mod tests {
             }
 
             // Appends ten times each number from `start` up to `end`.
-            fn fill(_ numbers: List<Int>, from start: Int, to end: Int) {
+            fn fill(_ numbers: consuming List<IntU>, from start: IntU, to end: IntU) -> List<IntU> {
                 if start < end {
-                    numbers.append(start * 10)
-                    fill(numbers, from: start + 1, to: end)
+                    return fill(numbers.append(start * 10), from: start + 1, to: end)
                 }
+                return numbers
             }
 
             // Whether each element from `index` on is ten times its index.
-            fn holdsTens(_ numbers: List<Int>, from index: Int) -> Bool {
-                if index == numbers.count() {
+            fn holdsTens(_ numbers: List<IntU>, from index: IntU) -> Bool {
+                if index == numbers.count {
                     return true
                 }
                 if numbers.element(at: index).unwrap() != index * 10 {
@@ -5329,16 +5444,14 @@ mod tests {
             }
 
             fn main() -> Int {
-                let numbers = List<Int>.new()
-                let a = bit(numbers.isEmpty() & numbers.count() == 0, at: 1)
+                let empty = List<IntU>.new()
+                let a = bit(empty.isEmpty() & empty.count == 0, at: 1)
                 // Enough to run out of room several times.
-                fill(numbers, from: 0, to: 50)
-                let b = bit(numbers.count() == 50 & !numbers.isEmpty(), at: 2)
+                let numbers = fill(empty, from: 0, to: 50)
+                let b = bit(numbers.count == 50 & !numbers.isEmpty(), at: 2)
                 let c = bit(holdsTens(numbers, from: 0), at: 4)
                 let d = bit(numbers.first().unwrap() == 0 & numbers.last().unwrap() == 490, at: 8)
-                let none = Option<Int>.none.new()
-                let e = bit(numbers.element(at: 50) == none & numbers.element(at: -1) == none, at: 16)
-                numbers.deallocate()
+                let e = bit(numbers.element(at: 50) == Option<IntU>.none.new(), at: 16)
                 return a + b + c + d + e
             }
             ";
@@ -5349,11 +5462,11 @@ mod tests {
     /// gives a list's elements as the digits of a number.
     const LIST_NUMBER: &str = "
         fn number(from digits: List<Int>) -> Int {
-            return leading(digits.count(), of: digits)
+            return leading(digits.count, of: digits)
         }
 
         // The first `count` elements of `digits`, as the digits of a number.
-        fn leading(_ count: Int, of digits: List<Int>) -> Int {
+        fn leading(_ count: IntU, of digits: List<Int>) -> Int {
             if count == 0 {
                 return 0
             }
@@ -5367,17 +5480,32 @@ mod tests {
         let src = "
             fn main() -> Int {
                 let digits = List<Int>.new()
-                let a = digits.insert(2, at: 0)
-                let b = digits.insert(5, at: 1)
-                let c = digits.insert(1, at: 0)
-                let d = digits.insert(4, at: 2)
+                require digits.insert(2, at: 0) => .changed.new(let one) else {
+                    return 0
+                }
+                require one.insert(5, at: 1) => .changed.new(let two) else {
+                    return 0
+                }
+                require two.insert(1, at: 0) => .changed.new(let three) else {
+                    return 0
+                }
+                require three.insert(4, at: 2) => .changed.new(let four) else {
+                    return 0
+                }
                 // It's full, so this needs more room.
-                let e = digits.insert(3, at: 2)
-                let f = digits.insert(6, at: 5)
-                let outside = digits.insert(9, at: 7) | digits.insert(9, at: -1)
-                let total = number(from: digits)
-                digits.deallocate()
-                if a & b & c & d & e & f & !outside {
+                require four.insert(3, at: 2) => .changed.new(let five) else {
+                    return 0
+                }
+                require five.insert(6, at: 5) => .changed.new(let six) else {
+                    return 0
+                }
+                // Past the end, so the list stays the same, and gives back
+                // the element.
+                require six.insert(9, at: 7) => .same.new((list: let all, inserting: let nine)) else {
+                    return 0
+                }
+                let total = number(from: all)
+                if nine == 9 {
                     return total
                 }
                 return 0
@@ -5390,25 +5518,31 @@ mod tests {
     fn lists_remove_elements_at_any_index_before_their_count() {
         let src = "
             fn main() -> Int {
-                let digits = List<Int>.new()
-                digits.append(1)
-                digits.append(2)
-                digits.append(3)
-                digits.append(4)
-                digits.append(5)
-                digits.append(6)
-                let a = digits.remove(at: 0) == Option<Int>.some.new(1)
-                let b = digits.remove(at: 2) == Option<Int>.some.new(4)
-                let c = digits.remove(at: 3) == Option<Int>.some.new(6)
+                let digits = List<Int>.new().append(1).append(2).append(3).append(4).append(5)
+                require digits.append(6).remove(at: 0) => .changed.new((list: let first, removed: let one)) else {
+                    return 0
+                }
+                require first.remove(at: 2) => .changed.new((list: let second, removed: let four)) else {
+                    return 0
+                }
+                require second.remove(at: 3) => .changed.new((list: let third, removed: let six)) else {
+                    return 0
+                }
+                // There's nothing at 3 any more, so the list stays the same.
+                require third.remove(at: 3) => .same.new(let fourth) else {
+                    return 0
+                }
+                require fourth.removeLast() => .changed.new((list: let rest, removed: let five)) else {
+                    return 0
+                }
+                require List<Int>.new().removeLast() => .same.new(let empty) else {
+                    return 0
+                }
                 let none = Option<Int>.none.new()
-                let d = digits.remove(at: 3) == none & digits.remove(at: -1) == none
-                let e = digits.removeLast() == Option<Int>.some.new(5)
-                let empty = List<Int>.new()
-                let f = empty.removeLast() == none & empty.first() == none & empty.last() == none
-                let total = number(from: digits)
-                digits.deallocate()
-                empty.deallocate()
-                if a & b & c & d & e & f {
+                let removed = one == 1 & four == 4 & six == 6 & five == 5
+                let nothing = empty.first() == none & empty.last() == none
+                let total = number(from: rest)
+                if removed & nothing {
                     return total
                 }
                 return 0
@@ -5421,20 +5555,23 @@ mod tests {
     fn lists_replace_elements_and_remove_them_all() {
         let src = "
             fn main() -> Int {
-                let digits = List<Int>.new()
-                digits.append(1)
-                digits.append(2)
-                digits.append(3)
+                let digits = List<Int>.new().append(1).append(2).append(3)
                 let none = Option<Int>.none.new()
-                let a = digits.replace(at: 1, with: 7) == Option<Int>.some.new(2)
-                let b = digits.replace(at: 3, with: 9) == none & digits.replace(at: -1, with: 9) == none
-                let before = number(from: digits)
-                digits.removeAll()
-                let c = digits.isEmpty() & digits.first() == none
-                digits.append(4)
-                digits.append(5)
-                let after = number(from: digits)
-                digits.deallocate()
+                require digits.replace(at: 1, with: 7) => .changed.new((list: let changed, replaced: let two)) else {
+                    return 0
+                }
+                // Past the end, so the list stays the same, and gives back
+                // the element.
+                require changed.replace(at: 3, with: 9) => .same.new((list: let unchanged, replacing: let nine)) else {
+                    return 0
+                }
+                let a = two == 2
+                let b = nine == 9
+                let before = number(from: unchanged)
+                let emptied = unchanged.removeAll()
+                let c = emptied.isEmpty() & emptied.first() == none
+                let refilled = emptied.append(4).append(5)
+                let after = number(from: refilled)
                 if a & b & c {
                     return before * 100 + after
                 }
@@ -5445,23 +5582,63 @@ mod tests {
     }
 
     #[test]
-    fn copies_of_a_list_are_the_same_list() {
+    fn list_changes_assumed_to_happen_chain() {
         let src = "
             fn main() -> Int {
-                let digits = List<Int>.new()
-                let same = digits
-                same.append(1)
-                digits.append(2)
-                // Enough to need more room, which both see.
-                same.append(3)
-                same.append(4)
-                same.append(5)
-                let total = number(from: digits)
-                digits.deallocate()
+                let digits = List<Int>.new().append(1).append(3).insert(2, at: 1).assumeInserted()
+                let changed = digits.replace(at: 0, with: 4).assumeReplaced().remove(at: 2).assumeRemoved()
+                let chained = changed.append(3).insert(5, at: 0).assumeInserted().remove(at: 3).assumeRemoved()
+                let total = number(from: chained)
                 return total
             }
             ";
-        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 12345);
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 542);
+    }
+
+    #[test]
+    fn list_changes_assumed_to_happen_exit_when_they_do_not() {
+        // Each index is past the end, so the list stays the same.
+        for (name, change) in [
+            ("assume_inserted", "insert(2, at: 2).assumeInserted()"),
+            (
+                "assume_replaced",
+                "replace(at: 1, with: 2).assumeReplaced()",
+            ),
+            ("assume_removed", "remove(at: 1).assumeRemoved()"),
+        ] {
+            let src = format!(
+                "
+                fn main() -> Int {{
+                    let list = List<Int>.new().append(1).{change}
+                    let count = list.count
+                    return IntS.new(count).unwrap()
+                }}
+                "
+            );
+            assert_eq!(
+                run_executable(name, &src).code(),
+                Some(1),
+                "{name} should exit"
+            );
+        }
+    }
+
+    #[test]
+    fn cloned_lists_have_elements_of_their_own() {
+        let src = "
+            fn main() -> Int {
+                let digits = List<Int>.new().append(1).append(2)
+                let copy = digits.clone()
+                // Enough to need more room, which only the original gets.
+                let longer = digits.append(3).append(4).append(5)
+                require copy.replace(at: 0, with: 9) => .changed.new((list: let changed, replaced: _)) else {
+                    return 0
+                }
+                let total = number(from: longer) * 100 + number(from: changed)
+                return total
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 1234592);
     }
 
     #[test]
@@ -5476,33 +5653,34 @@ mod tests {
             }
 
             fn main() -> Int {
-                let bytes = List<IntU8>.new()
-                bytes.append(1)
-                bytes.append(2)
-                bytes.append(3)
-                bytes.insert(9, at: 1)
-                let removed = bytes.remove(at: 0)
+                let digits = List<IntU8>.new().append(1).append(2).append(3)
+                require digits.insert(9, at: 1) => .changed.new(let bytes) else {
+                    return 0
+                }
+                require bytes.remove(at: 0) => .changed.new((list: let fewerBytes, removed: let removed)) else {
+                    return 0
+                }
 
-                let pairs = List<(small: IntU8, wide: IntS64)>.new()
-                pairs.append((small: 1, wide: -1))
-                pairs.append((small: 3, wide: -3))
-                pairs.insert((small: 2, wide: -2), at: 1)
-                let middle = pairs.remove(at: 1).unwrap()
-                let last = pairs.last().unwrap()
+                let pairs = List<(small: IntU8, wide: IntS64)>.new().append((small: 1, wide: -1))
+                let two = pairs.append((small: 3, wide: -3))
+                require two.insert((small: 2, wide: -2), at: 1) => .changed.new(let three) else {
+                    return 0
+                }
+                require three.remove(at: 1) => .changed.new((list: let fewerPairs, removed: let middle)) else {
+                    return 0
+                }
+                let last = fewerPairs.last().unwrap()
 
-                let units = List<Unit>.new()
-                units.append(())
-                units.append(())
-                units.removeLast()
+                let units = List<Unit>.new().append(()).append(())
+                require units.removeLast() => .changed.new((list: let unit, removed: _)) else {
+                    return 0
+                }
 
-                let a = bit(removed == Option<IntU8>.some.new(1) & bytes.count() == 3, at: 1)
-                let b = bit(bytes.first().unwrap() == 9 & bytes.last().unwrap() == 3, at: 2)
+                let a = bit(removed == 1 & fewerBytes.count == 3, at: 1)
+                let b = bit(fewerBytes.first().unwrap() == 9 & fewerBytes.last().unwrap() == 3, at: 2)
                 let c = bit(middle.small == 2 & middle.wide == -2, at: 4)
-                let d = bit(last.small == 3 & last.wide == -3 & pairs.count() == 2, at: 8)
-                let e = bit(units.count() == 1, at: 16)
-                bytes.deallocate()
-                pairs.deallocate()
-                units.deallocate()
+                let d = bit(last.small == 3 & last.wide == -3 & fewerPairs.count == 2, at: 8)
+                let e = bit(unit.count == 1, at: 16)
                 return a + b + c + d + e
             }
             ";
@@ -5510,14 +5688,654 @@ mod tests {
     }
 
     #[test]
+    fn lists_can_hold_lists() {
+        // Reading an element, or naming it with `let`, only borrows the list,
+        // which can still be changed afterwards, keeping what the named
+        // element holds itself. Taking out a list that isn't the last one
+        // keeps the others, and taking the last one consumes them.
+        let src = "
+            fn main() -> Int {
+                var lists = List<List<Int>>.new()
+                lists = lists.append(List<Int>.new().append(1).append(2))
+                let two = lists.element(at: 0).unwrap().element(at: 1).unwrap()
+                let inner = lists.first().unwrap()
+                lists = lists.append(List<Int>.new().append(3).append(two + 2))
+                let counted = inner.count + lists.last().unwrap().count == 4
+                require lists.remove(at: 0) => .changed.new((list: let rest, removed: let first)) else {
+                    return 0
+                }
+                let last = rest.last().unwrap()
+                let total = number(from: first) * 100 + number(from: last)
+                let none = Option<List<Int>>.none.tag()
+                let empty = ChoiceTag.new(List<List<Int>>.new().first()) == none
+                let afterEnd = ChoiceTag.new(List<List<Int>>.new().element(at: 1)) == none
+                if counted & empty & afterEnd {
+                    return total
+                }
+                return 0
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 1234);
+    }
+
+    #[test]
+    fn lists_keep_their_elements_when_removing_nothing() {
+        let src = "
+            fn main() -> Int {
+                let lists = List<List<Int>>.new().append(List<Int>.new().append(4).append(2))
+                let inner = lists.first().unwrap()
+                require lists.remove(at: 1) => .same.new(let same) else {
+                    return 0
+                }
+                let total = inner.first().unwrap() * 10 + inner.last().unwrap()
+                require same.removeLast() => .changed.new((list: let empty, removed: let removed)) else {
+                    return 0
+                }
+                return total
+            }
+            ";
+        assert_eq!(run(src), 42);
+    }
+
+    #[test]
+    fn lists_keep_their_elements_when_they_grow() {
+        // An element taken from a list is still there once the list grows,
+        // even after it moves its elements to more memory, which happens on
+        // adding the fifth.
+        let src = "
+            fn main() -> Int {
+                var lists = List<List<Int>>.new().append(List<Int>.new().append(1).append(2))
+                let inner = lists.first().unwrap()
+                lists = lists.append(List<Int>.new())
+                lists = lists.insert(List<Int>.new(), at: 0).assumeInserted()
+                lists = lists.append(List<Int>.new()).append(List<Int>.new())
+                if lists.count == 5 {
+                    return inner.first().unwrap() * 100 + number(from: inner)
+                }
+                return 0
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 112);
+    }
+
+    /// Lists of lists for testing dropping, along with functions that take
+    /// them, each of which `run` checks is freed exactly once.
+    const LISTS: &str = "
+        fn lists() -> List<List<Int>> {
+            return List<List<Int>>.new().append(List<Int>.new().append(1)).append(List<Int>.new().append(2))
+        }
+
+        fn take(_ lists: consuming List<List<Int>>) -> Int {
+            return IntS.new(lists.count).unwrap()
+        }
+
+        fn look(at lists: List<List<Int>>) -> Int {
+            return IntS.new(lists.count).unwrap()
+        }
+        ";
+
+    #[test]
+    fn values_are_dropped_when_their_scope_ends() {
+        let src = "
+            fn early(_ ready: Bool) -> Int {
+                let first = lists()
+                let second = lists()
+                if ready {
+                    return look(at: first)
+                }
+                let third = lists()
+                return take(second) + look(at: third)
+            }
+
+            fn main() -> Int {
+                let outer = lists()
+                var total = 0
+                if outer.isEmpty() {
+                    let unused = lists()
+                } else {
+                    let inner = lists()
+                    total = total + look(at: inner)
+                }
+                var runs = 0
+                loop {
+                    let each = lists()
+                    runs = runs + 1
+                    if runs == 3 {
+                        break
+                    }
+                    if runs == 1 {
+                        continue
+                    }
+                    total = total + look(at: each)
+                }
+                return total * 100 + early(true) * 10 + early(false)
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 424);
+    }
+
+    #[test]
+    fn values_consumed_on_some_paths_are_dropped_on_the_others() {
+        let src = "
+            fn either(_ which: Int) -> Int {
+                let first = lists()
+                let second = lists()
+                if which == 0 {
+                    take(first)
+                } else {
+                    take(second)
+                }
+                match which {
+                    0 => {
+                        return 1
+                    }
+                    _ => {}
+                }
+                var runs = 0
+                let third = lists()
+                loop {
+                    runs = runs + 1
+                    if runs == which {
+                        take(third)
+                        break
+                    }
+                    if runs > 3 {
+                        break
+                    }
+                }
+                return runs
+            }
+
+            fn main() -> Int {
+                return either(0) * 100 + either(2) * 10 + either(9)
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 124);
+    }
+
+    #[test]
+    fn vars_drop_their_values_when_they_are_given_new_ones() {
+        let src = "
+            fn main() -> Int {
+                var held = lists()
+                held = lists()
+                let first = held.first().unwrap()
+                let count = first.count
+                held = held.append(List<Int>.new())
+                held = lists()
+                return IntS.new(held.count + count).unwrap()
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 3);
+    }
+
+    #[test]
+    fn new_values_that_are_only_borrowed_are_dropped() {
+        // Each is dropped once the statement it's in has run, unless
+        // something is still part of it, which holds it until the end of its
+        // scope.
+        let src = "
+            group Pair {
+                left: List<Int>
+                right: List<Int>
+            }
+
+            impl Pair {
+                static fn new() -> Self {
+                    return Self {
+                        left: List<Int>.new().append(3),
+                        right: List<Int>.new().append(4),
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                let a = IntS.new(lists().count).unwrap()
+                let b = look(at: lists())
+                let c = lists().first().unwrap().first().unwrap()
+                let inner = lists().last().unwrap()
+                let d = inner.first().unwrap()
+                let e = Pair.new().right.first().unwrap()
+                var total = 0
+                if lists().isEmpty() {
+                    total = 100
+                }
+                lists().append(List<Int>.new())
+                match lists().first() {
+                    .some.new(let first) => {
+                        total = total + first.first().unwrap()
+                    }
+                    .none.new(_) => {}
+                }
+                return total * 100000 + a * 10000 + b * 1000 + c * 100 + d * 10 + e
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 122124);
+    }
+
+    #[test]
+    fn what_patterns_match_without_binding_is_dropped() {
+        let src = "
+            fn removedCount(_ lists: consuming List<List<Int>>) -> Int {
+                match lists.remove(at: 0) {
+                    .same.new(_) => {
+                        return 0
+                    }
+                    .changed.new((list: let rest, removed: _)) => {
+                        return IntS.new(rest.count).unwrap()
+                    }
+                }
+            }
+
+            fn changed(_ lists: consuming List<List<Int>>) -> (list: List<List<Int>>, removed: List<Int>) {
+                match lists.remove(at: 1) {
+                    .same.new(_) => {
+                        exit()
+                    }
+                    .changed.new(let changed) => {
+                        return changed
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                let a = removedCount(lists())
+                let b = removedCount(List<List<Int>>.new())
+                var c = 0
+                if lists().remove(at: 0) => .changed.new((list: _, removed: let removed)) {
+                    c = removed.first().unwrap()
+                }
+                require lists().remove(at: 5) => .changed.new(_) else {
+                    let d = IntS.new(lists().remove(at: 0).assumeRemoved().count).unwrap()
+                    (list: let rest, removed: _) = changed(lists())
+                    return a * 1000 + b * 100 + c * 10 + d + IntS.new(rest.count).unwrap()
+                }
+                return 0
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 1012);
+    }
+
+    #[test]
+    fn values_matched_by_parts_drop_what_is_left_of_them() {
+        // Taking one of what a pattern binds from a local leaves the rest of
+        // it to the others it binds, including those it matches with `_`.
+        let src = "
+            fn kept(_ lists: consuming List<List<Int>>, first: Bool) -> Int {
+                let after = lists.remove(at: 0)
+                match after {
+                    .same.new(_) => {
+                        return 0
+                    }
+                    .changed.new((list: let rest, removed: let removed)) => {
+                        if first {
+                            return take(rest)
+                        }
+                        return removed.first().unwrap()
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                let assumed = lists().remove(at: 0).assumeRemoved()
+                return kept(lists(), first: true) * 10 + kept(lists(), first: false) + look(at: assumed) * 100
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 111);
+    }
+
+    #[test]
+    fn values_with_parts_taken_out_drop_the_rest() {
+        let src = "
+            group Pair {
+                left: List<List<Int>>
+                right: List<List<Int>>
+            }
+
+            impl Pair {
+                static fn new() -> Self {
+                    return Self { left: lists(), right: lists() }
+                }
+
+                fn held() -> borrowing List<List<Int>> {
+                    return self.right
+                }
+            }
+
+            group Pairs {
+                first: Pair
+                second: Pair
+            }
+
+            impl Pairs {
+                static fn new() -> Self {
+                    return Self { first: Pair.new(), second: Pair.new() }
+                }
+            }
+
+            group Holder {
+                lists: List<List<Int>>
+                spare: List<List<Int>>
+            }
+
+            impl Holder {
+                static fn new() -> Self {
+                    return Self { lists: lists(), spare: lists() }
+                }
+            }
+
+            group Spare {
+                lists: List<List<Int>>
+                spare: Option<List<List<Int>>>
+            }
+
+            impl Spare {
+                static fn new() -> Self {
+                    return Self { lists: lists(), spare: .some.new(lists()) }
+                }
+            }
+
+            impl Holder with Drop {
+                // Only what it doesn't take out of `self` is dropped after it.
+                consuming fn drop() {
+                    let count = take(self.lists)
+                }
+            }
+
+            // Fields, fields of fields, parts bound with `let`, and what a
+            // method that returns `borrowing` says is a field.
+            fn fields(_ ready: Bool) -> Int {
+                let pair = Pair.new()
+                let taken = take(pair.left)
+                let nested = Pairs.new()
+                let deep = take(nested.first.right) + look(at: nested.first.left)
+                let second = nested.second
+                let left = second.left
+                let maybe = Pair.new()
+                if ready {
+                    let more = take(maybe.held())
+                    return taken + deep + take(left) + more
+                }
+                return taken + deep + look(at: left)
+            }
+
+            // Taken on some paths, so dropped on the others where they meet.
+            fn joined(_ ready: Bool) -> Int {
+                let pair = Pair.new()
+                var total = 0
+                if ready {
+                    total = take(pair.left)
+                }
+                let maybe = Option<List<List<Int>>>.some.new(lists())
+                match maybe {
+                    .some.new(let inner) => {
+                        if ready {
+                            total = total + take(inner)
+                        }
+                    }
+                    .none.new(_) => {}
+                }
+                var runs = 0
+                let looped = Pair.new()
+                loop {
+                    runs = runs + 1
+                    if runs == 3 {
+                        total = total + take(looped.right)
+                        break
+                    }
+                    if ready {
+                        break
+                    }
+                }
+                return total + look(at: pair.right)
+            }
+
+            // What's left of a new value is dropped once its statement has
+            // run.
+            fn temporaries() -> Int {
+                let first = take(Pair.new().left)
+                let second = take(Pairs.new().second.right)
+                let unwrapped = take(Option<List<List<Int>>>.some.new(lists()).unwrap())
+                let pair = (left: lists(), right: lists())
+                return first + second + unwrapped + take(pair.right)
+            }
+
+            // What's left of a `var`'s old value is dropped when it's given
+            // a new one.
+            fn replaced() -> Int {
+                var pair = Pair.new()
+                let total = take(pair.left)
+                pair = Pair.new()
+                return total + take(pair.right)
+            }
+
+            // What an option holds, which is only there if it's that option.
+            fn options() -> Int {
+                let spare = Spare.new()
+                let more = Spare.new()
+                let rest = more.spare
+                return take(spare.spare.unwrap()) + take(rest.unwrap())
+            }
+
+            // What a pattern binds, and what it matches with `_`, is left
+            // in what it matched.
+            fn matched(_ ready: Bool) -> Int {
+                let both = (first: Pair.new(), second: lists())
+                match both {
+                    (first: let first, second: _) => {
+                        if ready {
+                            return take(first.left)
+                        }
+                        return look(at: first.right)
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                let holder = Holder.new()
+                let total = fields(true) + fields(false) * 100 + joined(true) * 1000
+                let more = joined(false) * 10000 + temporaries() * 100000 + replaced() * 1000000
+                let last = (matched(true) + matched(false)) * 10000000 + options() * 100000000
+                return total + more + last
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 444_846_810);
+    }
+
+    #[test]
+    fn types_can_drop_what_they_hold_themselves() {
+        // A choice holding memory, a group freeing its own, and a group that
+        // only says how it's dropped, whose fields are dropped afterwards.
+        let src = "
+            choice Slot {
+                empty
+                full: MutableRawPointer
+            }
+
+            group Owner {
+                memory: MutableRawPointer
+                size: IntU
+            }
+
+            impl Owner {
+                static fn of(size: IntU) -> Self {
+                    return Self {
+                        memory: MutableRawPointer.allocate(bytes: size),
+                        size: size,
+                    }
+                }
+            }
+
+            impl Owner with Drop {
+                consuming fn drop() {
+                    self.memory.deallocate()
+                }
+            }
+
+            group Noted {
+                memory: MutableRawPointer
+                slots: List<Slot>
+            }
+
+            impl Noted {
+                static fn new() -> Self {
+                    let full = Slot.full.new(MutableRawPointer.allocate(bytes: 1))
+                    return Self {
+                        memory: MutableRawPointer.allocate(bytes: 4),
+                        slots: List<Slot>.new().append(full).append(Slot.empty.new()),
+                    }
+                }
+            }
+
+            impl Noted with Drop {
+                consuming fn drop() {
+                    let count = self.slots.count
+                }
+            }
+
+            fn main() -> Int {
+                let empty = Slot.empty.new()
+                let full = Slot.full.new(MutableRawPointer.allocate(bytes: 8))
+                let owner = Owner.of(size: 16)
+                let noted = Noted.new()
+                let early = Owner.of(size: 2)
+                early.drop()
+                return IntS.new(owner.size + noted.slots.count).unwrap()
+            }
+            ";
+        assert_eq!(run(src), 18);
+    }
+
+    #[test]
+    fn generic_types_drop_what_they_are_given() {
+        let src = "
+            group Box<Value> {
+                value: Value
+            }
+
+            impl Box {
+                static fn of(_ value: consuming Self.Value) -> Self {
+                    return Self { value: value }
+                }
+
+                consuming fn emptied() {
+                    self.value.drop()
+                }
+            }
+
+            fn main() -> Int {
+                let numbers = Box<Int>.of(3)
+                let boxed = Box<List<List<Int>>>.of(lists())
+                Box<List<Int>>.of(List<Int>.new().append(1)).emptied()
+                Box<Int>.of(1).emptied()
+                let dropped: Unit = List<Int>.new().append(2).drop()
+                let copied: Unit = numbers.value.drop()
+                return numbers.value + look(at: boxed.value)
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 5);
+    }
+
+    #[test]
+    fn values_are_dropped_on_every_path_out_of_their_code() {
+        let src = "
+            fn leave(after limit: Int) -> Int {
+                let outer = lists()
+                var runs = 0
+                rows: loop {
+                    let row = lists()
+                    loop {
+                        runs = runs + 1
+                        let cell = lists()
+                        if runs == limit {
+                            take(outer)
+                            break rows
+                        }
+                        if runs > 5 {
+                            break rows
+                        }
+                        if runs / 2 * 2 == runs {
+                            continue rows
+                        }
+                    }
+                }
+                return runs
+            }
+
+            fn split(_ lists: consuming List<List<Int>>, taking: Bool) -> Int {
+                match lists.remove(at: 0) {
+                    .same.new(_) => {
+                        return 0
+                    }
+                    .changed.new((list: let rest, removed: let removed)) => {
+                        if taking {
+                            take(rest)
+                        }
+                        return removed.first().unwrap()
+                    }
+                }
+            }
+
+            fn partly(_ lists: consuming List<List<Int>>, taking: Bool) -> Int {
+                let after = lists.remove(at: 0)
+                match after {
+                    .same.new(_) => {
+                        return 0
+                    }
+                    .changed.new((list: let rest, removed: _)) => {
+                        if taking {
+                            take(rest)
+                        }
+                        return 1
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                var total = leave(after: 3) * 10 + leave(after: 100)
+                total = total + partly(lists(), taking: true) + partly(lists(), taking: false) - 2
+                let held = lists()
+                match (lists(), held) {
+                    (let fresh, _) => {
+                        total = total * 10 + look(at: fresh)
+                    }
+                }
+                match (lists().first(), lists()) {
+                    (.none.new(_), _) => {}
+                    (.some.new(let first), _) => {
+                        total = total * 10 + IntS.new(first.count).unwrap()
+                    }
+                }
+                require lists().remove(at: 0) => .changed.new((list: let rest, removed: let first)) else {
+                    return 0
+                }
+                fn nested() -> Int {
+                    let inside = lists()
+                    return look(at: inside)
+                }
+                var replaced = lists()
+                var runs = 0
+                loop {
+                    replaced = lists()
+                    runs = runs + 1
+                    if runs == 3 {
+                        break
+                    }
+                }
+                let options = Option<List<Int>>.some.new(List<Int>.new().append(7))
+                let seven = options.unwrap().first().unwrap()
+                return total * 10000 + split(lists(), taking: true) * 1000 + split(lists(), taking: false) * 100 + nested() * 10 + seven - look(at: rest) - IntS.new(first.count).unwrap()
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 36_211_125);
+    }
+
+    #[test]
     fn executables_use_lists() {
         let src = "
             fn main() -> Int {
-                let numbers = List<Int>.new()
-                numbers.append(40)
-                numbers.insert(2, at: 0)
+                let numbers = List<Int>.new().append(40).insert(2, at: 0).assumeInserted()
                 let total = numbers.first().unwrap() + numbers.last().unwrap()
-                numbers.deallocate()
                 return total
             }
             ";
@@ -5678,11 +6496,11 @@ mod tests {
             }
 
             impl Box {
-                static fn new(_ value: Self.T) -> Self {
+                static fn new(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
 
-                fn get() -> Self.T {
+                consuming fn get() -> Self.T {
                     return self.value
                 }
             }
@@ -5758,7 +6576,7 @@ mod tests {
             }
 
             impl Box {
-                static fn of(_ value: Self.T) -> Self {
+                static fn of(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
             }
@@ -5807,11 +6625,11 @@ mod tests {
             }
 
             impl Box {
-                static fn of(_ value: Self.T) -> Self {
+                static fn of(_ value: consuming Self.T) -> Self {
                     return Self { value: value }
                 }
 
-                fn mapped(with function: Fn<(_: Self.T), Self.T>) -> Self {
+                consuming fn mapped(with function: Fn<(_: Self.T), Self.T>) -> Self {
                     return Self { value: function(self.value) }
                 }
             }

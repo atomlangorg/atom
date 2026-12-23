@@ -39,8 +39,8 @@ impl ChoiceTag with Equal {
 primitive ChoiceOption<Base, Value> where Base == some Choice
 
 impl ChoiceOption {
-    // Creates the choice as this option, holding `value`.
-    primitive fn new(_ value: Self.Value) -> Self.Base
+    // Creates the choice as this option, holding `value`, which it consumes.
+    primitive fn new(_ value: consuming Self.Value) -> Self.Base
 
     primitive fn tag() -> ChoiceTag<Self.Base>
 }

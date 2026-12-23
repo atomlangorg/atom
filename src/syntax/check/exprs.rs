@@ -150,10 +150,15 @@ impl<'a> Checker<'a> {
                 expr: ir::Expr::Bool(*value),
             },
             ExprKind::Var(name) => match self.lookup(name) {
-                Ok(Binding::Value { ty, local, .. }) => Typed {
-                    ty,
-                    expr: ir::Expr::Local(local),
-                },
+                Ok(Binding::Value { ty, local, .. }) => {
+                    if !self.path_base(span) {
+                        self.use_local(local, &name.to_string(), span);
+                    }
+                    Typed {
+                        ty,
+                        expr: ir::Expr::Local(local),
+                    }
+                }
                 Ok(Binding::Global(index)) => Typed {
                     ty: self.global_type(index),
                     expr: ir::Expr::Global(index),
@@ -176,8 +181,13 @@ impl<'a> Checker<'a> {
                 }
             },
             ExprKind::Unary(op, operand) => self.unary(*op, operand, expected),
-            ExprKind::Binary(lhs, op, rhs) => self.binary(lhs, *op, rhs, expected),
-            ExprKind::Call { callee, args } => self.call(callee, args, span),
+            // A call borrows its operands until it's made.
+            ExprKind::Binary(lhs, op, rhs) => {
+                self.calling(|checker| checker.binary(lhs, *op, rhs, expected))
+            }
+            ExprKind::Call { callee, args } => {
+                self.calling(|checker| checker.call(callee, args, span))
+            }
             ExprKind::Construct(fields) => self.construct(span, fields),
             ExprKind::Paren(value) => match expected.and_then(|ty| self.elements(ty.id)) {
                 // A tuple with one unlabelled element is built from a value in
@@ -188,16 +198,26 @@ impl<'a> Checker<'a> {
                         value: (**value).clone(),
                         span,
                     };
-                    self.tuple(&[arg], expected)
+                    self.tuple(&[arg], expected, true)
                 }
                 _ => self.expr_as(value, expected),
             },
-            ExprKind::Tuple(values) => self.tuple(values, expected),
+            ExprKind::Tuple(values) => {
+                // One that's matched isn't built, as `matched` says.
+                let built = self
+                    .cx
+                    .current_fn
+                    .as_ref()
+                    .is_none_or(|function| function.matching != Some(span));
+                self.tuple(values, expected, built)
+            }
             ExprKind::MethodCall {
                 receiver,
                 method,
                 args,
-            } => self.method_call(receiver, method, args, span, expected),
+            } => {
+                self.calling(|checker| checker.method_call(receiver, method, args, span, expected))
+            }
             ExprKind::Field { receiver, field } => self.field(receiver, field, span, expected),
             ExprKind::GenericType { name, .. } => {
                 self.error(span, CheckError::TypeAsValue(name.to_string()));
@@ -212,10 +232,15 @@ impl<'a> Checker<'a> {
                     ..Name::new("self")
                 };
                 match self.lookup(&name) {
-                    Ok(Binding::Value { ty, local, .. }) => Typed {
-                        ty,
-                        expr: ir::Expr::Local(local),
-                    },
+                    Ok(Binding::Value { ty, local, .. }) => {
+                        if !self.path_base(span) {
+                            self.use_local(local, "self", span);
+                        }
+                        Typed {
+                            ty,
+                            expr: ir::Expr::Local(local),
+                        }
+                    }
                     Ok(_) => unreachable!("only methods declare `self`, as a value"),
                     Err(LookupError::Undeclared) => {
                         let in_static = self.cx.current_fn.as_ref().is_some_and(|f| f.is_static);
@@ -280,6 +305,8 @@ impl<'a> Checker<'a> {
         let (trait_name, method) = op.trait_function();
         let span = operand.span;
         let Typed { ty, expr } = self.expr_as(operand, expected);
+        // Its function borrows it.
+        let expr = self.stash(operand, ty.as_ref(), expr);
         let function = ty
             .as_ref()
             .and_then(|ty| self.operator_method(op.symbol(), trait_name, method, ty, span));
@@ -356,12 +383,18 @@ impl<'a> Checker<'a> {
         // in `0 == byte`, the `0` takes its type from `byte`. What a shift is
         // shifted by doesn't have the type of what's shifted.
         let is_shift = matches!(op, BinOp::ShiftLeft | BinOp::ShiftRight);
-        let (lhs, rhs_first) = if !is_shift && !has_own_type(lhs) && has_own_type(rhs) {
-            let rhs = self.expr_as(rhs, expected);
+        // The operator's method borrows both operands.
+        let (lhs_expr, rhs_expr) = (lhs, rhs);
+        let (mut lhs, rhs_first) = if !is_shift && !has_own_type(lhs) && has_own_type(rhs) {
+            let mut rhs = self.expr_as(rhs, expected);
+            self.lend(rhs_expr, rhs.ty.as_ref());
+            rhs.expr = self.stash(rhs_expr, rhs.ty.as_ref(), rhs.expr);
             (self.expr_as(lhs, rhs.ty.as_ref().or(expected)), Some(rhs))
         } else {
             (self.expr_as(lhs, expected), None)
         };
+        self.lend(lhs_expr, lhs.ty.as_ref());
+        lhs.expr = self.stash(lhs_expr, lhs.ty.as_ref(), lhs.expr);
         let op = op.symbol();
         let signature = lhs
             .ty
@@ -379,7 +412,12 @@ impl<'a> Checker<'a> {
             .and_then(|(_, signature)| signature.params.first()?.ty.clone());
         let rhs = match rhs_first {
             Some(rhs) => rhs,
-            None => self.expr_as(rhs, param.as_ref().or(expected)),
+            None => {
+                let mut rhs = self.expr_as(rhs, param.as_ref().or(expected));
+                self.lend(rhs_expr, rhs.ty.as_ref());
+                rhs.expr = self.stash(rhs_expr, rhs.ty.as_ref(), rhs.expr);
+                rhs
+            }
         };
         let mut function = signature.as_ref().map(|&(function, _)| function);
         if let Some((param, found)) = param.zip(rhs.ty)
@@ -416,7 +454,9 @@ impl<'a> Checker<'a> {
     /// from its elements, and it's that type if they're the same. Otherwise,
     /// its elements are named after their labels, so `(x: 1)` is `(x: Int)`,
     /// and the elements without labels can't be read.
-    pub(super) fn tuple(&mut self, values: &[Arg], expected: Option<&Type>) -> Typed {
+    /// Checks a tuple built from `values`, which consumes them if it's
+    /// `built`, rather than only matched, as `matched` says.
+    pub(super) fn tuple(&mut self, values: &[Arg], expected: Option<&Type>, built: bool) -> Typed {
         let expected_elements = expected
             .and_then(|ty| self.elements(ty.id))
             .filter(|elements| {
@@ -427,6 +467,7 @@ impl<'a> Checker<'a> {
                         .all(|(element, value)| element.label == value.label)
             })
             .map(<[_]>::to_vec);
+        // A tuple holds what it's built from, so it consumes it.
         let typed: Vec<_> = values
             .iter()
             .enumerate()
@@ -434,7 +475,11 @@ impl<'a> Checker<'a> {
                 let element = expected_elements
                     .as_ref()
                     .map(|elements| &elements[index].ty);
-                self.expr_as(&value.value, element)
+                let typed = self.expr_as(&value.value, element);
+                if built {
+                    self.consume_expr(&value.value, typed.ty.as_ref(), "building a tuple");
+                }
+                typed
             })
             .collect();
         let (found, lowered) = split(typed);
@@ -612,7 +657,15 @@ impl<'a> Checker<'a> {
     ///
     /// The standard library's `Tuple` is implemented by every tuple, and
     /// its `Choice` by every choice, and nothing else, without an `impl`.
+    /// Its `Copy` is implemented by every type that doesn't opt out, as
+    /// `is_copy` says, and its `Drop` by every type.
     pub(super) fn implements(&self, ty: &Type, trait_index: usize) -> bool {
+        if trait_index == self.std_trait("Copy") {
+            return self.is_copy(ty);
+        }
+        if trait_index == self.std_trait("Drop") {
+            return true;
+        }
         if self.constraint_on(ty, trait_index).is_some() {
             return true;
         }
@@ -747,12 +800,39 @@ impl<'a> Checker<'a> {
         if let Some(inferred) = self.inferred_member(receiver, field, expected, span) {
             return inferred;
         }
-        let Some(receiver) = self.receiver(receiver, field, expected) else {
+        // Reading a field of a local, or of a field of one, only uses that
+        // part of the local, which is checked once it's known which part.
+        let base = match &self.cx.current_fn {
+            Some(function) if function.path_base.is_none() => field_path_base(receiver),
+            _ => None,
+        };
+        let checked = self.reading_field(receiver, field, |checker| {
+            if base.is_some() {
+                checker.function().path_base = base;
+            }
+            let checked = checker.receiver(receiver, field, expected);
+            if base.is_some() {
+                checker.function().path_base = None;
+                let index = match &checked {
+                    Some(Receiver::Value(ty, _)) => match checker.member(ty, field) {
+                        Some(Member::Field(index)) => Some(index),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                checker.use_path(receiver, field, index, span);
+            }
+            checked
+        });
+        let Some(checked) = checked else {
             return Typed::UNKNOWN;
         };
-        let error = match receiver {
-            Receiver::Value(ty, receiver) => match self.member(&ty, field) {
+        let error = match checked {
+            Receiver::Value(ty, lowered) => match self.member(&ty, field) {
                 Some(Member::Field(index)) => {
+                    self.fields_read.insert((self.cx.file, span), index);
+                    // Reading a field only borrows the rest of a new value.
+                    let receiver = self.stash(receiver, Some(&ty), lowered);
                     return Typed {
                         ty: self.field_type(&ty, index, span),
                         expr: ir::Expr::Field {
@@ -842,16 +922,35 @@ impl<'a> Checker<'a> {
         };
         // The values are still checked if the type is unknown, so their
         // errors are found. Otherwise, they take their types from its fields.
+        // It holds them, so it consumes them.
         let fields = match &ty {
             Some(ty) => self.fields(ty.id).to_vec(),
             None => vec![],
         };
+        let by = match &ty {
+            Some(ty) => format!("constructing `{ty}`"),
+            None => "constructing a group".to_string(),
+        };
+        // What a method that returns `borrowing` returns is part of `self`,
+        // so if it's built here, it can be built from part of `self` without
+        // consuming it. Only one part, since parts of `self` can overlap.
+        let mut from_self = self
+            .cx
+            .current_fn
+            .as_ref()
+            .is_some_and(|function| function.returning == Some(span));
         let typed = values.iter().enumerate().map(|(index, value)| {
             let expected = fields
                 .get(index)
                 .filter(|field| field.name == value.name)
                 .and_then(|field| field.ty.as_ref());
-            self.expr_as(&value.value, expected)
+            let typed = self.expr_as(&value.value, expected);
+            if from_self && self.part_of_self(&value.value, typed.ty.as_ref()) {
+                from_self = false;
+            } else {
+                self.consume_expr(&value.value, typed.ty.as_ref(), &by);
+            }
+            typed
         });
         let (found, lowered) = split(typed.collect());
         let Some(ty) = ty else {

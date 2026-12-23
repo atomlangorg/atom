@@ -80,6 +80,8 @@ impl<'a> Checker<'a> {
                         label: element.label.clone(),
                         name: name.clone(),
                         ty: TypeName::new(&element.ty.name),
+                        is_consuming: false,
+                        is_keeping: false,
                         span: Span::default(),
                     };
                     element.to_string()
@@ -212,27 +214,26 @@ impl<'a> Checker<'a> {
     /// The type made from the generic type called `name`, at `template` in
     /// `templates`, with `args`, which must suit it: a tag or option needs a
     /// choice, and they must meet its constraints. Those are checked once
-    /// every `impl` has been declared, so until then, the type is made
-    /// whether or not they meet them.
+    /// every `impl` has been declared, and so every type at the top level
+    /// has been defined, so until then, the type is made whether or not
+    /// they meet them.
     pub(super) fn named_instance(
         &mut self,
         template: usize,
         args: Vec<Type>,
         name: &Name,
     ) -> Option<Type> {
-        if !self.templates[template].decls.is_empty() {
-            let unchecked = UncheckedInstance {
-                file: self.cx.file,
-                name: name.clone(),
-                template,
-                args: args.clone(),
-                constraints: self.cx.constraints,
-            };
-            if !self.impls_declared {
-                self.unchecked_instances.push(unchecked);
-            } else if !self.check_instance(unchecked) {
-                return None;
-            }
+        let unchecked = UncheckedInstance {
+            file: self.cx.file,
+            name: name.clone(),
+            template,
+            args: args.clone(),
+            constraints: self.cx.constraints,
+        };
+        if !self.impls_declared {
+            self.unchecked_instances.push(unchecked);
+        } else if !self.check_instance(unchecked) {
+            return None;
         }
         self.instance(template, args, name.span)
     }
@@ -323,6 +324,7 @@ impl<'a> Checker<'a> {
             constraints: None,
             stand_ins: vec![],
             generic: None,
+            not_copy: false,
         });
         self.declare(name, stmt.span, Binding::Generic(self.templates.len() - 1));
     }
@@ -334,12 +336,19 @@ impl<'a> Checker<'a> {
         let Template {
             file, params, stmt, ..
         } = self.templates[template];
+        // Its arguments can be types that aren't `Copy`, so its code can't
+        // copy values of its parameters' types unless it constrains them to
+        // `Copy`.
         let stand_ins = params
             .iter()
-            .map(|param| Type {
-                id: self.add_type(param.clone(), file, TypeKind::Group(vec![])),
-                name: param.clone(),
-                parts: None,
+            .map(|param| {
+                let id = self.add_type(param.clone(), file, TypeKind::Group(vec![]));
+                self.types[id].not_copy = true;
+                Type {
+                    id,
+                    name: param.clone(),
+                    parts: None,
+                }
             })
             .collect::<Vec<_>>();
         self.templates[template].stand_ins = stand_ins.clone();
@@ -639,6 +648,7 @@ impl<'a> Checker<'a> {
             methods: HashMap::new(),
             statics: HashMap::new(),
             instance: None,
+            not_copy: false,
         });
         self.types.len() - 1
     }

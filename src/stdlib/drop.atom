@@ -1,0 +1,44 @@
+/*
+ * Copyright 2026 George Elsham
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// What's done with a value once nothing has it any more, which every type
+// implements. A value that isn't `Copy` is dropped when nothing else holds
+// it: at the end of the block it's declared in, or when a `return`, `break`
+// or `continue` leaves that block first, and a `var`'s value when it's given
+// a new one. A new value that's only borrowed, as `List<Int>.new()` is in
+// `List<Int>.new().count`, is dropped once the statement it's in has run.
+// Consuming a value gives it to whatever consumed it, which drops it
+// instead. `Copy` values are copied, so they're never dropped.
+//
+// Dropping a value drops what it holds: a group's fields, the value of a
+// choice's option, or a tuple's elements. A type that holds something else,
+// such as memory it allocated, can implement `Drop` itself, as `List` does,
+// but only in the file declaring it, and without a `where`, so all of its
+// values are dropped the same way. Its `drop` runs first, then, unless it
+// consumed `self`, its fields are dropped. A type that implements it isn't
+// `Copy`, since each copy would drop what they share.
+//
+// Consuming part of a value, as in `take(pair.left)`, leaves the rest of it
+// to be dropped as usual, without its type's own `drop`, which would drop
+// all of it. So only the file declaring a type that implements `Drop`
+// itself can take its values apart.
+//
+// Calling `drop` drops a value straight away, consuming it, as in
+// `list.drop()`.
+trait Drop {
+    // Drops this value, as `Drop` says.
+    consuming fn drop()
+}

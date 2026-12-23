@@ -17,7 +17,7 @@
 use std::fmt;
 
 /// Where something is written in its file, as a range of bytes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Span {
     pub start: usize,
     pub end: usize,
@@ -198,12 +198,25 @@ pub struct TupleElement {
     pub label: Option<String>,
     pub name: Option<String>,
     pub ty: TypeName,
+    /// Whether it's a parameter written `x: consuming Type`, which consumes
+    /// its argument, rather than borrowing it. Only a function's parameters
+    /// can be.
+    pub is_consuming: bool,
+    /// Whether it's written `list: keeping Type`, in the tuple a `consuming
+    /// fn` returns, so it holds everything the function consumed, as
+    /// `Function::returns_kept` says of a whole return type.
+    pub is_keeping: bool,
     pub span: Span,
 }
 
 impl fmt::Display for TupleElement {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let ty = &self.ty;
+        let modifier = match (self.is_consuming, self.is_keeping) {
+            (true, _) => "consuming ",
+            (false, true) => "keeping ",
+            (false, false) => "",
+        };
+        let ty = format!("{modifier}{}", self.ty);
         match (&self.label, &self.name) {
             (Some(label), Some(name)) if label == name => write!(f, "{name}: {ty}"),
             (Some(label), Some(name)) => write!(f, "{label} {name}: {ty}"),
@@ -497,9 +510,17 @@ pub enum StmtKind {
     /// Self.T == some Equal<Rhs = Self.T> { ... }` or `impl ChoiceOption
     /// where Self.Value == Unit { ... }`, so that it's only for the types
     /// made from a generic type whose arguments meet its constraints.
+    ///
+    /// `impl Type with ~Copy {}` opts a type out of `Copy`, which every
+    /// other type implements, as `opts_out` says.
     Impl {
         ty: Name,
         with: Option<Name>,
+        /// Whether it's `with ~Trait`, which opts `ty` out of the trait
+        /// rather than implementing it, so it has no `where`, aliases or
+        /// functions. Only `Copy` can be opted out of, since every type
+        /// implements it unless it does.
+        opts_out: bool,
         /// Its `where` clause's constraints, separated by commas.
         constraints: Vec<Constraint>,
         /// `alias Name = Type`, giving the type of one of the trait's aliases.
@@ -580,18 +601,39 @@ pub enum StmtKind {
 }
 
 /// `fn name(label param: Type, ...) -> Type { ... }`. In an `impl` or a
-/// `trait`, it can be a `static fn`, and in the standard library, it can be
-/// a `primitive fn`, which has no body.
+/// `trait`, it can be a `static fn` or a `consuming fn`, and in the standard
+/// library, it can be a `primitive fn`, which has no body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     /// Whether it's a `static fn`, which is called on the type itself, as in
     /// `Int.zero()`, rather than a method, which is called on a value.
     pub is_static: bool,
+    /// Whether it's a `consuming fn`, a method that consumes the value it's
+    /// called on, so a value of a type that isn't `Copy` can't be used
+    /// afterwards. Other methods borrow it, so they can't consume it
+    /// themselves.
+    pub is_consuming: bool,
     pub name: String,
     pub params: Vec<TupleElement>,
     /// The return type. `fn f()` is the same as `fn f() -> Unit`,
     /// so this is `Unit` when no type is written.
     pub ret: TypeName,
+    /// Whether the return type is written `-> borrowing Type`, so what it
+    /// returns is part of `self`, which callers borrow from the value they
+    /// called it on, like a field, rather than a value of its own. Only a
+    /// method that borrows `self` can.
+    pub returns_borrowed: bool,
+    /// Whether the return type is written `-> keeping Type`, so what it
+    /// returns holds everything that was part of `self`, which it consumes,
+    /// without having freed or changed any of it. So values that were part of
+    /// `self` are part of what it returns instead. Only a `consuming fn` can
+    /// return one, or one element of a tuple it returns can be `keeping`
+    /// instead. Nothing checks that it does, so it must make sure of it,
+    /// like code using `Pointer`. A `consuming fn` whose `return`s only give
+    /// `self`, or what a call that keeps it gives, with nothing but
+    /// conditions before them, keeps it without saying so, as can one option
+    /// of a choice it returns.
+    pub returns_kept: bool,
     /// `None` for a `primitive fn`, which the compiler implements itself.
     /// In a `trait`, it's the default implementation, which an `impl` uses
     /// unless it implements the function itself, or `None` if every `impl`
@@ -599,6 +641,48 @@ pub struct Function {
     pub body: Option<Block>,
     /// Its signature, without its body.
     pub span: Span,
+}
+
+impl Function {
+    /// What holds everything it consumes, if it returns `keeping`: all of
+    /// what it returns, or the element at an index of the tuple it returns.
+    pub fn keeps(&self) -> Option<Keeps> {
+        if self.returns_kept {
+            return Some(Keeps::Whole);
+        }
+        let TypeName::Tuple(elements) = &self.ret else {
+            return None;
+        };
+        elements
+            .iter()
+            .position(|element| element.is_keeping)
+            .map(Keeps::Element)
+    }
+
+    /// Whether it says it returns `keeping` more than once, which can only be
+    /// said once.
+    pub fn keeps_more_than_once(&self) -> bool {
+        let elements = match &self.ret {
+            TypeName::Tuple(elements) => elements.as_slice(),
+            _ => &[],
+        };
+        let kept = elements.iter().filter(|element| element.is_keeping).count();
+        kept + usize::from(self.returns_kept) > 1
+    }
+}
+
+/// What holds everything a `consuming fn` that returns `keeping` consumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Keeps {
+    /// All of what it returns.
+    Whole,
+    /// The element at this index of the tuple it returns.
+    Element(usize),
+    /// When it returns some options of the choice it returns, by their
+    /// index, where in their values: all of it, or an element of the tuple it
+    /// is. It's only ever worked out from its body, which can also say where
+    /// in each option a function that returns `keeping` a choice keeps it.
+    Options(Vec<(usize, Keeps)>),
 }
 
 /// `alias Name = Type`: another name for a type, or in a `trait`, `alias

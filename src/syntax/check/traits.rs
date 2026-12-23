@@ -22,11 +22,20 @@ use super::*;
 /// Bool`, for messages.
 pub(super) fn signature_text(function: &Function) -> String {
     let params: Vec<_> = function.params.iter().map(ToString::to_string).collect();
-    let static_ = if function.is_static { "static " } else { "" };
-    let returns = if function.ret.is_unit() {
+    let static_ = match (function.is_static, function.is_consuming) {
+        (true, _) => "static ",
+        (false, true) => "consuming ",
+        (false, false) => "",
+    };
+    let borrowing = match (function.returns_borrowed, function.returns_kept) {
+        (true, _) => "borrowing ",
+        (false, true) => "keeping ",
+        (false, false) => "",
+    };
+    let returns = if function.ret.is_unit() && borrowing.is_empty() {
         String::new()
     } else {
-        format!(" -> {}", function.ret)
+        format!(" -> {borrowing}{}", function.ret)
     };
     format!(
         "{static_}fn {}({}){returns}",
@@ -68,6 +77,12 @@ impl<'a> Checker<'a> {
                 self.error(with.span, error);
             }
         }
+        // Every type implements `Copy` unless it opts out.
+        if let Some(with) = with
+            && trait_index == Some(self.std_trait("Copy"))
+        {
+            self.error(with.span, CheckError::ImplementedCopy);
+        }
         if with.is_none() {
             for alias in aliases {
                 let name = alias.name.clone();
@@ -90,18 +105,23 @@ impl<'a> Checker<'a> {
             checker.define_impl_aliases(aliases, trait_index)
         });
         let mut indexes = vec![];
+        let is_drop = trait_index == Some(self.std_trait("Drop"));
         self.in_impl(self_ty.clone(), (impl_aliases, constraints), |checker| {
             for function in functions {
                 let name = format!("{type_name}.{}", function.name);
                 let full_name = checker.full_name(&name);
-                let index = checker.declare_method(
-                    owner.as_ref(),
-                    (&function.name, &function.params, &function.ret),
-                    function.span,
-                    function.is_static,
-                    full_name,
-                );
+                let index = checker.declare_method(owner.as_ref(), function, full_name);
                 indexes.push(index);
+                // Every type has `Drop`'s `drop`, which only it can declare.
+                if function.name == "drop" && is_drop {
+                    checker.drop_fns.insert(index);
+                } else if function.name == "drop"
+                    && !function.is_static
+                    && function.params.is_empty()
+                {
+                    let error = CheckError::DropOutsideImpl(type_name.clone());
+                    checker.error(function.span, error);
+                }
                 let kind = if function.is_static {
                     FnKind::Static(self_ty.clone())
                 } else {
@@ -125,9 +145,9 @@ impl<'a> Checker<'a> {
                 pending.push((checker.cx.file, body));
             }
         });
-        if let Some((with, (trait_index, aliases))) = with.zip(trait_index.zip(impl_aliases)) {
+        if let Some((with, (trait_index, alias_types))) = with.zip(trait_index.zip(impl_aliases)) {
             let implemented: Vec<_> = functions.iter().zip(&indexes).collect();
-            self.infer_impl_aliases(ty, with, trait_index, aliases, &implemented);
+            self.infer_impl_aliases(ty, with, trait_index, alias_types, &implemented);
         }
         let mut implemented: HashMap<_, _> = functions
             .iter()
@@ -579,13 +599,7 @@ impl<'a> Checker<'a> {
             // the `impl`.
             let index = self.at_top_level(trait_file, None, |checker| {
                 checker.in_impl(self_ty.cloned(), (aliases, constraints), |checker| {
-                    checker.declare_method(
-                        owner,
-                        (&declared.name, &declared.params, &declared.ret),
-                        declared.span,
-                        declared.is_static,
-                        full_name,
-                    )
+                    checker.declare_method(owner, declared, full_name)
                 })
             });
             implemented.insert(&declared.name, index);
@@ -608,6 +622,83 @@ impl<'a> Checker<'a> {
             }
         }
         pending
+    }
+    /// Opts the type that `ty` names out of `Copy`, for `impl ty with
+    /// ~trait_name {}`, which can only opt out of `Copy`. Only the file
+    /// declaring the type can, so whether it's `Copy` never depends on which
+    /// files are checked, and a generic type opts out every type made from
+    /// it.
+    pub(super) fn opt_out(&mut self, ty: &Name, trait_name: &Name) {
+        let Some(trait_index) = self.resolve_trait(trait_name) else {
+            return;
+        };
+        if trait_index != self.std_trait("Copy") {
+            let error = CheckError::OptedOutOfTrait(trait_name.to_string());
+            self.error(trait_name.span, error);
+            return;
+        }
+        let (file, template, id) = match self.lookup_binding(ty) {
+            Ok(Binding::Generic(template)) => (self.templates[template].file, Some(template), None),
+            Ok(Binding::Alias(_)) => {
+                self.error(ty.span, CheckError::OptedOutAlias(ty.to_string()));
+                return;
+            }
+            _ => match self.resolve_named_type(ty) {
+                Some(found) => (self.types[found.id].file, None, Some(found.id)),
+                None => return,
+            },
+        };
+        if file != self.cx.file {
+            self.error(ty.span, CheckError::OptedOutElsewhere(ty.to_string()));
+            return;
+        }
+        if let Some(template) = template {
+            self.templates[template].not_copy = true;
+        }
+        if let Some(id) = id {
+            self.types[id].not_copy = true;
+        }
+    }
+    /// Makes the type that `impl ty with trait_name` is for not `Copy`, if
+    /// the trait is `Drop`, since each copy would drop what they share. Only
+    /// the file declaring the type can implement it, so a type's values are
+    /// dropped the same way everywhere, and the `impl` can't have
+    /// `constraints`, so they're dropped the same way for any arguments.
+    pub(super) fn drop_impl(
+        &mut self,
+        ty: &Name,
+        trait_name: &Name,
+        constraints: &[ast::Constraint],
+    ) {
+        let drop = self.std_trait("Drop");
+        if !matches!(self.lookup(trait_name), Ok(Binding::Trait(index)) if index == drop) {
+            return;
+        }
+        if !constraints.is_empty() {
+            self.error(ty.span, CheckError::ConstrainedDrop(ty.to_string()));
+        }
+        // Its type's errors are found when its functions are declared.
+        let (file, template, id) = match self.lookup_binding(ty) {
+            Ok(Binding::Generic(template)) => (self.templates[template].file, Some(template), None),
+            Ok(Binding::Alias(_)) => {
+                self.error(ty.span, CheckError::DropForAlias(ty.to_string()));
+                return;
+            }
+            _ => match self.trial(|checker| checker.resolve_named_type(ty)).0 {
+                Some(found) => (self.types[found.id].file, None, Some(found.id)),
+                None => return,
+            },
+        };
+        if file != self.cx.file {
+            self.error(ty.span, CheckError::DropElsewhere(ty.to_string()));
+            return;
+        }
+        if let Some(template) = template {
+            self.templates[template].not_copy = true;
+        }
+        if let Some(id) = id {
+            self.types[id].not_copy = true;
+        }
     }
     /// Finds the trait called `name`, returning its index into `traits`.
     pub(super) fn resolve_trait(&mut self, name: &Name) -> Option<usize> {
@@ -718,7 +809,13 @@ impl<'a> Checker<'a> {
             let declared = &trait_.functions[position];
             let (params, returns) = &trait_.signatures[position];
             let signature = self.functions[implemented].clone();
+            // Whether it consumes its receiver and arguments, and borrows
+            // what it returns, is part of what callers rely on, like its
+            // types.
             let same = function.is_static == declared.is_static
+                && function.is_consuming == declared.is_consuming
+                && function.returns_borrowed == declared.returns_borrowed
+                && function.keeps() == declared.keeps()
                 && signature.params.len() == params.len()
                 && signature
                     .params
@@ -726,7 +823,9 @@ impl<'a> Checker<'a> {
                     .zip(&declared.params)
                     .zip(params)
                     .all(|((found, declared), expected)| {
-                        found.label == declared.label && matches(self, &found.ty, expected)
+                        found.label == declared.label
+                            && found.consuming == declared.is_consuming
+                            && matches(self, &found.ty, expected)
                     })
                 && matches(self, &signature.returns, returns);
             if !same {

@@ -376,6 +376,125 @@ pub enum CheckError {
         trait_name: String,
         expected: String,
     },
+    /// A value of a type that isn't `Copy` was used after `by` consumed it,
+    /// which says what did, such as `` `List<Int>.append` ``.
+    UsedAfterConsumed {
+        name: String,
+        by: String,
+        when: Consumption,
+    },
+    /// A value of a type that isn't `Copy`, part of the local `whole`, was
+    /// used after `whole` was consumed by what `by` says, or given a new
+    /// value if that's `None`, on the paths `when` says.
+    UsedAfterWholeConsumed {
+        name: String,
+        whole: String,
+        by: Option<String>,
+        when: Consumption,
+    },
+    /// A value of a type that isn't `Copy` was used after `part`, which
+    /// overlaps it as `overlap` says, was consumed by what `by` says, on the
+    /// paths `when` says.
+    UsedAfterPartConsumed {
+        name: String,
+        part: String,
+        by: String,
+        when: Consumption,
+        overlap: Overlap,
+    },
+    /// A value was used after it was dropped, on the paths `when` says.
+    UsedAfterDropped { name: String, when: Consumption },
+    /// A value of a type that isn't `Copy`, part of the local `whole`, was
+    /// used after `whole` was dropped, on the paths `when` says.
+    UsedAfterWholeDropped {
+        name: String,
+        whole: String,
+        when: Consumption,
+    },
+    /// A value of a type that isn't `Copy` was consumed where it's only
+    /// borrowed.
+    ConsumedBorrowed { name: String, borrowed: Borrowed },
+    /// A value of a type that isn't `Copy` was consumed while a call it's
+    /// part of borrows it, so the call would get a value that no longer
+    /// exists.
+    ConsumedWhileLent(String),
+    /// Part of the local `whole`, shown as `name`, was consumed, but `by`,
+    /// which gave it, doesn't say where in `whole` it is, so what's left of
+    /// `whole` couldn't be dropped.
+    ConsumedUnplaced {
+        name: String,
+        whole: String,
+        by: String,
+    },
+    /// Part of a value of `ty`, which implements `Drop` itself, was
+    /// consumed outside the file declaring `ty`, which would stop the value
+    /// being dropped as `ty` says.
+    TakenApart { name: String, ty: Type },
+    /// A method that returns `borrowing` returned a value, part of `name`,
+    /// that's borrowed from something other than `self`, which its callers
+    /// would keep borrowing after it could have stopped existing.
+    ReturnedBorrowed(String),
+    /// A function whose parameters, which are `input`, aren't all `Copy` was
+    /// used as a value, whose `Fn` would borrow its arguments, which the
+    /// function could consume.
+    NotCopyFnInput(Type),
+    /// An `impl` implements `Copy`, which every type implements unless it
+    /// opts out.
+    ImplementedCopy,
+    /// An `impl` opts out of a trait other than `Copy`, which is the only
+    /// one that can be opted out of.
+    OptedOutOfTrait(String),
+    /// An `impl` opts an alias out of `Copy`, rather than the type it's for.
+    OptedOutAlias(String),
+    /// An `impl` opts a type out of `Copy` outside the file declaring it.
+    OptedOutElsewhere(String),
+    /// An `impl` implements `Drop` for an alias, rather than the type it's
+    /// for.
+    DropForAlias(String),
+    /// An `impl` implements `Drop` for a type outside the file declaring it.
+    DropElsewhere(String),
+    /// An `impl` of `Drop` has a `where`.
+    ConstrainedDrop(String),
+    /// A method with `Drop`'s `drop`'s name and no parameters was declared
+    /// outside an `impl` of `Drop`, for the type shown.
+    DropOutsideImpl(String),
+}
+
+/// Which paths to where a value is used consumed it first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consumption {
+    /// Every path, so it's never usable there.
+    Always,
+    /// Only some, such as only one block of an `if`.
+    Sometimes,
+    /// A path through an earlier run of the loop it's used in.
+    EarlierRun,
+}
+
+/// How a value overlaps another that's part of the same local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlap {
+    /// The other is part of it.
+    Holds,
+    /// They're the same value, given different names, as `left` is if it's
+    /// bound by `let left = pair.left`.
+    Same,
+    /// Where it is in the local isn't known, so they might overlap.
+    Unknown,
+}
+
+/// Why a value is borrowed, so it can't be consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Borrowed {
+    /// It's a parameter that isn't `consuming`, so the caller still has it.
+    Parameter,
+    /// It's `self` in a method that isn't a `consuming fn`.
+    SelfValue,
+    /// It's bound by a pattern from part of a borrowed value.
+    Part,
+    /// It's a top-level value, which other top-level values can use in any
+    /// order.
+    TopLevel,
 }
 
 /// What kind of member of a type something is.
@@ -891,6 +1010,184 @@ impl fmt::Display for CheckError {
             } => write!(
                 f,
                 "operator `{op}` expects a type that implements `{trait_name}`, found `{found}`"
+            ),
+            Self::UsedAfterConsumed { name, by, when } => match when {
+                Consumption::Always => {
+                    write!(f, "cannot use `{name}` because it was consumed by {by}")
+                }
+                Consumption::Sometimes => write!(
+                    f,
+                    "cannot use `{name}` because it might have been consumed by {by}"
+                ),
+                Consumption::EarlierRun => write!(
+                    f,
+                    "cannot use `{name}` because it was consumed by {by} in an earlier run of \
+                     the loop"
+                ),
+            },
+            Self::UsedAfterWholeConsumed {
+                name,
+                whole,
+                by,
+                when,
+            } => {
+                let what = match by {
+                    Some(by) => format!("consumed by {by}"),
+                    None => "given a new value".to_string(),
+                };
+                match when {
+                    Consumption::Always => write!(
+                        f,
+                        "cannot use `{name}` because it's part of `{whole}`, which was {what}"
+                    ),
+                    Consumption::Sometimes => write!(
+                        f,
+                        "cannot use `{name}` because it's part of `{whole}`, which might have \
+                         been {what}"
+                    ),
+                    Consumption::EarlierRun => write!(
+                        f,
+                        "cannot use `{name}` because it's part of `{whole}`, which was {what} in \
+                         an earlier run of the loop"
+                    ),
+                }
+            }
+            Self::UsedAfterPartConsumed {
+                name,
+                part,
+                by,
+                when,
+                overlap,
+            } => {
+                let what = match when {
+                    Consumption::Always => format!("was consumed by {by}"),
+                    Consumption::Sometimes => format!("might have been consumed by {by}"),
+                    Consumption::EarlierRun => {
+                        format!("was consumed by {by} in an earlier run of the loop")
+                    }
+                };
+                match overlap {
+                    Overlap::Holds => write!(
+                        f,
+                        "cannot use `{name}` because `{part}`, which is part of it, {what}"
+                    ),
+                    Overlap::Same => write!(
+                        f,
+                        "cannot use `{name}` because `{part}`, which is the same value, {what}"
+                    ),
+                    Overlap::Unknown => write!(
+                        f,
+                        "cannot use `{name}` because it might overlap `{part}`, which {what}"
+                    ),
+                }
+            }
+            Self::UsedAfterDropped { name, when } => match when {
+                Consumption::Always => write!(f, "cannot use `{name}` because it was dropped"),
+                Consumption::Sometimes => {
+                    write!(f, "cannot use `{name}` because it might have been dropped")
+                }
+                Consumption::EarlierRun => write!(
+                    f,
+                    "cannot use `{name}` because it was dropped in an earlier run of the loop"
+                ),
+            },
+            Self::UsedAfterWholeDropped { name, whole, when } => match when {
+                Consumption::Always => write!(
+                    f,
+                    "cannot use `{name}` because it's part of `{whole}`, which was dropped"
+                ),
+                Consumption::Sometimes => write!(
+                    f,
+                    "cannot use `{name}` because it's part of `{whole}`, which might have been \
+                     dropped"
+                ),
+                Consumption::EarlierRun => write!(
+                    f,
+                    "cannot use `{name}` because it's part of `{whole}`, which was dropped in an \
+                     earlier run of the loop"
+                ),
+            },
+            Self::ConsumedBorrowed { name, borrowed } => match borrowed {
+                Borrowed::Parameter => write!(
+                    f,
+                    "cannot consume `{name}` because it's a parameter, which is borrowed \
+                     unless it's declared `consuming`"
+                ),
+                Borrowed::SelfValue => write!(
+                    f,
+                    "cannot consume `{name}` because it's borrowed in a method that isn't a \
+                     `consuming fn`"
+                ),
+                Borrowed::Part => write!(
+                    f,
+                    "cannot consume `{name}` because it's part of a borrowed value"
+                ),
+                Borrowed::TopLevel => write!(
+                    f,
+                    "cannot consume the top-level value `{name}`, since top-level values are \
+                     only borrowed"
+                ),
+            },
+            Self::ConsumedWhileLent(name) => write!(
+                f,
+                "cannot consume `{name}` because the call it's in also borrows it"
+            ),
+            Self::ConsumedUnplaced { name, whole, by } => write!(
+                f,
+                "cannot consume `{name}` because {by} doesn't say where in `{whole}` it is, \
+                 so what's left of `{whole}` couldn't be dropped"
+            ),
+            Self::TakenApart { name, ty } => write!(
+                f,
+                "cannot consume `{name}` because it's part of a `{ty}`, which implements \
+                 `Drop` itself, so it can only be taken apart in the file declaring it"
+            ),
+            Self::ReturnedBorrowed(name) => write!(
+                f,
+                "a method that returns `borrowing` can only return part of `self`, which its \
+                 callers borrow it from, but `{name}` is borrowed from somewhere else"
+            ),
+            Self::NotCopyFnInput(input) => write!(
+                f,
+                "a function used as a value can only have `Copy` parameters, since an `Fn`'s \
+                 `call` borrows its arguments, but its parameters are `{input}`"
+            ),
+            Self::ImplementedCopy => write!(
+                f,
+                "`Copy` can't be implemented, since every type implements it unless it opts \
+                 out, as in `impl Name with ~Copy {{}}`"
+            ),
+            Self::OptedOutOfTrait(trait_name) => {
+                write!(f, "only `Copy` can be opted out of, not `{trait_name}`")
+            }
+            Self::OptedOutAlias(alias) => write!(
+                f,
+                "`{alias}` is an alias, so it can't opt out of `Copy`, but the type it's for \
+                 can, in the file declaring it"
+            ),
+            Self::OptedOutElsewhere(ty) => write!(
+                f,
+                "`{ty}` can only opt out of `Copy` in the file declaring it"
+            ),
+            Self::DropForAlias(alias) => write!(
+                f,
+                "`{alias}` is an alias, so it can't implement `Drop`, but the type it's for can, \
+                 in the file declaring it"
+            ),
+            Self::DropElsewhere(ty) => {
+                write!(
+                    f,
+                    "`{ty}` can only implement `Drop` in the file declaring it"
+                )
+            }
+            Self::ConstrainedDrop(ty) => write!(
+                f,
+                "`impl {ty} with Drop` can't have a `where`, since every value of a type is \
+                 dropped the same way"
+            ),
+            Self::DropOutsideImpl(ty) => write!(
+                f,
+                "`fn drop()` is `Drop`'s, so it can only be declared in `impl {ty} with Drop`"
             ),
         }
     }

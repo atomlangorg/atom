@@ -16,159 +16,298 @@
 
 // An ordered list of `Element`s, which grows as they're added, as in
 // `List<Int>.new()`. Its elements are next to each other in memory allocated
-// with `Pointer`, which is reallocated with more room whenever it's full.
+// with `MutablePointer`, which is reallocated with more room whenever it's
+// full.
 //
-// A `List` refers to its elements rather than holding them, so a copy of a
-// list is the same list, and changing either changes both. That's how its
-// functions can change it, even though a group can't be changed. Its memory
-// is only freed by `deallocate`, after which neither it nor any copy of it
-// can be used.
+// It isn't `Copy`, since it holds a `MutablePointer`, whose copies would
+// share its elements, so there's only ever one of a list: anything that takes
+// it, such as `let`, consumes it, after which it can't be used. Its functions
+// that change it are `consuming fn`s, which give back the changed list, as in
+// `let longer = list.append(3)`, so it reuses its memory rather than copying
+// it. `clone` gives a list with elements of its own instead. Dropping it,
+// once nothing has it, drops its elements and frees its memory.
+//
+// Its elements can be of a type that isn't `Copy` either, such as in
+// `List<List<Int>>`. `element`, `first` and `last` give an element as part
+// of the list, like a field: using it borrows the list, as in
+// `lists.first().unwrap().count` or `let inner = lists.first().unwrap()`,
+// so the list can still be used afterwards. It's read from the list's
+// memory, so where it is in the list isn't known, and the rest of the list
+// couldn't be dropped without it. So it can't be consumed, unless it's
+// `Copy`, in which case it's copied, and `remove` takes an element out
+// instead, giving back the rest of the list. A list of elements that aren't
+// `Copy` has no `clone`. `append` and `insert` keep the elements the list
+// already had, so they're part of the list they give instead, as in `lists =
+// lists.append(list)`, while `inner` from `lists.first().unwrap()` can still
+// be used. So do `remove` and `replace` when they give the same list.
 //
 // Elements are numbered from 0, so an element's index is from 0 to one less
-// than `count`. Functions given an index outside that range give `none` or
-// `false`, rather than stopping the program.
+// than `count`. Functions given an index past that give `none`, or `same`
+// along with the list, without changing anything, rather than stopping the
+// program. Where an index can't be past it, `assumeInserted`,
+// `assumeReplaced` and `assumeRemoved` give the changed list instead, so
+// changes can be chained, as in
+// `list.insert(1, at: 0).assumeInserted().remove(at: 2).assumeRemoved()`.
 group List<Element> {
-    // Where its elements are, how many there are, and how many there's room
-    // for, which are kept in memory so that every copy sees them change.
-    header: Pointer<(elements: Pointer<Element>, count: Int, capacity: Int)>
+    // Where its elements are.
+    elements: MutablePointer<Element>
+    // How many elements it has.
+    count: IntU
+    // How many elements there's room for before it needs reallocating.
+    capacity: IntU
 }
 
 impl List {
     // A list with no elements.
     static fn new() -> Self {
-        let elements = Pointer<Self.Element>.allocate(count: 0)
-        let header = Pointer<(
-            elements: Pointer<Self.Element>,
-            count: Int,
-            capacity: Int,
-        )>.allocate(count: 1)
-        header.write((elements: elements, count: 0, capacity: 0))
-        return Self { header: header }
-    }
-
-    // How many elements it has.
-    fn count() -> Int {
-        return self.header.read().count
+        return Self {
+            elements: MutablePointer<Self.Element>.allocate(count: 0),
+            count: 0,
+            capacity: 0,
+        }
     }
 
     // Whether it has no elements.
     fn isEmpty() -> Bool {
-        return self.count() == 0
+        return self.count == 0
     }
 
-    // The element at `index`, or `none` if there isn't one.
-    fn element(at index: Int) -> Option<Self.Element> {
-        let header = self.header.read()
-        if index < 0 | index >= header.count {
+    // The element at `index`, or `none` if there isn't one, which is part of
+    // the list.
+    fn element(at index: IntU) -> borrowing Option<Self.Element> {
+        if index >= self.count {
             return .none.new()
         }
-        return .some.new(header.elements.offset(by: index).read())
+        return .some.new(self.elements.offset(by: IntS.new(index).unwrap()).read())
     }
 
-    // The first element, or `none` if it's empty.
-    fn first() -> Option<Self.Element> {
+    // The first element, or `none` if it's empty, which is part of the list.
+    fn first() -> borrowing Option<Self.Element> {
         return self.element(at: 0)
     }
 
-    // The last element, or `none` if it's empty.
-    fn last() -> Option<Self.Element> {
-        return self.element(at: self.count() - 1)
-    }
-
-    // Replaces the element at `index` with `element`, giving the one it
-    // replaced, or `none`, without changing anything, if there isn't one.
-    fn replace(
-        at index: Int,
-        with element: Self.Element,
-    ) -> Option<Self.Element> {
-        let header = self.header.read()
-        if index < 0 | index >= header.count {
+    // The last element, or `none` if it's empty, which is part of the list.
+    fn last() -> borrowing Option<Self.Element> {
+        if self.isEmpty() {
             return .none.new()
         }
-        let slot = header.elements.offset(by: index)
-        let replaced = slot.read()
-        slot.write(element)
-        return .some.new(replaced)
+        return self.element(at: self.count - 1)
     }
 
-    // Adds `element` to the end.
-    fn append(_ element: Self.Element) {
-        self.insert(element, at: self.count())
+    // Replaces the element at `index` with `element`, giving the list along
+    // with the element it replaced as `changed`, or the same list along with
+    // `element` as `same`, without changing anything, if there isn't one.
+    // `same` keeps the elements as they were, so what was part of the list
+    // is part of `same`'s `list`, while `changed` ends it.
+    consuming fn replace(
+        at index: IntU,
+        with element: consuming Self.Element,
+    ) -> ListAfterReplace<Self.Element> {
+        if index >= self.count {
+            return .same.new((list: self, replacing: element))
+        }
+        let slot = self.elements.offset(by: IntS.new(index).unwrap())
+        let replaced = slot.read()
+        slot.write(element)
+        return .changed.new((list: self, replaced: replaced))
+    }
+
+    // Adds `element` to the end, giving the longer list, which keeps the
+    // other elements as they were, like `insert`.
+    consuming fn append(_ element: consuming Self.Element) -> Self {
+        // `count` is never past the end, so it's always `changed`.
+        return self.insert(element, at: self.count).assumeInserted()
     }
 
     // Adds `element` at `index`, moving the elements from there on along by
-    // one, and gives `true`. `index` can also be `count`, which adds it to the
-    // end. Gives `false`, without changing anything, if it's outside that
-    // range.
-    fn insert(_ element: Self.Element, at index: Int) -> Bool {
-        let header = self.header.read()
-        if index < 0 | index > header.count {
-            return false
+    // one, giving the longer list as `changed`. `index` can also be `count`,
+    // which adds it to the end. Gives the same list as `same`, without
+    // changing anything, along with `element` as `inserting`, if it's past
+    // that. Either way, the list keeps the other elements as they were, even
+    // if it moves them to more memory, so what was part of it is part of
+    // whichever list it gives.
+    consuming fn insert(
+        _ element: consuming Self.Element,
+        at index: IntU,
+    ) -> keeping ListAfterInsert<Self.Element> {
+        if index > self.count {
+            return .same.new((list: self, inserting: element))
         }
-        var elements = header.elements
-        var capacity = header.capacity
+        let count = self.count
+        var capacity = self.capacity
+        // Taking its elements consumes it, so its other fields are read
+        // first.
+        var elements = self.elements
         // Doubling the room when it's full means adding an element takes the
         // same time on average, however many there are.
-        if header.count == capacity {
+        if count == capacity {
             if capacity == 0 {
                 capacity = 4
             } else {
                 capacity = capacity * 2
             }
-            elements = elements.reallocate(count: IntU.new(capacity).unwrap())
+            elements = elements.reallocate(count: capacity)
         }
-        let moved = IntU.new(header.count - index).unwrap()
-        let slot = elements.offset(by: index)
-        slot.copy(count: moved, to: slot.offset(by: 1))
+        let slot = elements.offset(by: IntS.new(index).unwrap())
+        slot.copy(count: count - index, to: slot.offset(by: 1))
         slot.write(element)
-        self.header.write((
+        let list = Self {
             elements: elements,
-            count: header.count + 1,
+            count: count + 1,
             capacity: capacity,
-        ))
-        return true
+        }
+        return .changed.new(list)
     }
 
     // Removes the element at `index`, moving the elements after it back by
-    // one, and gives it, or `none`, without changing anything, if there isn't
-    // one.
-    fn remove(at index: Int) -> Option<Self.Element> {
-        let header = self.header.read()
-        if index < 0 | index >= header.count {
-            return .none.new()
+    // one, giving the list without it along with the element as `changed`,
+    // or the same list as `same`, without changing anything, if there isn't
+    // one. `same` keeps the elements as they were, so what was part of the
+    // list is part of `same`, while `changed` ends it.
+    consuming fn remove(at index: IntU) -> ListAfterRemove<Self.Element> {
+        if index >= self.count {
+            return .same.new(self)
         }
-        let slot = header.elements.offset(by: index)
+        let slot = self.elements.offset(by: IntS.new(index).unwrap())
         let removed = slot.read()
-        let moved = IntU.new(header.count - index - 1).unwrap()
-        slot.offset(by: 1).copy(count: moved, to: slot)
-        self.header.write((
-            elements: header.elements,
-            count: header.count - 1,
-            capacity: header.capacity,
-        ))
-        return .some.new(removed)
+        slot.offset(by: 1).copy(count: self.count - index - 1, to: slot)
+        let count = self.count - 1
+        let capacity = self.capacity
+        let list = Self {
+            elements: self.elements,
+            count: count,
+            capacity: capacity,
+        }
+        return .changed.new((list: list, removed: removed))
     }
 
-    // Removes the last element and gives it, or `none` if it's empty.
-    fn removeLast() -> Option<Self.Element> {
-        return self.remove(at: self.count() - 1)
+    // Removes the last element, like `remove`, giving the same list if it's
+    // empty.
+    consuming fn removeLast() -> ListAfterRemove<Self.Element> {
+        if self.isEmpty() {
+            return .same.new(self)
+        }
+        return self.remove(at: self.count - 1)
     }
 
-    // Removes every element, keeping the memory they were in for the
-    // elements added next.
-    fn removeAll() {
-        let header = self.header.read()
-        self.header.write((
-            elements: header.elements,
+    // Removes every element, dropping them, giving the empty list, which
+    // keeps the memory they were in for the elements added next.
+    consuming fn removeAll() -> Self {
+        var index: IntU = 0
+        loop {
+            if index == self.count {
+                break
+            }
+            // Nothing reads the element from the list again, so the copy
+            // read is the only one left to drop.
+            self.elements.offset(by: IntS.new(index).unwrap()).read().drop()
+            index = index + 1
+        }
+        let capacity = self.capacity
+        return Self {
+            elements: self.elements,
             count: 0,
-            capacity: header.capacity,
-        ))
+            capacity: capacity,
+        }
     }
+}
 
-    // Frees the memory the list is in, after which neither it nor any copy of
-    // it can be used.
-    fn deallocate() {
-        self.header.read().elements.deallocate()
-        self.header.deallocate()
+// Dropping a list drops its elements, then frees the memory they were in.
+impl List with Drop {
+    consuming fn drop() {
+        // Taking `elements` from what `removeAll` gives consumes that list
+        // without dropping it, which would drop it again.
+        self.removeAll().elements.deallocate()
+    }
+}
+
+// Only a list of `Copy` elements can be copied, since copying another
+// element would leave two of it.
+impl List where Self.Element == some Copy {
+    // A list with the same elements, in memory of its own, so changing
+    // either doesn't change the other.
+    fn clone() -> Self {
+        let elements = MutablePointer<Self.Element>.allocate(count: self.count)
+        self.elements.copy(count: self.count, to: elements)
+        return Self {
+            elements: elements,
+            count: self.count,
+            capacity: self.count,
+        }
+    }
+}
+
+// What `List`'s `insert` gives: the same list, along with the element it
+// was inserting, if the index was past its end, or the list with the
+// element added.
+choice ListAfterInsert<Element> {
+    same: (list: List<Element>, inserting: Element)
+    changed: List<Element>
+}
+
+impl ListAfterInsert {
+    // The list with the element added, for when the index can't have been
+    // past its end, as in `list.insert(1, at: 0).assumeInserted()`. Stops
+    // the program with `exit` if it's `same`. It keeps what the list kept,
+    // so what was part of the list is part of it.
+    consuming fn assumeInserted() -> keeping List<Self.Element> {
+        match self {
+            .same.new(_) => {
+                exit()
+            }
+            .changed.new(let list) => {
+                return list
+            }
+        }
+    }
+}
+
+// What `List`'s `replace` gives: the same list, along with the element it
+// was replacing with, if the index was past its end, or the list with the
+// element replaced, along with the element it replaced.
+choice ListAfterReplace<Element> {
+    same: (list: List<Element>, replacing: Element)
+    changed: (list: List<Element>, replaced: Element)
+}
+
+impl ListAfterReplace {
+    // The list with the element replaced, for when the index can't have
+    // been past its end, as in `list.replace(at: 0, with: 1).assumeReplaced()`.
+    // Stops the program with `exit` if it's `same`. It drops the element it
+    // replaced, which `match` can take instead.
+    consuming fn assumeReplaced() -> List<Self.Element> {
+        match self {
+            .same.new(_) => {
+                exit()
+            }
+            .changed.new((list: let list, replaced: _)) => {
+                return list
+            }
+        }
+    }
+}
+
+// What `List`'s `remove` gives: the same list, if it had no element to
+// remove, or the list without the element, along with the element, which is
+// the caller's.
+choice ListAfterRemove<Element> {
+    same: List<Element>
+    changed: (list: List<Element>, removed: Element)
+}
+
+impl ListAfterRemove {
+    // The list without the element, for when the index can't have been past
+    // its end, as in `list.remove(at: 0).assumeRemoved()`. Stops the program
+    // with `exit` if it's `same`. It drops the element, which `match` can
+    // take instead.
+    consuming fn assumeRemoved() -> List<Self.Element> {
+        match self {
+            .same.new(_) => {
+                exit()
+            }
+            .changed.new((list: let list, removed: _)) => {
+                return list
+            }
+        }
     }
 }

@@ -123,6 +123,18 @@ pub enum Token<'src> {
     Trait,
     #[token("static")]
     Static,
+    /// Before `fn`, a method that consumes the value it's called on, and
+    /// before a parameter's type, a parameter that consumes its argument.
+    #[token("consuming")]
+    Consuming,
+    /// Before a method's return type, what it returns is part of the value
+    /// it's called on, which it borrows.
+    #[token("borrowing")]
+    Borrowing,
+    /// Before a `consuming fn`'s return type, or one element of it, what it
+    /// returns holds everything it consumed.
+    #[token("keeping")]
+    Keeping,
     /// The value a method was called on, inside an `impl`.
     #[token("self")]
     SelfValue,
@@ -146,6 +158,10 @@ pub enum Token<'src> {
     Slash,
     #[token("!")]
     Bang,
+    /// Before a trait in an `impl`, as in `impl List with ~Copy {}`, opts
+    /// the type out of it.
+    #[token("~")]
+    Tilde,
     #[token("&")]
     Amp,
     #[token("|")]
@@ -279,6 +295,9 @@ impl fmt::Display for Token<'_> {
             Self::Impl => write!(f, "impl"),
             Self::Trait => write!(f, "trait"),
             Self::Static => write!(f, "static"),
+            Self::Consuming => write!(f, "consuming"),
+            Self::Borrowing => write!(f, "borrowing"),
+            Self::Keeping => write!(f, "keeping"),
             Self::SelfValue => write!(f, "self"),
             Self::SelfType => write!(f, "Self"),
             Self::Ident(name) | Self::Path(name) => write!(f, "{name}"),
@@ -287,6 +306,7 @@ impl fmt::Display for Token<'_> {
             Self::Star => write!(f, "*"),
             Self::Slash => write!(f, "/"),
             Self::Bang => write!(f, "!"),
+            Self::Tilde => write!(f, "~"),
             Self::Amp => write!(f, "&"),
             Self::Pipe => write!(f, "|"),
             Self::DotAmp => write!(f, ".&"),
@@ -671,6 +691,26 @@ mod tests {
                 Token::RBrace,
                 Token::Ident("implement"),
                 Token::Ident("selfish"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_ownership_modifiers_and_opting_out() {
+        assert_eq!(
+            lex("consuming fn consumingly borrowing borrowingly keeping with ~Copy !~"),
+            vec![
+                Token::Consuming,
+                Token::Fn,
+                Token::Ident("consumingly"),
+                Token::Borrowing,
+                Token::Ident("borrowingly"),
+                Token::Keeping,
+                Token::Ident("with"),
+                Token::Tilde,
+                Token::Ident("Copy"),
+                Token::Bang,
+                Token::Tilde,
             ]
         );
     }

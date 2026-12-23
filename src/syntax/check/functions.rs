@@ -27,23 +27,32 @@ impl<'a> Checker<'a> {
         params: &'a [TupleElement],
         ret: &TypeName,
     ) -> usize {
-        let index = self.signature(params, ret, self.full_name(name));
+        let index = self.signature(params, ret, self.full_name(name), (false, false, None));
         self.declare(name, span, Binding::Function(index));
         index
     }
-    /// Declares a method or static function of `owner`, the type whose
-    /// `impl` declares it, which is `None` if it's unknown, returning its
-    /// index into `functions`.
+    /// Declares `function`, a method or static function of `owner`, the type
+    /// whose `impl` declares it, which is `None` if it's unknown, as
+    /// `full_name`, returning its index into `functions`.
     pub(super) fn declare_method(
         &mut self,
         owner: Option<&Type>,
-        method: (&'a String, &'a [TupleElement], &TypeName),
-        span: Span,
-        is_static: bool,
+        function: &'a Function,
         full_name: String,
     ) -> usize {
-        let (name, params, ret) = method;
-        let index = self.signature(params, ret, full_name);
+        let Function {
+            is_static,
+            is_consuming,
+            name,
+            params,
+            ret,
+            returns_borrowed,
+            span,
+            ..
+        } = function;
+        let (is_static, span) = (*is_static, *span);
+        let ownership = (*is_consuming, *returns_borrowed, function.keeps());
+        let index = self.signature(params, ret, full_name, ownership);
         let Some(owner) = owner else {
             return index;
         };
@@ -97,12 +106,15 @@ impl<'a> Checker<'a> {
         index
     }
     /// Resolves the parameter and return types of the function called
-    /// `full_name`, returning its index into `functions`.
+    /// `full_name`, which is a `consuming fn` if `consuming`, returns
+    /// `borrowing` if `returns_borrowed`, and keeps what it consumes as
+    /// `keeps` says, returning its index into `functions`.
     pub(super) fn signature(
         &mut self,
         params: &'a [TupleElement],
         ret: &TypeName,
         full_name: String,
+        (consuming, returns_borrowed, keeps): (bool, bool, Option<Keeps>),
     ) -> usize {
         let params = params
             .iter()
@@ -117,6 +129,9 @@ impl<'a> Checker<'a> {
             returns,
             template,
             constraints: self.cx.constraints,
+            consuming,
+            returns_borrowed,
+            keeps,
         });
         self.lowered_functions.push(None);
         self.functions.len() - 1
@@ -138,6 +153,8 @@ impl<'a> Checker<'a> {
             name: full_name,
             params,
             returns,
+            consuming,
+            returns_borrowed,
             ..
         } = self.functions[index].clone();
 
@@ -150,10 +167,26 @@ impl<'a> Checker<'a> {
             full_name: full_name.clone(),
             returns: returns.clone(),
             is_static: matches!(kind, FnKind::Static(_)),
+            // Parsing only lets a method that borrows `self` return
+            // `borrowing`, whose `self` is what it returns part of.
+            returns_borrowed: returns_borrowed && matches!(kind, FnKind::Method(_)) && !consuming,
+            returning: None,
+            matching: None,
             locals: vec![],
             loops: vec![],
+            borrowed: HashMap::new(),
+            copying_out: None,
+            lent: vec![],
+            path_base: None,
+            returned: vec![],
+            flow: Flow::default(),
+            drops: vec![],
+            statement_scope: 0,
+            temps: vec![],
+            stashed: HashMap::new(),
+            drops_self: self.drop_fns.contains(&index),
         });
-        self.cx.scopes.push(HashMap::new());
+        self.enter_scope();
         let outer_impl_type = match &kind {
             FnKind::Method(ty) | FnKind::Static(ty) => self.cx.impl_type.replace(ty.clone()),
             FnKind::Function => self.cx.impl_type.clone(),
@@ -167,29 +200,49 @@ impl<'a> Checker<'a> {
         };
 
         // `self` is a keyword, so it can't clash with a parameter. Like any
-        // other value, functions nested in the method can't use it.
+        // other value, functions nested in the method can't use it. It's
+        // borrowed from the caller, along with the parameters, unless they're
+        // consumed.
+        let mut borrowed = HashMap::new();
         if let FnKind::Method(ty) = kind {
-            self.declare_local("self", span, Mutability::Let, ty);
+            let local = self.declare_local("self", span, Mutability::Let, ty);
+            if !consuming {
+                borrowed.insert(local, Borrowed::SelfValue);
+            }
         }
         // A parameter without a name still takes its place, but can't be
         // used.
         for param in params {
-            match param.name {
-                Some(name) => {
-                    self.declare_local(name, param.span, Mutability::Let, param.ty);
-                }
-                None => {
-                    self.add_local(param.ty);
-                }
+            let local = match param.name {
+                Some(name) => self.declare_local(name, param.span, Mutability::Let, param.ty),
+                None => self.add_local(param.ty),
+            };
+            if !param.consuming {
+                borrowed.insert(local, Borrowed::Parameter);
             }
         }
+        self.cx.current_fn.as_mut().expect("set above").borrowed = borrowed;
         let param_count = self.cx.current_fn.as_ref().expect("set above").locals.len();
         let (mut lowered, returns_always) = self.stmts(body);
+        // Its parameters, and the values declared at its top level, are
+        // dropped before it finishes without a `return`, which drops them
+        // itself.
+        lowered.extend(self.exit_scope(returns_always));
 
-        self.cx.scopes.pop();
-        let locals = std::mem::replace(&mut self.cx.current_fn, outer_fn)
-            .expect("set above")
-            .locals;
+        let FnContext {
+            locals,
+            returned,
+            returns_borrowed,
+            ..
+        } = std::mem::replace(&mut self.cx.current_fn, outer_fn).expect("set above");
+        // Callers can take what it returns out of what they call it on if
+        // it's always at the same place there.
+        if returns_borrowed
+            && let Some(Some(place)) = returned.first()
+            && returned.iter().all(|other| other.as_ref() == Some(place))
+        {
+            self.places.insert(index, place.clone());
+        }
         self.cx.fn_scope_start = outer_scope_start;
         self.cx.impl_type = outer_impl_type;
         self.cx.impl_aliases = outer_impl_aliases;
@@ -307,13 +360,16 @@ impl<'a> Checker<'a> {
                     ty: args[0].id,
                 }
             }
-            (Some("RawPointer"), "allocate") => ir::PrimitiveFn::Allocate,
-            (Some("RawPointer"), "allocateZeroed") => ir::PrimitiveFn::AllocateZeroed,
-            (Some("RawPointer"), "reallocate") => ir::PrimitiveFn::Reallocate,
-            (Some("RawPointer"), "deallocate") => ir::PrimitiveFn::Deallocate,
-            (Some("RawPointer"), "copy") => ir::PrimitiveFn::Copy,
-            (Some("Pointer"), "read") => ir::PrimitiveFn::Read,
-            (Some("Pointer"), "write") => ir::PrimitiveFn::Write,
+            (Some("MutableRawPointer"), "allocate") => ir::PrimitiveFn::Allocate,
+            (Some("MutableRawPointer"), "allocateZeroed") => ir::PrimitiveFn::AllocateZeroed,
+            (Some("MutableRawPointer"), "reallocate") => ir::PrimitiveFn::Reallocate,
+            (Some("MutableRawPointer"), "deallocate") => ir::PrimitiveFn::Deallocate,
+            // Both raw pointers only hold their address, so either can be
+            // copied from.
+            (Some("RawPointer" | "MutableRawPointer"), "copy") => ir::PrimitiveFn::Copy,
+            // Both pointers only hold their raw pointer.
+            (Some("Pointer" | "MutablePointer"), "read") => ir::PrimitiveFn::Read,
+            (Some("MutablePointer"), "write") => ir::PrimitiveFn::Write,
             _ => panic!("the compiler doesn't know how to implement `{shown}`"),
         };
         // Like any method, `self` is its first local.
@@ -415,6 +471,14 @@ impl<'a> Checker<'a> {
         let Some(ty) = self.function_type(&function, span) else {
             return Typed::UNKNOWN;
         };
+        // Its `Fn`'s `call` borrows the tuple of its arguments, which it
+        // would give to the function, which could consume them.
+        if let Some((_, args)) = self.found_args(&ty)
+            && !self.is_copy(&args[0])
+        {
+            self.error(span, CheckError::NotCopyFnInput(args[0].clone()));
+            return Typed::UNKNOWN;
+        }
         let pointer = ir::Expr::Construct {
             group: self.std_type("RawPointer").id,
             fields: vec![ir::Expr::FunctionAddress(self.callee(function, span))],
