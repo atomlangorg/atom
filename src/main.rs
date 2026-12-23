@@ -48,8 +48,9 @@ enum Command {
         /// The program's root directory, which has `main.atom` in it.
         #[arg(default_value = ".")]
         dir: PathBuf,
-        /// Where to write the executable. By default, it's written to the
-        /// program's root directory, named after that directory.
+        /// Where to write the executable. By default, it's written to an
+        /// `output` directory in the program's root directory, named after
+        /// the root directory.
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -123,7 +124,7 @@ fn run(dir: &Path) -> Result<ExitCode, Failed> {
 }
 
 /// Where `atom build` writes the executable for the program in `dir` if
-/// it's not told where: in `dir`, named after it.
+/// it's not told where: in `dir`'s `output` directory, named after `dir`.
 fn default_output(dir: &Path) -> PathBuf {
     let name = dir
         .canonicalize()
@@ -133,7 +134,8 @@ fn default_output(dir: &Path) -> PathBuf {
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "main".to_string());
-    dir.join(format!("{name}{}", env::consts::EXE_SUFFIX))
+    dir.join("output")
+        .join(format!("{name}{}", env::consts::EXE_SUFFIX))
 }
 
 /// Builds the program in `dir` into an executable at `output`.
@@ -296,7 +298,9 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             output,
-            program.join(format!("hello{}", env::consts::EXE_SUFFIX))
+            program
+                .join("output")
+                .join(format!("hello{}", env::consts::EXE_SUFFIX))
         );
     }
 }

@@ -19,7 +19,7 @@ A program is a directory with a `main.atom` file declaring `fn main() -> Int`. B
 cargo install --path .
 
 atom run path/to/program    # Builds the program and runs it
-atom build path/to/program  # Builds an executable, named after the directory, inside it
+atom build path/to/program  # Builds `path/to/program/output/program`
 atom build -o app           # Builds the program in the current directory into `./app`
 atom check path/to/program  # Reports errors without building
 ```
