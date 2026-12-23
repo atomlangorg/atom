@@ -71,6 +71,10 @@ impl IntU64 with IntegerDivide {
     primitive fn idiv(_ divisor: Self) -> Self
 }
 
+impl IntU64 with Remainder {
+    primitive fn remainder(by rhs: Self) -> Self
+}
+
 impl IntU64 with BitAnd {
     primitive fn bitAnd(_ rhs: Self) -> Self
 }

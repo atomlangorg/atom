@@ -107,6 +107,7 @@ pub(super) fn has_own_type(expr: &Expr) -> bool {
             | BinOp::Sub
             | BinOp::Mul
             | BinOp::Div
+            | BinOp::Rem
             | BinOp::BitAnd
             | BinOp::BitOr
             | BinOp::BitXor,

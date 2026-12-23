@@ -235,6 +235,7 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    Rem,
     Eq,
     Ne,
     Lt,
@@ -251,11 +252,12 @@ pub enum BinOp {
 }
 
 impl BinOp {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Add,
         Self::Sub,
         Self::Mul,
         Self::Div,
+        Self::Rem,
         Self::Eq,
         Self::Ne,
         Self::Lt,
@@ -277,6 +279,7 @@ impl BinOp {
             Self::Sub => "-",
             Self::Mul => "*",
             Self::Div => "/",
+            Self::Rem => "%",
             Self::Eq => "==",
             Self::Ne => "!=",
             Self::Lt => "<",
@@ -302,6 +305,7 @@ impl BinOp {
             Self::Sub => ("Subtract", "subtract"),
             Self::Mul => ("Multiply", "multiply"),
             Self::Div => ("Divide", "divide"),
+            Self::Rem => ("Remainder", "remainder"),
             Self::Eq => ("Equal", "isEqual"),
             Self::Ne => ("Equal", "isNotEqual"),
             Self::Lt => ("Compare", "isLess"),

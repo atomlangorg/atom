@@ -74,6 +74,10 @@ impl IntS with IntegerDivide {
     primitive fn idiv(_ divisor: Self) -> Self
 }
 
+impl IntS with Remainder {
+    primitive fn remainder(by rhs: Self) -> Self
+}
+
 impl IntS with Negate {
     primitive fn negate() -> Self
 }

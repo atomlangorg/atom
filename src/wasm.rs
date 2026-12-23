@@ -894,7 +894,7 @@ impl<'a> Codegen<'a> {
                 }
             },
             PrimitiveFn::IntDivide { signed } => {
-                self.divide(signed, arg_width(self, 0), args);
+                self.divide(false, signed, arg_width(self, 0), args);
             }
             PrimitiveFn::Unary(op) => {
                 let width = arg_width(self, 0);
@@ -1180,6 +1180,7 @@ impl<'a> Codegen<'a> {
             (BinOp::Add | BinOp::Sub | BinOp::Mul, _) => {
                 return self.arithmetic(op, signed, width, args);
             }
+            (BinOp::Rem, _) => return self.divide(true, signed, width, args),
             (BinOp::Eq, _) => (Op::I32Eq, Op::I64Eq),
             (BinOp::Ne, _) => (Op::I32Ne, Op::I64Ne),
             (BinOp::Lt, true) => (Op::I32LtS, Op::I64LtS),
@@ -1284,10 +1285,11 @@ impl<'a> Codegen<'a> {
         self.release(operands);
     }
 
-    /// Divides `args`, rounding towards zero. Dividing by zero stops the
-    /// program, and so does dividing the smallest signed integer by -1, which
-    /// overflows.
-    fn divide(&mut self, signed: bool, width: IntWidth, args: &[Expr]) {
+    /// Divides `args`, rounding towards zero, giving what's left over if
+    /// `remainder` is set. Dividing by zero stops the program, and so does
+    /// dividing the smallest signed integer by -1, which overflows, though
+    /// its remainder is just 0.
+    fn divide(&mut self, remainder: bool, signed: bool, width: IntWidth, args: &[Expr]) {
         for arg in args {
             self.expr(arg);
         }
@@ -1297,7 +1299,7 @@ impl<'a> Codegen<'a> {
         };
         self.is(width, rhs, 0);
         self.stop_if(Stop::DivisionByZero);
-        if signed {
+        if signed && !remainder {
             self.is(width, lhs, smallest(width));
             // -1 is all ones.
             self.is(width, rhs, u64::MAX >> (64 - width.bits()));
@@ -1310,11 +1312,14 @@ impl<'a> Codegen<'a> {
                 self.extend_sign(width);
             }
         }
+        match (remainder, signed) {
+            (false, true) => self.op(width, Op::I32DivS, Op::I64DivS),
+            (false, false) => self.op(width, Op::I32DivU, Op::I64DivU),
+            (true, true) => self.op(width, Op::I32RemS, Op::I64RemS),
+            (true, false) => self.op(width, Op::I32RemU, Op::I64RemU),
+        }
         if signed {
-            self.op(width, Op::I32DivS, Op::I64DivS);
             self.truncate(width);
-        } else {
-            self.op(width, Op::I32DivU, Op::I64DivU);
         }
         self.release(operands);
     }
@@ -2077,7 +2082,7 @@ pub(crate) mod tests {
             if min < 0 {
                 operands.extend([-1, -2]);
             }
-            for op in ["a + b", "a - b", "a * b", "a.idiv(b)"] {
+            for op in ["a + b", "a - b", "a * b", "a.idiv(b)", "a % b"] {
                 let mut cases = vec![];
                 let mut expected = vec![];
                 for &a in &operands {
@@ -2088,7 +2093,8 @@ pub(crate) mod tests {
                             // Only 128 bits are too few, which is too many for
                             // any of the types anyway.
                             "a * b" => Some(a.saturating_mul(b)),
-                            _ => a.checked_div(b),
+                            "a.idiv(b)" => a.checked_div(b),
+                            _ => a.checked_rem(b),
                         };
                         let (result, outcome) = match result {
                             None => (0, Err(Stop::DivisionByZero)),

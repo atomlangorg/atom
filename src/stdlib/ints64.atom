@@ -71,6 +71,10 @@ impl IntS64 with IntegerDivide {
     primitive fn idiv(_ divisor: Self) -> Self
 }
 
+impl IntS64 with Remainder {
+    primitive fn remainder(by rhs: Self) -> Self
+}
+
 impl IntS64 with Negate {
     primitive fn negate() -> Self
 }

@@ -21,10 +21,11 @@
 // outside a type's range stops the program, and so does dividing by zero.
 // Integers are divided with `idiv`, from `IntegerDivide`, rather than `/`, so
 // it's clear the result is a whole number. It rounds towards zero, so
-// `7.idiv(2)` is `3`, and `(-7).idiv(2)` is `-3`. Only signed integers can be
-// negated, and only unsigned integers can be shifted, with `.<` and `.>`, by
-// an `Int`, which stops the program if the amount isn't from 0 to N - 1, or if
-// `.<` shifts off a `1`.
+// `7.idiv(2)` is `3`, and `(-7).idiv(2)` is `-3`. What's left over is given by
+// `%`, which has the sign of the integer being divided, so `7 % 2` is `1`, and
+// `-7 % 2` is `-1`. Only signed integers can be negated, and only unsigned
+// integers can be shifted, with `.<` and `.>`, by an `Int`, which stops the
+// program if the amount isn't from 0 to N - 1, or if `.<` shifts off a `1`.
 //
 // Integers are equal if they hold the same value, and are ordered by their
 // values. Their operators work on two of the same type, except that shifts

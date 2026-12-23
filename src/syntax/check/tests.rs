@@ -670,6 +670,34 @@ fn integers_are_divided_with_idiv() {
 }
 
 #[test]
+fn every_integer_type_has_a_remainder() {
+    for name in [
+        "Int", "IntS", "IntS8", "IntS16", "IntS32", "IntS64", "IntU", "IntU8", "IntU16", "IntU32",
+        "IntU64",
+    ] {
+        // Literals take their type from the other operand, or from how the
+        // result is used.
+        let src = format!(
+            "
+            let a: {name} = 7 % 2
+            let b: {name} = a % 2
+            let c: {name} = 7 % a
+            let d: {name} = a.remainder(by: b)
+            "
+        );
+        assert_eq!(check_body(&src), Ok(()), "{name}");
+    }
+    assert_eq!(
+        check_body("let x = 7 % true"),
+        Err(vec![invalid_operand("%")])
+    );
+    assert_eq!(
+        check_body("let x = true % false"),
+        Err(vec![not_implemented("%")])
+    );
+}
+
+#[test]
 fn rejects_assignment_of_different_type() {
     assert_eq!(
         check_body("var x = 1\nx = true"),
