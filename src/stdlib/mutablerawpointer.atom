@@ -19,8 +19,8 @@
 // can change the memory, and resizing or freeing the memory consumes it, so
 // it can't be used afterwards. Dropping it frees the memory, so memory is
 // freed once nothing has the pointer to it. Addresses offset from it are part
-// of it, so they can't be used afterwards either, and dropping them doesn't
-// free anything. A `RawPointer` to where it points, made with
+// of it, so they can't be used afterwards either, and can't be consumed, so
+// they're never freed themselves. A `RawPointer` to where it points, made with
 // `RawPointer.new`, can only read what's there, and is `Copy`.
 group MutableRawPointer {
     address: IntU

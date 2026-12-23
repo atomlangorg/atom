@@ -177,6 +177,8 @@ impl<'a> Checker<'a> {
             borrowed: HashMap::new(),
             copying_out: None,
             lent: vec![],
+            path_base: None,
+            returned: vec![],
             flow: Flow::default(),
             drops: vec![],
             statement_scope: 0,
@@ -227,9 +229,20 @@ impl<'a> Checker<'a> {
         // itself.
         lowered.extend(self.exit_scope(returns_always));
 
-        let locals = std::mem::replace(&mut self.cx.current_fn, outer_fn)
-            .expect("set above")
-            .locals;
+        let FnContext {
+            locals,
+            returned,
+            returns_borrowed,
+            ..
+        } = std::mem::replace(&mut self.cx.current_fn, outer_fn).expect("set above");
+        // Callers can take what it returns out of what they call it on if
+        // it's always at the same place there.
+        if returns_borrowed
+            && let Some(Some(place)) = returned.first()
+            && returned.iter().all(|other| other.as_ref() == Some(place))
+        {
+            self.places.insert(index, place.clone());
+        }
         self.cx.fn_scope_start = outer_scope_start;
         self.cx.impl_type = outer_impl_type;
         self.cx.impl_aliases = outer_impl_aliases;

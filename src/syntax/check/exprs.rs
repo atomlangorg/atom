@@ -151,7 +151,9 @@ impl<'a> Checker<'a> {
             },
             ExprKind::Var(name) => match self.lookup(name) {
                 Ok(Binding::Value { ty, local, .. }) => {
-                    self.use_local(local, &name.to_string(), span);
+                    if !self.path_base(span) {
+                        self.use_local(local, &name.to_string(), span);
+                    }
                     Typed {
                         ty,
                         expr: ir::Expr::Local(local),
@@ -231,7 +233,9 @@ impl<'a> Checker<'a> {
                 };
                 match self.lookup(&name) {
                     Ok(Binding::Value { ty, local, .. }) => {
-                        self.use_local(local, "self", span);
+                        if !self.path_base(span) {
+                            self.use_local(local, "self", span);
+                        }
                         Typed {
                             ty,
                             expr: ir::Expr::Local(local),
@@ -796,8 +800,29 @@ impl<'a> Checker<'a> {
         if let Some(inferred) = self.inferred_member(receiver, field, expected, span) {
             return inferred;
         }
+        // Reading a field of a local, or of a field of one, only uses that
+        // part of the local, which is checked once it's known which part.
+        let base = match &self.cx.current_fn {
+            Some(function) if function.path_base.is_none() => field_path_base(receiver),
+            _ => None,
+        };
         let checked = self.reading_field(receiver, field, |checker| {
-            checker.receiver(receiver, field, expected)
+            if base.is_some() {
+                checker.function().path_base = base;
+            }
+            let checked = checker.receiver(receiver, field, expected);
+            if base.is_some() {
+                checker.function().path_base = None;
+                let index = match &checked {
+                    Some(Receiver::Value(ty, _)) => match checker.member(ty, field) {
+                        Some(Member::Field(index)) => Some(index),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                checker.use_path(receiver, field, index, span);
+            }
+            checked
         });
         let Some(checked) = checked else {
             return Typed::UNKNOWN;
@@ -805,6 +830,7 @@ impl<'a> Checker<'a> {
         let error = match checked {
             Receiver::Value(ty, lowered) => match self.member(&ty, field) {
                 Some(Member::Field(index)) => {
+                    self.fields_read.insert((self.cx.file, span), index);
                     // Reading a field only borrows the rest of a new value.
                     let receiver = self.stash(receiver, Some(&ty), lowered);
                     return Typed {

@@ -31,6 +31,11 @@
 // consumed `self`, its fields are dropped. A type that implements it isn't
 // `Copy`, since each copy would drop what they share.
 //
+// Consuming part of a value, as in `take(pair.left)`, leaves the rest of it
+// to be dropped as usual, without its type's own `drop`, which would drop
+// all of it. So only the file declaring a type that implements `Drop`
+// itself can take its values apart.
+//
 // Calling `drop` drops a value straight away, consuming it, as in
 // `list.drop()`.
 trait Drop {

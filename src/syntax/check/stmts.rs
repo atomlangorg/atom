@@ -85,8 +85,8 @@ pub(super) struct Checked {
 /// What a `let` or `var` declaration's value is, besides a value of its own,
 /// for its local once it's declared.
 pub(super) enum Bound {
-    /// Part of a local, which it borrows, as `Checker::bind_parts` says.
-    Part(Root),
+    /// Part of a local, which it borrows, as `Checker::bind_part` says.
+    Part(Place),
     /// What keeps what it consumed, as `Checker::keep_parts` says.
     Kept(Kept),
 }
@@ -147,11 +147,13 @@ impl<'a> Checker<'a> {
         };
         // A `var` can be changed, so it needs a value of its own.
         let part_of = match mutability {
-            Mutability::Let if self.cx.current_fn.is_some() && !is_whole(value) => self.root(value),
+            Mutability::Let if self.cx.current_fn.is_some() && !is_whole(value) => {
+                self.place(value)
+            }
             _ => None,
         };
         let bound = match part_of {
-            Some(root) => Some(Bound::Part(root)),
+            Some(place) => Some(Bound::Part(place)),
             None => {
                 let by = format!("`{keyword} {name}`");
                 self.consume_expr(value, found.as_ref(), &by)
@@ -236,7 +238,7 @@ impl<'a> Checker<'a> {
                 });
                 let local = self.declare_local(name, stmt.span, *mutability, ty);
                 match bound {
-                    Some(Bound::Part(root)) => self.bind_parts(Some(root), local),
+                    Some(Bound::Part(place)) => self.bind_part(Some(place), local),
                     Some(Bound::Kept(kept)) => self.keep_parts(kept, local, name),
                     None => {}
                 }
@@ -265,6 +267,10 @@ impl<'a> Checker<'a> {
                         // been evaluated, which can use it.
                         let flow = self.flow();
                         let replaced = self.holds_own(local, &flow);
+                        let dropped = match replaced {
+                            true => self.drop_local(local, &taken_paths(&flow, local)),
+                            false => vec![],
+                        };
                         self.reassign(local);
                         if let Some(kept) = kept {
                             self.keep_parts(kept, local, name);
@@ -272,18 +278,16 @@ impl<'a> Checker<'a> {
                         let ty = expected.clone();
                         self.check_assignable(name, value.span, expected, found.ty);
                         let value = found.expr;
-                        let Some(ty) = ty.filter(|_| replaced) else {
+                        let Some(ty) = ty.filter(|_| !dropped.is_empty()) else {
                             return (vec![ir::Stmt::Assign { local, value }], never);
                         };
-                        let new = self.push_local(Some(ty.clone()));
-                        let lowered = vec![
-                            ir::Stmt::Assign { local: new, value },
-                            drop_stmt(ir::Expr::Local(local), ty.id),
-                            ir::Stmt::Assign {
-                                local,
-                                value: ir::Expr::Local(new),
-                            },
-                        ];
+                        let new = self.push_local(Some(ty));
+                        let mut lowered = vec![ir::Stmt::Assign { local: new, value }];
+                        lowered.extend(dropped);
+                        lowered.push(ir::Stmt::Assign {
+                            local,
+                            value: ir::Expr::Local(new),
+                        });
                         return (lowered, never);
                     }
                     Ok(Binding::Value {
@@ -409,6 +413,7 @@ impl<'a> Checker<'a> {
                     first_local,
                     exposed: HashMap::new(),
                     copied: HashMap::new(),
+                    used: vec![],
                     repeats: vec![],
                     breaks: vec![],
                     scope_depth,

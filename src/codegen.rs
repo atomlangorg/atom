@@ -5985,6 +5985,164 @@ mod tests {
     }
 
     #[test]
+    fn values_with_parts_taken_out_drop_the_rest() {
+        let src = "
+            group Pair {
+                left: List<List<Int>>
+                right: List<List<Int>>
+            }
+
+            impl Pair {
+                static fn new() -> Self {
+                    return Self { left: lists(), right: lists() }
+                }
+
+                fn held() -> borrowing List<List<Int>> {
+                    return self.right
+                }
+            }
+
+            group Pairs {
+                first: Pair
+                second: Pair
+            }
+
+            impl Pairs {
+                static fn new() -> Self {
+                    return Self { first: Pair.new(), second: Pair.new() }
+                }
+            }
+
+            group Holder {
+                lists: List<List<Int>>
+                spare: List<List<Int>>
+            }
+
+            impl Holder {
+                static fn new() -> Self {
+                    return Self { lists: lists(), spare: lists() }
+                }
+            }
+
+            group Spare {
+                lists: List<List<Int>>
+                spare: Option<List<List<Int>>>
+            }
+
+            impl Spare {
+                static fn new() -> Self {
+                    return Self { lists: lists(), spare: .some.new(lists()) }
+                }
+            }
+
+            impl Holder with Drop {
+                // Only what it doesn't take out of `self` is dropped after it.
+                consuming fn drop() {
+                    let count = take(self.lists)
+                }
+            }
+
+            // Fields, fields of fields, parts bound with `let`, and what a
+            // method that returns `borrowing` says is a field.
+            fn fields(_ ready: Bool) -> Int {
+                let pair = Pair.new()
+                let taken = take(pair.left)
+                let nested = Pairs.new()
+                let deep = take(nested.first.right) + look(at: nested.first.left)
+                let second = nested.second
+                let left = second.left
+                let maybe = Pair.new()
+                if ready {
+                    let more = take(maybe.held())
+                    return taken + deep + take(left) + more
+                }
+                return taken + deep + look(at: left)
+            }
+
+            // Taken on some paths, so dropped on the others where they meet.
+            fn joined(_ ready: Bool) -> Int {
+                let pair = Pair.new()
+                var total = 0
+                if ready {
+                    total = take(pair.left)
+                }
+                let maybe = Option<List<List<Int>>>.some.new(lists())
+                match maybe {
+                    .some.new(let inner) => {
+                        if ready {
+                            total = total + take(inner)
+                        }
+                    }
+                    .none.new(_) => {}
+                }
+                var runs = 0
+                let looped = Pair.new()
+                loop {
+                    runs = runs + 1
+                    if runs == 3 {
+                        total = total + take(looped.right)
+                        break
+                    }
+                    if ready {
+                        break
+                    }
+                }
+                return total + look(at: pair.right)
+            }
+
+            // What's left of a new value is dropped once its statement has
+            // run.
+            fn temporaries() -> Int {
+                let first = take(Pair.new().left)
+                let second = take(Pairs.new().second.right)
+                let unwrapped = take(Option<List<List<Int>>>.some.new(lists()).unwrap())
+                let pair = (left: lists(), right: lists())
+                return first + second + unwrapped + take(pair.right)
+            }
+
+            // What's left of a `var`'s old value is dropped when it's given
+            // a new one.
+            fn replaced() -> Int {
+                var pair = Pair.new()
+                let total = take(pair.left)
+                pair = Pair.new()
+                return total + take(pair.right)
+            }
+
+            // What an option holds, which is only there if it's that option.
+            fn options() -> Int {
+                let spare = Spare.new()
+                let more = Spare.new()
+                let rest = more.spare
+                return take(spare.spare.unwrap()) + take(rest.unwrap())
+            }
+
+            // What a pattern binds, and what it matches with `_`, is left
+            // in what it matched.
+            fn matched(_ ready: Bool) -> Int {
+                let both = (first: Pair.new(), second: lists())
+                match both {
+                    (first: let first, second: _) => {
+                        if ready {
+                            return take(first.left)
+                        }
+                        return look(at: first.right)
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                let holder = Holder.new()
+                let total = fields(true) + fields(false) * 100 + joined(true) * 1000
+                let more = joined(false) * 10000 + temporaries() * 100000 + replaced() * 1000000
+                let last = (matched(true) + matched(false)) * 10000000 + options() * 100000000
+                return total + more + last
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 444_846_810);
+    }
+
+    #[test]
     fn types_can_drop_what_they_hold_themselves() {
         // A choice holding memory, a group freeing its own, and a group that
         // only says how it's dropped, whose fields are dropped afterwards.

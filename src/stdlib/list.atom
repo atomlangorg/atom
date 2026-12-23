@@ -31,9 +31,11 @@
 // `List<List<Int>>`. `element`, `first` and `last` give an element as part
 // of the list, like a field: using it borrows the list, as in
 // `lists.first().unwrap().count` or `let inner = lists.first().unwrap()`,
-// so the list can still be used afterwards, and consuming it consumes the
-// list, unless it's `Copy`, in which case it's copied. Taking an element out
-// with `remove` keeps the list instead. A list of elements that aren't
+// so the list can still be used afterwards. It's read from the list's
+// memory, so where it is in the list isn't known, and the rest of the list
+// couldn't be dropped without it. So it can't be consumed, unless it's
+// `Copy`, in which case it's copied, and `remove` takes an element out
+// instead, giving back the rest of the list. A list of elements that aren't
 // `Copy` has no `clone`. `append` and `insert` keep the elements the list
 // already had, so they're part of the list they give instead, as in `lists =
 // lists.append(list)`, while `inner` from `lists.first().unwrap()` can still

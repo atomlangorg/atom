@@ -392,6 +392,16 @@ pub enum CheckError {
         by: Option<String>,
         when: Consumption,
     },
+    /// A value of a type that isn't `Copy` was used after `part`, which
+    /// overlaps it as `overlap` says, was consumed by what `by` says, on the
+    /// paths `when` says.
+    UsedAfterPartConsumed {
+        name: String,
+        part: String,
+        by: String,
+        when: Consumption,
+        overlap: Overlap,
+    },
     /// A value was used after it was dropped, on the paths `when` says.
     UsedAfterDropped { name: String, when: Consumption },
     /// A value of a type that isn't `Copy`, part of the local `whole`, was
@@ -408,6 +418,18 @@ pub enum CheckError {
     /// part of borrows it, so the call would get a value that no longer
     /// exists.
     ConsumedWhileLent(String),
+    /// Part of the local `whole`, shown as `name`, was consumed, but `by`,
+    /// which gave it, doesn't say where in `whole` it is, so what's left of
+    /// `whole` couldn't be dropped.
+    ConsumedUnplaced {
+        name: String,
+        whole: String,
+        by: String,
+    },
+    /// Part of a value of `ty`, which implements `Drop` itself, was
+    /// consumed outside the file declaring `ty`, which would stop the value
+    /// being dropped as `ty` says.
+    TakenApart { name: String, ty: Type },
     /// A method that returns `borrowing` returned a value, part of `name`,
     /// that's borrowed from something other than `self`, which its callers
     /// would keep borrowing after it could have stopped existing.
@@ -447,6 +469,18 @@ pub enum Consumption {
     Sometimes,
     /// A path through an earlier run of the loop it's used in.
     EarlierRun,
+}
+
+/// How a value overlaps another that's part of the same local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlap {
+    /// The other is part of it.
+    Holds,
+    /// They're the same value, given different names, as `left` is if it's
+    /// bound by `let left = pair.left`.
+    Same,
+    /// Where it is in the local isn't known, so they might overlap.
+    Unknown,
 }
 
 /// Why a value is borrowed, so it can't be consumed.
@@ -1018,6 +1052,35 @@ impl fmt::Display for CheckError {
                     ),
                 }
             }
+            Self::UsedAfterPartConsumed {
+                name,
+                part,
+                by,
+                when,
+                overlap,
+            } => {
+                let what = match when {
+                    Consumption::Always => format!("was consumed by {by}"),
+                    Consumption::Sometimes => format!("might have been consumed by {by}"),
+                    Consumption::EarlierRun => {
+                        format!("was consumed by {by} in an earlier run of the loop")
+                    }
+                };
+                match overlap {
+                    Overlap::Holds => write!(
+                        f,
+                        "cannot use `{name}` because `{part}`, which is part of it, {what}"
+                    ),
+                    Overlap::Same => write!(
+                        f,
+                        "cannot use `{name}` because `{part}`, which is the same value, {what}"
+                    ),
+                    Overlap::Unknown => write!(
+                        f,
+                        "cannot use `{name}` because it might overlap `{part}`, which {what}"
+                    ),
+                }
+            }
             Self::UsedAfterDropped { name, when } => match when {
                 Consumption::Always => write!(f, "cannot use `{name}` because it was dropped"),
                 Consumption::Sometimes => {
@@ -1068,6 +1131,16 @@ impl fmt::Display for CheckError {
             Self::ConsumedWhileLent(name) => write!(
                 f,
                 "cannot consume `{name}` because the call it's in also borrows it"
+            ),
+            Self::ConsumedUnplaced { name, whole, by } => write!(
+                f,
+                "cannot consume `{name}` because {by} doesn't say where in `{whole}` it is, \
+                 so what's left of `{whole}` couldn't be dropped"
+            ),
+            Self::TakenApart { name, ty } => write!(
+                f,
+                "cannot consume `{name}` because it's part of a `{ty}`, which implements \
+                 `Drop` itself, so it can only be taken apart in the file declaring it"
             ),
             Self::ReturnedBorrowed(name) => write!(
                 f,

@@ -81,10 +81,13 @@ mod tests;
 mod traits;
 mod types;
 
-pub use errors::{Borrowed, CheckError, Consumption, MemberKind};
+pub use errors::{Borrowed, CheckError, Consumption, MemberKind, Overlap};
 use exprs::{Member, Receiver, Typed, call, split};
 use overloads::OverloadCall;
-use ownership::{Flow, Kept, Matched, Root, drop_before_breaks, drop_stmt, is_whole};
+use ownership::{
+    Flow, Kept, Matched, Path, Place, Step, drop_before_breaks, field_path_base, is_whole,
+    taken_paths,
+};
 use patterns::{Space, bindings};
 use types::int_range;
 
@@ -736,9 +739,18 @@ struct FnContext<'a> {
     /// of, which it holds itself, so it can be read even once what it's
     /// part of has been consumed or given a new value.
     copying_out: Option<usize>,
-    /// The locals borrowed by the calls whose operands are being checked,
-    /// which can't be consumed until those calls are made.
-    lent: Vec<usize>,
+    /// What the calls whose operands are being checked borrow, which can't
+    /// be consumed until those calls are made: locals that aren't parts of
+    /// others, and where in them.
+    lent: Vec<(usize, Path)>,
+    /// Where the local is written whose use the read of a field of it, or of
+    /// a field of one, being checked, checks instead, as only using that
+    /// part of it.
+    path_base: Option<Span>,
+    /// Where in `self` each `return` so far of a method that returns
+    /// `borrowing` gives part of it, if that's known, for
+    /// `Checker::places`.
+    returned: Vec<Option<Vec<Step>>>,
     /// Which of its locals are consumed where the code being checked is.
     flow: Flow,
     /// The locals declared in each of its scopes around the code being
@@ -781,6 +793,10 @@ struct LoopContext<'a> {
     /// out of a part's own fields, which is only a use if the part itself
     /// was consumed, rather than what it's part of.
     copied: HashMap<usize, (String, Span)>,
+    /// Like `exposed`, each place its block uses part of a local declared
+    /// outside it that isn't part of another, with where in it, in the order
+    /// they're written, in case it takes part of the local out later.
+    used: Vec<(usize, Path, String, Span)>,
     /// Which locals are consumed at the end of each run of its block, and at
     /// each `continue`, which start it again.
     repeats: Vec<Flow>,
@@ -953,8 +969,18 @@ struct Checker<'a> {
     fn_stand_ins: HashMap<usize, FnStandIn<'a>>,
     /// The method calls that were last checked as calling a method that
     /// returns `borrowing`, by their files and where they're written, whose
-    /// values are part of what they're called on, like fields.
-    projections: HashSet<(usize, Span)>,
+    /// values are part of what they're called on, like fields, with where
+    /// in that, which isn't known unless the method's body says, as
+    /// `places` does.
+    projections: HashMap<(usize, Span), Path>,
+    /// Where in `self` each method that returns `borrowing` returns part of
+    /// it, by its index in `functions`, where its body says so, since
+    /// every `return` gives what's at the same place in it.
+    places: HashMap<usize, Vec<Step>>,
+    /// The index of the field that each read of a field reads, in the order
+    /// its group or tuple declares them, by its file and where it's
+    /// written, for `place`.
+    fields_read: HashMap<(usize, Span), usize>,
     /// The method calls that were last checked as calling a `consuming fn`
     /// that returns `keeping` on a local or on what keeps one, by their
     /// files and where they're written, with what they keep.
@@ -1263,7 +1289,14 @@ impl<'a> Checker<'a> {
         // Calls to them can be checked before their bodies are.
         self.infer_keeping();
 
-        for (file, pending) in std::mem::take(&mut self.pending) {
+        // The bodies of methods that return `borrowing` say where in `self`
+        // what they return is, which their callers need, so they're checked
+        // first.
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.sort_by_key(|(_, pending)| {
+            !matches!(pending, Pending::Fn { index, .. } if self.functions[*index].returns_borrowed)
+        });
+        for (file, pending) in pending {
             self.cx.file = file;
             match pending {
                 Pending::Global(index) => {

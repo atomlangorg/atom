@@ -454,7 +454,11 @@ impl<'a> Checker<'a> {
                         // A `Copy` value only holds `Copy` values, so one
                         // that isn't is a value of its own.
                         if signature.returns_borrowed && !self.is_copy(&ty) {
-                            self.projections.insert((self.cx.file, span));
+                            let lent = match self.places.get(&function.index) {
+                                Some(place) => Path::Known(place.clone()),
+                                None => Path::Unknown(format!("`{ty}.{method}`")),
+                            };
+                            self.projections.insert((self.cx.file, span), lent);
                         }
                         self.lend(receiver, Some(&ty));
                     }
