@@ -458,6 +458,7 @@ where
         let product_op = select! {
             Token::Star => BinOp::Mul,
             Token::Slash => BinOp::Div,
+            Token::Percent => BinOp::Rem,
         };
         let sum_op = select! {
             Token::Plus => BinOp::Add,
@@ -2248,6 +2249,26 @@ mod tests {
                     int(2),
                 )),
             )])
+        );
+    }
+
+    #[test]
+    fn remainder_binds_like_multiplication() {
+        assert_eq!(
+            parse_expr("a + b % c"),
+            *bin(var("a"), BinOp::Add, bin(var("b"), BinOp::Rem, var("c")))
+        );
+        assert_eq!(
+            parse_expr("a % b * c"),
+            *bin(bin(var("a"), BinOp::Rem, var("b")), BinOp::Mul, var("c"))
+        );
+        assert_eq!(
+            parse_expr("a * b % c"),
+            *bin(bin(var("a"), BinOp::Mul, var("b")), BinOp::Rem, var("c"))
+        );
+        assert_eq!(
+            parse_expr("-a % b"),
+            *bin(neg(var("a")), BinOp::Rem, var("b"))
         );
     }
 

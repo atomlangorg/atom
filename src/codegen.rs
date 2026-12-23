@@ -879,6 +879,7 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
             BinOp::Sub => self.checked(&format!("llvm.{sign}sub.with.overflow"), lhs, rhs)?,
             BinOp::Mul => self.checked(&format!("llvm.{sign}mul.with.overflow"), lhs, rhs)?,
             BinOp::Div => unreachable!("integers divide with `idiv`, which isn't an operator"),
+            BinOp::Rem => self.remainder(lhs, rhs, signed)?,
             BinOp::Eq => self.builder.build_int_compare(EQ, lhs, rhs, "")?,
             BinOp::Ne => self.builder.build_int_compare(NE, lhs, rhs, "")?,
             BinOp::Lt => self
@@ -1316,6 +1317,36 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
         self.builder.build_int_signed_div(lhs, rhs, "")
     }
 
+    /// What's left over from dividing integers of the same type, rounding
+    /// towards zero, so it has the sign of `lhs`. Dividing by zero traps.
+    fn remainder(
+        &mut self,
+        lhs: IntValue<'ctx>,
+        rhs: IntValue<'ctx>,
+        signed: bool,
+    ) -> Result<IntValue<'ctx>, BuilderError> {
+        let int = lhs.get_type();
+        let by_zero = self
+            .builder
+            .build_int_compare(EQ, rhs, int.const_zero(), "")?;
+        self.trap_if(by_zero)?;
+        if !signed {
+            return self.builder.build_int_unsigned_rem(lhs, rhs, "");
+        }
+
+        // Dividing by -1 never leaves anything over, but LLVM doesn't define
+        // that for the smallest signed integer, since the division overflows.
+        // Nothing's left over from dividing by 1 either, which it does define.
+        let by_minus_one = self
+            .builder
+            .build_int_compare(EQ, rhs, int.const_all_ones(), "")?;
+        let rhs = self
+            .builder
+            .build_select(by_minus_one, int.const_int(1, false), rhs, "")?
+            .into_int_value();
+        self.builder.build_int_signed_rem(lhs, rhs, "")
+    }
+
     /// Shifts the unsigned integer `value` left by `amount`, filling with
     /// zeros. Traps if any `1`s are shifted off the end.
     fn shift_left(
@@ -1623,6 +1654,16 @@ mod tests {
         assert_eq!(run("fn main() -> Int { return 7.idiv(-2) }"), -3);
         assert_eq!(run("fn main() -> Int { return (-7).idiv(-2) }"), 3);
         assert_eq!(run("fn main() -> Int { return 7.idiv(2) }"), 3);
+    }
+
+    #[test]
+    fn remainder_has_the_sign_of_what_is_divided() {
+        assert_eq!(run("fn main() -> Int { return 7 % 2 }"), 1);
+        assert_eq!(run("fn main() -> Int { return -7 % 2 }"), -1);
+        assert_eq!(run("fn main() -> Int { return 7 % -2 }"), 1);
+        assert_eq!(run("fn main() -> Int { return -7 % -2 }"), -1);
+        assert_eq!(run("fn main() -> Int { return 6 % 3 }"), 0);
+        assert_eq!(run("fn main() -> Int { return 1 + 17 % 10 * 2 }"), 15);
     }
 
     #[test]
@@ -3240,6 +3281,9 @@ mod tests {
             "min_by_one",
             &main_returning(&format!("{MIN}.idiv(1)"))
         ));
+        assert!(traps("remainder_by_zero", &main_returning("1 % 0")));
+        // Dividing it overflows, but there's still nothing left over.
+        assert_eq!(run(&main_returning(&format!("{MIN} % -1"))), 0);
     }
 
     /// Compiles `src` as the only module, `/main`, and runs it, then reads
@@ -4083,10 +4127,12 @@ mod tests {
                 let d = bit(-(small + 1) == 127, at: 8)
                 let e = bit(huge.idiv(2) == 9223372036854775807, at: 16)
                 let f = bit(huge != 0, at: 32)
-                return a + b + c + d + e + f
+                let g = bit(byte % 7 == 4 & huge % 10 == 5, at: 64)
+                let h = bit(small % 7 == -2 & small % -1 == 0, at: 128)
+                return a + b + c + d + e + f + g + h
             }
             ";
-        assert_eq!(run(src), 63);
+        assert_eq!(run(src), 255);
     }
 
     #[test]
@@ -4592,6 +4638,12 @@ mod tests {
                 }
             }
 
+            impl Money with Remainder {
+                fn remainder(by rhs: Int) -> Self {
+                    return Money.of(cents: self.cents % rhs)
+                }
+            }
+
             impl Money with Compare {
                 fn compare(to rhs: Self) -> Comparison {
                     return self.cents.compare(to: rhs.cents)
@@ -4599,7 +4651,7 @@ mod tests {
             }
 
             fn main() -> Int {
-                let total = (Money.of(cents: 30) + Money.of(cents: 54)) / 2
+                let total = (Money.of(cents: 30) + Money.of(cents: 254)) / 2 % 100
                 if total > Money.of(cents: 41) {
                     return total.cents
                 }
@@ -6864,6 +6916,8 @@ mod tests {
             ("u8_sub", "let x: IntU8 = 0\nlet y = x - 1"),
             ("u8_mul", "let x: IntU8 = 16\nlet y = x * 16"),
             ("u8_div", "let x: IntU8 = 1\nlet y = x.idiv(0)"),
+            ("u8_rem", "let x: IntU8 = 1\nlet y = x % 0"),
+            ("s8_rem", "let x: IntS8 = 1\nlet y = x % 0"),
             ("s8_add", "let x: IntS8 = 127\nlet y = x + 1"),
             ("s8_neg", "let x: IntS8 = -128\nlet y = -x"),
             ("s8_div", "let x: IntS8 = -128\nlet y = x.idiv(-1)"),

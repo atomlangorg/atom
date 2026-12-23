@@ -156,6 +156,8 @@ pub enum Token<'src> {
     Star,
     #[token("/")]
     Slash,
+    #[token("%")]
+    Percent,
     #[token("!")]
     Bang,
     /// Before a trait in an `impl`, as in `impl List with ~Copy {}`, opts
@@ -305,6 +307,7 @@ impl fmt::Display for Token<'_> {
             Self::Minus => write!(f, "-"),
             Self::Star => write!(f, "*"),
             Self::Slash => write!(f, "/"),
+            Self::Percent => write!(f, "%"),
             Self::Bang => write!(f, "!"),
             Self::Tilde => write!(f, "~"),
             Self::Amp => write!(f, "&"),
@@ -366,12 +369,13 @@ mod tests {
     #[test]
     fn lexes_operators() {
         assert_eq!(
-            lex("+-*/!&|"),
+            lex("+-*/%!&|"),
             vec![
                 Token::Plus,
                 Token::Minus,
                 Token::Star,
                 Token::Slash,
+                Token::Percent,
                 Token::Bang,
                 Token::Amp,
                 Token::Pipe,
