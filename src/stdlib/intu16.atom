@@ -67,8 +67,8 @@ impl IntU16 with Multiply {
     primitive fn multiply(by rhs: Self) -> Self
 }
 
-impl IntU16 with Divide {
-    primitive fn divide(by rhs: Self) -> Self
+impl IntU16 with IntegerDivide {
+    primitive fn idiv(_ divisor: Self) -> Self
 }
 
 impl IntU16 with BitAnd {

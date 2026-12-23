@@ -19,9 +19,12 @@
 // N is the number of bits, as in `IntU8`. `IntU` and `IntS` are as wide as a
 // pointer on the computer the program is built for. Arithmetic that goes
 // outside a type's range stops the program, and so does dividing by zero.
-// Only signed integers can be negated, and only unsigned integers can be
-// shifted, with `.<` and `.>`, by an `Int`, which stops the program if the
-// amount isn't from 0 to N - 1, or if `.<` shifts off a `1`.
+// Integers are divided with `idiv`, from `IntegerDivide`, rather than `/`, so
+// it's clear the result is a whole number. It rounds towards zero, so
+// `7.idiv(2)` is `3`, and `(-7).idiv(2)` is `-3`. Only signed integers can be
+// negated, and only unsigned integers can be shifted, with `.<` and `.>`, by
+// an `Int`, which stops the program if the amount isn't from 0 to N - 1, or if
+// `.<` shifts off a `1`.
 //
 // Integers are equal if they hold the same value, and are ordered by their
 // values. Their operators work on two of the same type, except that shifts

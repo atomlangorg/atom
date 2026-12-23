@@ -631,12 +631,41 @@ fn rejects_arithmetic_on_booleans() {
     );
     assert_eq!(check_body("let x = -true"), Err(vec![not_negatable()]));
     assert_eq!(
-        check_body("let x = 4 / (true)"),
-        Err(vec![invalid_operand("/")])
+        check_body("let x = 4 * (true)"),
+        Err(vec![invalid_operand("*")])
     );
     assert_eq!(
         check_body("let b = true\nlet x = b * b"),
         Err(vec![not_implemented("*")])
+    );
+}
+
+#[test]
+fn integers_are_divided_with_idiv() {
+    assert_eq!(check_body("let x: Int = 7.idiv(2)"), Ok(()));
+    assert_eq!(
+        check_body("let byte: IntU8 = 7\nlet half: IntU8 = byte.idiv(2)"),
+        Ok(())
+    );
+    assert_eq!(
+        check_body("let x = 7 / 2"),
+        Err(vec![CheckError::DividedInteger { found: ty("Int") }])
+    );
+    assert_eq!(
+        check_body("let byte: IntU8 = 7\nlet half = byte / 2"),
+        Err(vec![CheckError::DividedInteger { found: ty("IntU8") }])
+    );
+    assert_eq!(
+        messages("let x = 7 / 2"),
+        [
+            "`Int` is an integer, so it's divided with `idiv` rather than `/`, as in \
+          `a.idiv(b)`, which rounds towards zero"
+        ]
+    );
+    // Types other than integers still need `Divide` for `/`.
+    assert_eq!(
+        check_body("let x = true / false"),
+        Err(vec![not_implemented("/")])
     );
 }
 
@@ -10697,7 +10726,7 @@ fn literals_take_their_type_from_where_theyre_used() {
         }
 
         fn half(of byte: IntU8) -> IntU8 {
-            return byte / 2
+            return byte.idiv(2)
         }
 
         fn f() -> IntU8 {

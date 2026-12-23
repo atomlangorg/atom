@@ -369,6 +369,9 @@ pub enum CheckError {
         trait_name: &'static str,
         found: Type,
     },
+    /// `/` was used on an integer, which is `found`, but integers are divided
+    /// with `idiv`, so it's clear the result is a whole number.
+    DividedInteger { found: Type },
     /// An `impl` with a trait doesn't implement one of its functions, which
     /// is `expected`, as the trait writes it.
     MissingTraitMember {
@@ -1010,6 +1013,11 @@ impl fmt::Display for CheckError {
             } => write!(
                 f,
                 "operator `{op}` expects a type that implements `{trait_name}`, found `{found}`"
+            ),
+            Self::DividedInteger { found } => write!(
+                f,
+                "`{found}` is an integer, so it's divided with `idiv` rather than `/`, as in \
+                 `a.idiv(b)`, which rounds towards zero"
             ),
             Self::UsedAfterConsumed { name, by, when } => match when {
                 Consumption::Always => {

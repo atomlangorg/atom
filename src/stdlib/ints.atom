@@ -70,8 +70,8 @@ impl IntS with Multiply {
     primitive fn multiply(by rhs: Self) -> Self
 }
 
-impl IntS with Divide {
-    primitive fn divide(by rhs: Self) -> Self
+impl IntS with IntegerDivide {
+    primitive fn idiv(_ divisor: Self) -> Self
 }
 
 impl IntS with Negate {

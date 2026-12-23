@@ -126,7 +126,8 @@ trait Multiply {
 }
 
 // Types that `/` can be used on, which calls `divide`, as in `a / b`, where `b`
-// is an `Rhs`, and the result is an `Output`.
+// is an `Rhs`, and the result is an `Output`. Integers don't implement it,
+// since they implement `IntegerDivide`.
 trait Divide {
     alias Rhs
     alias Output

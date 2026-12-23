@@ -70,8 +70,8 @@ impl IntU with Multiply {
     primitive fn multiply(by rhs: Self) -> Self
 }
 
-impl IntU with Divide {
-    primitive fn divide(by rhs: Self) -> Self
+impl IntU with IntegerDivide {
+    primitive fn idiv(_ divisor: Self) -> Self
 }
 
 impl IntU with BitAnd {
