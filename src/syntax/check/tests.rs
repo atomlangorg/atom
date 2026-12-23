@@ -11849,7 +11849,7 @@ fn aliases_are_only_copy_where_their_trait_constrains_them_to_be() {
             }
 
             fn spend(_ item: consuming List<Int>) -> Int {
-                item.deallocate()
+                item.drop()
                 return 1
             }
         }
@@ -12426,14 +12426,14 @@ fn values_that_keep_what_they_consume_keep_its_parts() {
     let body = "
         let longer = lists.append(List<Int>.new())
         let first = inner.first()
-        longer.deallocate()
+        longer.drop()
         let again = inner.first()
         ";
     assert_eq!(
         messages_top(&src(body)),
         [
             "cannot use `inner` because it's part of `longer`, which was consumed by \
-             `List<List<Int>>.deallocate`"
+             `List<List<Int>>.drop`"
         ]
     );
     // And consuming it consumes what holds it.
@@ -12469,7 +12469,7 @@ fn values_that_keep_what_they_consume_keep_its_parts() {
     assert_eq!(
         messages_top(&src(body)),
         [
-            "cannot use `inner` because it's part of `lists`, which might have been consumed by \
+            "cannot use `inner` because it's part of `lists`, which was consumed by \
              `List<List<Int>>.insert`"
         ]
     );
@@ -12734,8 +12734,9 @@ fn removing_from_a_list_only_ends_its_parts_if_it_changes() {
         )
     };
     // `same` is the list it was called on, so what was part of that is part
-    // of `same`. `changed` gave an element away, which could have been
-    // anything that was part of it.
+    // of `same`, until `same` is dropped at the end of its arm. `changed`
+    // gave an element away, which could have been anything that was part of
+    // it.
     let body = "
         match lists.remove(at: 5) {
             .same.new(let same) => {
@@ -12752,7 +12753,7 @@ fn removing_from_a_list_only_ends_its_parts_if_it_changes() {
         [
             "cannot use `inner` because it's part of `lists`, which was consumed by \
              `List<List<Int>>.remove`",
-            "cannot use `inner` because it's part of `lists`, which might have been consumed by \
+            "cannot use `inner` because it's part of `lists`, which was consumed by \
              `List<List<Int>>.remove`",
         ]
     );
@@ -12867,16 +12868,16 @@ fn what_holds_everything_can_be_part_of_an_option() {
     // So consuming the list consumes what's part of it, but the element it
     // was inserting isn't.
     let arm = "
-        inserting.deallocate()
+        inserting.drop()
         let first = inner.first()
-        same.deallocate()
+        same.drop()
         let again = inner.first()
         ";
     assert_eq!(
         messages_top(&src(arm)),
         [
             "cannot use `inner` because it's part of `same`, which was consumed by \
-             `List<List<Int>>.deallocate`"
+             `List<List<Int>>.drop`"
         ]
     );
     // Where in an option is also found without saying it returns `keeping`.
@@ -12934,7 +12935,7 @@ fn replacing_in_a_list_only_ends_its_parts_if_it_changes() {
             let inner = lists.first().unwrap()
             match lists.replace(at: 5, with: List<Int>.new()) {
                 .same.new((list: let same, replacing: let replacing)) => {
-                    replacing.deallocate()
+                    replacing.drop()
                     let first = inner.first()
                 }
                 .changed.new((list: let changed, replaced: let replaced)) => {
@@ -12973,14 +12974,14 @@ fn list_changes_assumed_to_happen_only_keep_parts_if_the_change_does() {
         let inserted = lists.insert(List<Int>.new(), at: 0)
         let longer = inserted.assumeInserted()
         let again = inner.first()
-        longer.deallocate()
+        longer.drop()
         let last = inner.first()
         ";
     assert_eq!(
         messages_top(&src(body)),
         [
             "cannot use `inner` because it's part of `longer`, which was consumed by \
-             `List<List<Int>>.deallocate`"
+             `List<List<Int>>.drop`"
         ]
     );
     // `assumeRemoved` and `assumeReplaced` give a list that gave an element
@@ -13001,6 +13002,175 @@ fn list_changes_assumed_to_happen_only_keep_parts_if_the_change_does() {
             )]
         );
     }
+}
+
+#[test]
+fn only_the_file_declaring_a_type_can_say_how_it_is_dropped() {
+    // Otherwise, how its values are dropped would depend on which files are
+    // checked, and the same for any arguments of a generic type.
+    assert_eq!(
+        file_messages(&[
+            (
+                "/main",
+                "
+                use /other
+
+                group Note {}
+
+                alias Money = Note
+
+                group Box<T> {
+                    value: T
+                }
+
+                impl other::Coin with Drop {
+                    consuming fn drop() {}
+                }
+
+                impl Money with Drop {
+                    consuming fn drop() {}
+                }
+
+                impl Box with Drop where Self.T == some Copy {
+                    consuming fn drop() {}
+                }
+
+                impl Box {
+                    fn drop() {}
+
+                    fn drop(at index: Int) {}
+                }
+                ",
+            ),
+            ("/other", "group Coin {}"),
+        ]),
+        [
+            "/main: `other::Coin` can only implement `Drop` in the file declaring it",
+            "/main: `Money` is an alias, so it can't implement `Drop`, but the type it's for \
+             can, in the file declaring it",
+            "/main: `impl Box with Drop` can't have a `where`, since every value of a type is \
+             dropped the same way",
+            "/main: `fn drop()` is `Drop`'s, so it can only be declared in `impl Box<T> with \
+             Drop`",
+        ]
+    );
+}
+
+#[test]
+fn types_that_say_how_they_are_dropped_are_not_copy() {
+    // Each copy would drop what they share.
+    let src = "
+        group Handle {
+            id: Int
+        }
+
+        impl Handle {
+            static fn new() -> Self {
+                return Self { id: 1 }
+            }
+        }
+
+        impl Handle with Drop {
+            consuming fn drop() {}
+        }
+
+        fn take(_ handle: consuming Handle) {}
+
+        fn body() {
+            let handle = Handle.new()
+            take(handle)
+            take(handle)
+        }
+        ";
+    assert_eq!(
+        check_top(src),
+        Err(vec![used_after_consumed(
+            "handle",
+            "`take`",
+            Consumption::Always
+        )])
+    );
+}
+
+#[test]
+fn dropping_a_value_consumes_it() {
+    // Every type has `drop`, including generic types' parameters, which
+    // drops it straight away.
+    let src = "
+        group Box<T> {
+            value: T
+        }
+
+        impl Box {
+            consuming fn emptied() {
+                self.value.drop()
+            }
+        }
+
+        fn body() {
+            let list = List<Int>.new()
+            let count = 3
+            count.drop()
+            list.drop()
+            let again = list.isEmpty()
+        }
+        ";
+    assert_eq!(
+        check_top(src),
+        Err(vec![used_after_consumed(
+            "list",
+            "`List<Int>.drop`",
+            Consumption::Always
+        )])
+    );
+}
+
+#[test]
+fn parts_end_when_what_holds_them_is_dropped() {
+    // What's kept in a value declared in a block is dropped along with it
+    // when the block ends, but what's copied out of it is still there.
+    let src = |body: &str| {
+        format!(
+            "
+            fn body() {{
+                let lists = List<List<Int>>.new().append(List<Int>.new().append(3))
+                let inner = lists.first().unwrap()
+                let ready = true
+                if ready {{
+                    let longer = lists.append(List<Int>.new())
+                    let first = inner.first()
+                }} else {{
+                    let other = lists.append(List<Int>.new())
+                }}
+                {body}
+            }}
+            "
+        )
+    };
+    assert_eq!(check_top(&src("let count = inner.count")), Ok(()));
+    assert_eq!(
+        messages_top(&src("let first = inner.first()")),
+        ["cannot use `inner` because it's part of `other`, which was dropped"]
+    );
+    // Likewise once a loop's run ends.
+    let src = "
+        fn body() {
+            var lists = List<List<Int>>.new().append(List<Int>.new().append(3))
+            let inner = lists.first().unwrap()
+            loop {
+                let first = inner.first()
+                let longer = lists.append(List<Int>.new())
+                lists = List<List<Int>>.new()
+            }
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "cannot use `inner` because it's part of `longer`, which was dropped in an earlier \
+             run of the loop"
+        ]
+    );
 }
 
 #[test]

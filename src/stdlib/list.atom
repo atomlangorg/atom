@@ -24,8 +24,8 @@
 // it, such as `let`, consumes it, after which it can't be used. Its functions
 // that change it are `consuming fn`s, which give back the changed list, as in
 // `let longer = list.append(3)`, so it reuses its memory rather than copying
-// it. `clone` gives a list with elements of its own instead. Its memory is
-// only freed by `deallocate`, which consumes it.
+// it. `clone` gives a list with elements of its own instead. Dropping it,
+// once nothing has it, drops its elements and frees its memory.
 //
 // Its elements can be of a type that isn't `Copy` either, such as in
 // `List<List<Int>>`. `element`, `first` and `last` give an element as part
@@ -188,10 +188,19 @@ impl List {
         return self.remove(at: self.count - 1)
     }
 
-    // Removes every element, giving the empty list, which keeps the memory
-    // they were in for the elements added next. Like `deallocate`, it doesn't
-    // free elements that aren't `Copy`.
+    // Removes every element, dropping them, giving the empty list, which
+    // keeps the memory they were in for the elements added next.
     consuming fn removeAll() -> Self {
+        var index: IntU = 0
+        loop {
+            if index == self.count {
+                break
+            }
+            // Nothing reads the element from the list again, so the copy
+            // read is the only one left to drop.
+            self.elements.offset(by: IntS.new(index).unwrap()).read().drop()
+            index = index + 1
+        }
         let capacity = self.capacity
         return Self {
             elements: self.elements,
@@ -199,12 +208,14 @@ impl List {
             capacity: capacity,
         }
     }
+}
 
-    // Frees the memory the list is in, after which its elements are gone.
-    // Elements that aren't `Copy` aren't freed with it, so a list of lists
-    // needs each of them removed and deallocated first.
-    consuming fn deallocate() {
-        self.elements.deallocate()
+// Dropping a list drops its elements, then frees the memory they were in.
+impl List with Drop {
+    consuming fn drop() {
+        // Taking `elements` from what `removeAll` gives consumes that list
+        // without dropping it, which would drop it again.
+        self.removeAll().elements.deallocate()
     }
 }
 
@@ -260,9 +271,8 @@ choice ListAfterReplace<Element> {
 impl ListAfterReplace {
     // The list with the element replaced, for when the index can't have
     // been past its end, as in `list.replace(at: 0, with: 1).assumeReplaced()`.
-    // Stops the program with `exit` if it's `same`. The element it replaced
-    // isn't given, so, like `removeAll`, it doesn't free it if it isn't
-    // `Copy`, which needs `match` instead.
+    // Stops the program with `exit` if it's `same`. It drops the element it
+    // replaced, which `match` can take instead.
     consuming fn assumeReplaced() -> List<Self.Element> {
         match self {
             .same.new(_) => {
@@ -277,7 +287,7 @@ impl ListAfterReplace {
 
 // What `List`'s `remove` gives: the same list, if it had no element to
 // remove, or the list without the element, along with the element, which is
-// the caller's to use or free.
+// the caller's.
 choice ListAfterRemove<Element> {
     same: List<Element>
     changed: (list: List<Element>, removed: Element)
@@ -286,9 +296,8 @@ choice ListAfterRemove<Element> {
 impl ListAfterRemove {
     // The list without the element, for when the index can't have been past
     // its end, as in `list.remove(at: 0).assumeRemoved()`. Stops the program
-    // with `exit` if it's `same`. The element isn't given, so, like
-    // `removeAll`, it doesn't free it if it isn't `Copy`, which needs `match`
-    // instead.
+    // with `exit` if it's `same`. It drops the element, which `match` can
+    // take instead.
     consuming fn assumeRemoved() -> List<Self.Element> {
         match self {
             .same.new(_) => {

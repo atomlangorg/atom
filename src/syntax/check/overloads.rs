@@ -255,12 +255,12 @@ impl<'a> Checker<'a> {
     pub(super) fn trial<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> (T, bool) {
         let start = self.errors.len();
         let evaluated_never = self.evaluated_never;
-        // What it consumes is forgotten too.
-        let flow = self
-            .cx
-            .current_fn
-            .as_ref()
-            .map(|function| function.flow.clone());
+        // What it consumes is forgotten too, and so are the values it
+        // stashes.
+        let flow = self.cx.current_fn.as_ref().map(|function| {
+            let stashing = (function.drops.clone(), function.temps.len());
+            (function.flow.clone(), stashing, function.stashed.clone())
+        });
         let lent = self.lent_count();
         self.trials += 1;
         let checked = check(self);
@@ -268,8 +268,12 @@ impl<'a> Checker<'a> {
         let failed = self.errors.len() > start;
         self.errors.truncate(start);
         self.evaluated_never = evaluated_never;
-        if let Some(flow) = flow {
+        if let Some((flow, (drops, temps), stashed)) = flow {
             self.set_flow(flow);
+            let function = self.function();
+            function.drops = drops;
+            function.temps.truncate(temps);
+            function.stashed = stashed;
         }
         self.forget_lent(lent);
         if self.trials == 0 {

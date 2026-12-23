@@ -178,8 +178,13 @@ impl<'a> Checker<'a> {
             copying_out: None,
             lent: vec![],
             flow: Flow::default(),
+            drops: vec![],
+            statement_scope: 0,
+            temps: vec![],
+            stashed: HashMap::new(),
+            drops_self: self.drop_fns.contains(&index),
         });
-        self.cx.scopes.push(HashMap::new());
+        self.enter_scope();
         let outer_impl_type = match &kind {
             FnKind::Method(ty) | FnKind::Static(ty) => self.cx.impl_type.replace(ty.clone()),
             FnKind::Function => self.cx.impl_type.clone(),
@@ -217,8 +222,11 @@ impl<'a> Checker<'a> {
         self.cx.current_fn.as_mut().expect("set above").borrowed = borrowed;
         let param_count = self.cx.current_fn.as_ref().expect("set above").locals.len();
         let (mut lowered, returns_always) = self.stmts(body);
+        // Its parameters, and the values declared at its top level, are
+        // dropped before it finishes without a `return`, which drops them
+        // itself.
+        lowered.extend(self.exit_scope(returns_always));
 
-        self.cx.scopes.pop();
         let locals = std::mem::replace(&mut self.cx.current_fn, outer_fn)
             .expect("set above")
             .locals;

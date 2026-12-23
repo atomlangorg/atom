@@ -301,6 +301,8 @@ impl<'a> Checker<'a> {
         let (trait_name, method) = op.trait_function();
         let span = operand.span;
         let Typed { ty, expr } = self.expr_as(operand, expected);
+        // Its function borrows it.
+        let expr = self.stash(operand, ty.as_ref(), expr);
         let function = ty
             .as_ref()
             .and_then(|ty| self.operator_method(op.symbol(), trait_name, method, ty, span));
@@ -379,14 +381,16 @@ impl<'a> Checker<'a> {
         let is_shift = matches!(op, BinOp::ShiftLeft | BinOp::ShiftRight);
         // The operator's method borrows both operands.
         let (lhs_expr, rhs_expr) = (lhs, rhs);
-        let (lhs, rhs_first) = if !is_shift && !has_own_type(lhs) && has_own_type(rhs) {
-            let rhs = self.expr_as(rhs, expected);
+        let (mut lhs, rhs_first) = if !is_shift && !has_own_type(lhs) && has_own_type(rhs) {
+            let mut rhs = self.expr_as(rhs, expected);
             self.lend(rhs_expr, rhs.ty.as_ref());
+            rhs.expr = self.stash(rhs_expr, rhs.ty.as_ref(), rhs.expr);
             (self.expr_as(lhs, rhs.ty.as_ref().or(expected)), Some(rhs))
         } else {
             (self.expr_as(lhs, expected), None)
         };
         self.lend(lhs_expr, lhs.ty.as_ref());
+        lhs.expr = self.stash(lhs_expr, lhs.ty.as_ref(), lhs.expr);
         let op = op.symbol();
         let signature = lhs
             .ty
@@ -405,8 +409,9 @@ impl<'a> Checker<'a> {
         let rhs = match rhs_first {
             Some(rhs) => rhs,
             None => {
-                let rhs = self.expr_as(rhs, param.as_ref().or(expected));
+                let mut rhs = self.expr_as(rhs, param.as_ref().or(expected));
                 self.lend(rhs_expr, rhs.ty.as_ref());
+                rhs.expr = self.stash(rhs_expr, rhs.ty.as_ref(), rhs.expr);
                 rhs
             }
         };
@@ -649,10 +654,13 @@ impl<'a> Checker<'a> {
     /// The standard library's `Tuple` is implemented by every tuple, and
     /// its `Choice` by every choice, and nothing else, without an `impl`.
     /// Its `Copy` is implemented by every type that doesn't opt out, as
-    /// `is_copy` says.
+    /// `is_copy` says, and its `Drop` by every type.
     pub(super) fn implements(&self, ty: &Type, trait_index: usize) -> bool {
         if trait_index == self.std_trait("Copy") {
             return self.is_copy(ty);
+        }
+        if trait_index == self.std_trait("Drop") {
+            return true;
         }
         if self.constraint_on(ty, trait_index).is_some() {
             return true;
@@ -791,12 +799,14 @@ impl<'a> Checker<'a> {
         let checked = self.reading_field(receiver, field, |checker| {
             checker.receiver(receiver, field, expected)
         });
-        let Some(receiver) = checked else {
+        let Some(checked) = checked else {
             return Typed::UNKNOWN;
         };
-        let error = match receiver {
-            Receiver::Value(ty, receiver) => match self.member(&ty, field) {
+        let error = match checked {
+            Receiver::Value(ty, lowered) => match self.member(&ty, field) {
                 Some(Member::Field(index)) => {
+                    // Reading a field only borrows the rest of a new value.
+                    let receiver = self.stash(receiver, Some(&ty), lowered);
                     return Typed {
                         ty: self.field_type(&ty, index, span),
                         expr: ir::Expr::Field {

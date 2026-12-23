@@ -105,12 +105,23 @@ impl<'a> Checker<'a> {
             checker.define_impl_aliases(aliases, trait_index)
         });
         let mut indexes = vec![];
+        let is_drop = trait_index == Some(self.std_trait("Drop"));
         self.in_impl(self_ty.clone(), (impl_aliases, constraints), |checker| {
             for function in functions {
                 let name = format!("{type_name}.{}", function.name);
                 let full_name = checker.full_name(&name);
                 let index = checker.declare_method(owner.as_ref(), function, full_name);
                 indexes.push(index);
+                // Every type has `Drop`'s `drop`, which only it can declare.
+                if function.name == "drop" && is_drop {
+                    checker.drop_fns.insert(index);
+                } else if function.name == "drop"
+                    && !function.is_static
+                    && function.params.is_empty()
+                {
+                    let error = CheckError::DropOutsideImpl(type_name.clone());
+                    checker.error(function.span, error);
+                }
                 let kind = if function.is_static {
                     FnKind::Static(self_ty.clone())
                 } else {
@@ -639,6 +650,47 @@ impl<'a> Checker<'a> {
         };
         if file != self.cx.file {
             self.error(ty.span, CheckError::OptedOutElsewhere(ty.to_string()));
+            return;
+        }
+        if let Some(template) = template {
+            self.templates[template].not_copy = true;
+        }
+        if let Some(id) = id {
+            self.types[id].not_copy = true;
+        }
+    }
+    /// Makes the type that `impl ty with trait_name` is for not `Copy`, if
+    /// the trait is `Drop`, since each copy would drop what they share. Only
+    /// the file declaring the type can implement it, so a type's values are
+    /// dropped the same way everywhere, and the `impl` can't have
+    /// `constraints`, so they're dropped the same way for any arguments.
+    pub(super) fn drop_impl(
+        &mut self,
+        ty: &Name,
+        trait_name: &Name,
+        constraints: &[ast::Constraint],
+    ) {
+        let drop = self.std_trait("Drop");
+        if !matches!(self.lookup(trait_name), Ok(Binding::Trait(index)) if index == drop) {
+            return;
+        }
+        if !constraints.is_empty() {
+            self.error(ty.span, CheckError::ConstrainedDrop(ty.to_string()));
+        }
+        // Its type's errors are found when its functions are declared.
+        let (file, template, id) = match self.lookup_binding(ty) {
+            Ok(Binding::Generic(template)) => (self.templates[template].file, Some(template), None),
+            Ok(Binding::Alias(_)) => {
+                self.error(ty.span, CheckError::DropForAlias(ty.to_string()));
+                return;
+            }
+            _ => match self.trial(|checker| checker.resolve_named_type(ty)).0 {
+                Some(found) => (self.types[found.id].file, None, Some(found.id)),
+                None => return,
+            },
+        };
+        if file != self.cx.file {
+            self.error(ty.span, CheckError::DropElsewhere(ty.to_string()));
             return;
         }
         if let Some(template) = template {

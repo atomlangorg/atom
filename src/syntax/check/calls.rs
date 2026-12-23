@@ -321,12 +321,13 @@ impl<'a> Checker<'a> {
                 Some(ty) => self.param_type(&ty, call, args, index, span),
                 None => None,
             };
-            let Typed { ty, expr } = self.expr_as(&arg.value, expected.as_ref());
+            let Typed { ty, mut expr } = self.expr_as(&arg.value, expected.as_ref());
             let param = declared.params.get(index);
             if param.is_some_and(|param| param.consuming) {
                 self.consume_expr(&arg.value, ty.as_ref(), &shown);
             } else {
                 self.lend(&arg.value, ty.as_ref());
+                expr = self.stash(&arg.value, ty.as_ref(), expr);
             }
             if let (Some(param), Some(ty)) = (param.and_then(|param| param.ty.as_ref()), &ty) {
                 self.infer(param, ty, &stand_ins, &mut inferred);
@@ -401,12 +402,30 @@ impl<'a> Checker<'a> {
         let mut consumed = None;
         let mut keeps = None;
         let (callee, name) = match self.receiver(receiver, method, expected) {
+            // Every type has `Drop`'s `drop`, which only some implement
+            // themselves.
+            Some(Receiver::Value(ty, lowered))
+                if method == "drop" && args.is_empty() && self.custom_drop(ty.id).is_none() =>
+            {
+                let moved = self.moved(receiver, Some(&ty));
+                if let Some(moved) = moved {
+                    self.consume(moved, &format!("`{ty}.drop`"));
+                }
+                return Typed {
+                    ty: Some(self.std_type("Unit")),
+                    expr: ir::Expr::Drop {
+                        value: Box::new(lowered),
+                        ty: ty.id,
+                    },
+                };
+            }
             Some(Receiver::Value(ty, lowered)) => match self.member(&ty, method) {
                 // A field followed by arguments is called, like any other
                 // value.
                 Some(Member::Field(index)) => {
                     let field_ty = self.field_type(&ty, index, span);
                     self.lend(receiver, field_ty.as_ref());
+                    let lowered = self.stash(receiver, Some(&ty), lowered);
                     let value = ir::Expr::Field {
                         receiver: Box::new(lowered),
                         group: ty.id,
@@ -439,6 +458,10 @@ impl<'a> Checker<'a> {
                         }
                         self.lend(receiver, Some(&ty));
                     }
+                    let lowered = match self.functions[function.index].consuming {
+                        true => lowered,
+                        false => self.stash(receiver, Some(&ty), lowered),
+                    };
                     let callee = Callee::Method {
                         function,
                         receiver: lowered,
@@ -547,11 +570,13 @@ impl<'a> Checker<'a> {
     ) -> (Vec<Option<Type>>, Vec<ir::Expr>) {
         let typed = args.iter().enumerate().map(|(index, arg)| {
             let param = params.get(index);
-            let typed = self.expr_as(&arg.value, param.and_then(|param| param.ty.as_ref()));
+            let mut typed = self.expr_as(&arg.value, param.and_then(|param| param.ty.as_ref()));
             if param.is_some_and(|param| param.consuming) {
                 self.consume_expr(&arg.value, typed.ty.as_ref(), &format!("`{function}`"));
             } else if param.is_some() {
                 self.lend(&arg.value, typed.ty.as_ref());
+                let expr = std::mem::replace(&mut typed.expr, ir::Expr::Error);
+                typed.expr = self.stash(&arg.value, typed.ty.as_ref(), expr);
             }
             typed
         });

@@ -84,7 +84,7 @@ mod types;
 pub use errors::{Borrowed, CheckError, Consumption, MemberKind};
 use exprs::{Member, Receiver, Typed, call, split};
 use overloads::OverloadCall;
-use ownership::{Flow, Kept, Root, is_whole};
+use ownership::{Flow, Kept, Matched, Root, drop_before_breaks, drop_stmt, is_whole};
 use patterns::{Space, bindings};
 use types::int_range;
 
@@ -96,7 +96,7 @@ const NO_ERRORS: &str = "the program has no errors";
 const STDLIB_PACKAGE: &str = "stdlib";
 
 /// The source of each file of the standard library, by its path within it.
-const STDLIB_FILES: [(&str, &str); 28] = [
+const STDLIB_FILES: [(&str, &str); 29] = [
     ("operators", include_str!("../../stdlib/operators.atom")),
     ("bool", include_str!("../../stdlib/bool.atom")),
     ("int", include_str!("../../stdlib/int.atom")),
@@ -116,6 +116,7 @@ const STDLIB_FILES: [(&str, &str); 28] = [
     ("call", include_str!("../../stdlib/call.atom")),
     ("tuple", include_str!("../../stdlib/tuple.atom")),
     ("copy", include_str!("../../stdlib/copy.atom")),
+    ("drop", include_str!("../../stdlib/drop.atom")),
     ("rawpointer", include_str!("../../stdlib/rawpointer.atom")),
     (
         "mutablerawpointer",
@@ -740,6 +741,23 @@ struct FnContext<'a> {
     lent: Vec<usize>,
     /// Which of its locals are consumed where the code being checked is.
     flow: Flow,
+    /// The locals declared in each of its scopes around the code being
+    /// checked, from the outermost, which are dropped when their scope ends,
+    /// as `Checker::exit_scope` says.
+    drops: Vec<Vec<usize>>,
+    /// The index in `drops` of the scope that the statement being checked
+    /// is in, which holds the values it stashes.
+    statement_scope: usize,
+    /// The locals that the statements being checked have stashed values in,
+    /// as `Checker::stash` says, in the order they were stashed.
+    temps: Vec<usize>,
+    /// The local each value that's been stashed is in, by where the value
+    /// is written, which is what it's part of.
+    stashed: HashMap<Span, usize>,
+    /// Whether it's the `drop` of an `impl` of `Drop`, so its `self` isn't
+    /// dropped, which would run it again, but its fields are, as
+    /// `Checker::drop_local` says.
+    drops_self: bool,
 }
 
 /// A loop that the code being checked is inside.
@@ -768,6 +786,9 @@ struct LoopContext<'a> {
     repeats: Vec<Flow>,
     /// Which locals are consumed at each `break` that leaves it.
     breaks: Vec<Flow>,
+    /// How many scopes its function's `FnContext::drops` had when it
+    /// started, so the ones from there on are inside it.
+    scope_depth: usize,
 }
 
 /// What kind of function a body belongs to, which decides whether it has
@@ -941,6 +962,9 @@ struct Checker<'a> {
     /// For each of `functions`, what it compiles to, once its body has been
     /// checked, or `None` if it has an error.
     lowered_functions: Vec<Option<ir::Function>>,
+    /// The functions in `functions` that are the `drop` of an `impl` of
+    /// `Drop`, by their indexes.
+    drop_fns: HashSet<usize>,
     /// Whether a `Never` has been evaluated since `evaluating` started
     /// checking some expressions.
     evaluated_never: bool,
@@ -1116,18 +1140,23 @@ impl<'a> Checker<'a> {
 
         // Whether a type is `Copy` is known before any `impl` is declared,
         // since an `impl` with a trait can't give its aliases types that
-        // aren't `Copy` unless its own type isn't either.
+        // aren't `Copy` unless its own type isn't either. A type that
+        // implements `Drop` isn't either.
         for file in 0..self.files.len() {
             self.cx.file = file;
             for stmt in self.files[file].program {
                 if let StmtKind::Impl {
                     ty,
                     with: Some(with),
-                    opts_out: true,
+                    opts_out,
+                    constraints,
                     ..
                 } = &stmt.kind
                 {
-                    self.opt_out(ty, with);
+                    match opts_out {
+                        true => self.opt_out(ty, with),
+                        false => self.drop_impl(ty, with, constraints),
+                    }
                 }
             }
         }
@@ -1522,8 +1551,19 @@ impl<'a> Checker<'a> {
         local
     }
     /// Adds a local of type `ty` to the current function, without a name,
-    /// returning its index.
+    /// returning its index. It's dropped when the current scope ends, as
+    /// `Checker::exit_scope` says.
     fn add_local(&mut self, ty: Option<Type>) -> usize {
+        let local = self.push_local(ty);
+        let function = self.function();
+        if let Some(scope) = function.drops.last_mut() {
+            scope.push(local);
+        }
+        local
+    }
+    /// Adds a local of type `ty` to the current function like `add_local`,
+    /// but in no scope, so it's never dropped when one ends.
+    fn push_local(&mut self, ty: Option<Type>) -> usize {
         let locals = &mut self
             .cx
             .current_fn

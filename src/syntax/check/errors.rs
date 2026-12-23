@@ -392,6 +392,15 @@ pub enum CheckError {
         by: Option<String>,
         when: Consumption,
     },
+    /// A value was used after it was dropped, on the paths `when` says.
+    UsedAfterDropped { name: String, when: Consumption },
+    /// A value of a type that isn't `Copy`, part of the local `whole`, was
+    /// used after `whole` was dropped, on the paths `when` says.
+    UsedAfterWholeDropped {
+        name: String,
+        whole: String,
+        when: Consumption,
+    },
     /// A value of a type that isn't `Copy` was consumed where it's only
     /// borrowed.
     ConsumedBorrowed { name: String, borrowed: Borrowed },
@@ -417,6 +426,16 @@ pub enum CheckError {
     OptedOutAlias(String),
     /// An `impl` opts a type out of `Copy` outside the file declaring it.
     OptedOutElsewhere(String),
+    /// An `impl` implements `Drop` for an alias, rather than the type it's
+    /// for.
+    DropForAlias(String),
+    /// An `impl` implements `Drop` for a type outside the file declaring it.
+    DropElsewhere(String),
+    /// An `impl` of `Drop` has a `where`.
+    ConstrainedDrop(String),
+    /// A method with `Drop`'s `drop`'s name and no parameters was declared
+    /// outside an `impl` of `Drop`, for the type shown.
+    DropOutsideImpl(String),
 }
 
 /// Which paths to where a value is used consumed it first.
@@ -999,6 +1018,32 @@ impl fmt::Display for CheckError {
                     ),
                 }
             }
+            Self::UsedAfterDropped { name, when } => match when {
+                Consumption::Always => write!(f, "cannot use `{name}` because it was dropped"),
+                Consumption::Sometimes => {
+                    write!(f, "cannot use `{name}` because it might have been dropped")
+                }
+                Consumption::EarlierRun => write!(
+                    f,
+                    "cannot use `{name}` because it was dropped in an earlier run of the loop"
+                ),
+            },
+            Self::UsedAfterWholeDropped { name, whole, when } => match when {
+                Consumption::Always => write!(
+                    f,
+                    "cannot use `{name}` because it's part of `{whole}`, which was dropped"
+                ),
+                Consumption::Sometimes => write!(
+                    f,
+                    "cannot use `{name}` because it's part of `{whole}`, which might have been \
+                     dropped"
+                ),
+                Consumption::EarlierRun => write!(
+                    f,
+                    "cannot use `{name}` because it's part of `{whole}`, which was dropped in an \
+                     earlier run of the loop"
+                ),
+            },
             Self::ConsumedBorrowed { name, borrowed } => match borrowed {
                 Borrowed::Parameter => write!(
                     f,
@@ -1050,6 +1095,26 @@ impl fmt::Display for CheckError {
             Self::OptedOutElsewhere(ty) => write!(
                 f,
                 "`{ty}` can only opt out of `Copy` in the file declaring it"
+            ),
+            Self::DropForAlias(alias) => write!(
+                f,
+                "`{alias}` is an alias, so it can't implement `Drop`, but the type it's for can, \
+                 in the file declaring it"
+            ),
+            Self::DropElsewhere(ty) => {
+                write!(
+                    f,
+                    "`{ty}` can only implement `Drop` in the file declaring it"
+                )
+            }
+            Self::ConstrainedDrop(ty) => write!(
+                f,
+                "`impl {ty} with Drop` can't have a `where`, since every value of a type is \
+                 dropped the same way"
+            ),
+            Self::DropOutsideImpl(ty) => write!(
+                f,
+                "`fn drop()` is `Drop`'s, so it can only be declared in `impl {ty} with Drop`"
             ),
         }
     }

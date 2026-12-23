@@ -337,6 +337,21 @@ pub enum Expr {
         group: usize,
         index: usize,
     },
+    /// Stores `value` in the local at this index of the current function's
+    /// `locals`, giving it too, so a value that's only borrowed where it's
+    /// made can be dropped once it's no longer needed.
+    Stash {
+        local: usize,
+        value: Box<Expr>,
+    },
+    /// Drops `value`, of the type at `ty` in `Program::types`, giving a
+    /// `Unit`. Only the checker makes it, before it's replaced with a call
+    /// to the function that drops a value of that type, so the back end
+    /// never sees one.
+    Drop {
+        value: Box<Expr>,
+        ty: usize,
+    },
     /// Where the checker found a mistake. A program with mistakes is never
     /// compiled, so the back end never sees one.
     Error,

@@ -40,20 +40,47 @@ pub(super) struct Instantiating {
     /// The file and place of the code that first used the function being made,
     /// where a generic type nested too deeply because of it is reported.
     pub(super) site: (usize, Span),
+    /// How many functions it has made or will make, which is the index of
+    /// the next.
+    count: usize,
+    /// The function that drops a value of each type, by its `id`, once it's
+    /// been needed.
+    drops: HashMap<usize, usize>,
+    /// The functions that drop values of types without an `impl` of `Drop`,
+    /// which aren't made from checked code, with their indexes.
+    made_drops: Vec<(usize, ir::Function)>,
+    /// Whether dropping a value of each type does anything, by its `id`,
+    /// once it's been worked out.
+    needs_drop: HashMap<usize, bool>,
 }
 
 impl Instantiating {
     /// The index of `function`, which is made if it hasn't been yet, for the
     /// code at `site`.
     fn index(&mut self, function: FnRef, site: (usize, Span)) -> usize {
-        let count = self.made.len();
         match self.made.entry(function) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
-                self.queue.push((entry.key().clone(), count, site));
-                *entry.insert(count)
+                self.queue.push((entry.key().clone(), self.count, site));
+                self.count += 1;
+                *entry.insert(self.count - 1)
             }
         }
+    }
+    /// The index of a function that isn't made from checked code.
+    fn add(&mut self) -> usize {
+        self.count += 1;
+        self.count - 1
+    }
+}
+
+/// Whether evaluating `expr` does nothing but read values, so it needn't be
+/// evaluated if what it gives isn't used.
+fn is_read(expr: &ir::Expr) -> bool {
+    match expr {
+        ir::Expr::Local(_) | ir::Expr::Global(_) => true,
+        ir::Expr::Field { receiver, .. } => is_read(receiver),
+        _ => false,
     }
 }
 
@@ -204,11 +231,7 @@ impl<'a> Checker<'a> {
             }
             lowered.returns = self.concrete(lowered.returns, &params, &state)?;
             match &mut lowered.body {
-                ir::Body::Stmts(stmts) => {
-                    for stmt in stmts {
-                        self.instantiate_stmt(stmt, &params, &mut state)?;
-                    }
-                }
+                ir::Body::Stmts(stmts) => self.instantiate_block(stmts, &params, &mut state)?,
                 ir::Body::Primitive(ir::PrimitiveFn::Layout { ty, .. }) => {
                     *ty = self.concrete(*ty, &params, &state)?;
                 }
@@ -237,6 +260,12 @@ impl<'a> Checker<'a> {
                 functions.resize_with(index + 1, || None);
             }
             functions[index] = Some(lowered);
+        }
+        for (index, function) in std::mem::take(&mut state.made_drops) {
+            if functions.len() <= index {
+                functions.resize_with(index + 1, || None);
+            }
+            functions[index] = Some(function);
         }
         let functions = functions
             .into_iter()
@@ -267,8 +296,37 @@ impl<'a> Checker<'a> {
         self.cx.file = file;
         Some(self.substitute(&ty, params, span)?.id)
     }
-    /// Makes `stmt` use the functions and types that `state` makes, with what
-    /// `params` says stand-ins stand for in place of them.
+    /// Makes `stmts` use the functions and types that `state` makes, with
+    /// what `params` says stand-ins stand for in place of them. Dropping a
+    /// value of a type that doesn't need it, such as a generic type's
+    /// parameter that's `Copy`, only evaluates the value, if that does
+    /// anything.
+    pub(super) fn instantiate_block(
+        &mut self,
+        stmts: &mut Vec<ir::Stmt>,
+        params: &HashMap<usize, Type>,
+        state: &mut Instantiating,
+    ) -> Option<()> {
+        let mut kept = Vec::with_capacity(stmts.len());
+        for mut stmt in std::mem::take(stmts) {
+            if let ir::Stmt::Expr(ir::Expr::Drop { value, ty }) = &mut stmt {
+                let ty = self.concrete(*ty, params, state)?;
+                if !self.needs_drop(ty, state) {
+                    if is_read(value) {
+                        continue;
+                    }
+                    let value = std::mem::replace(&mut **value, ir::Expr::Error);
+                    stmt = ir::Stmt::Expr(value);
+                }
+            }
+            self.instantiate_stmt(&mut stmt, params, state)?;
+            kept.push(stmt);
+        }
+        *stmts = kept;
+        Some(())
+    }
+    /// Makes `stmt` use the functions and types that `state` makes, like
+    /// `instantiate_block`.
     pub(super) fn instantiate_stmt(
         &mut self,
         stmt: &mut ir::Stmt,
@@ -285,22 +343,17 @@ impl<'a> Checker<'a> {
                 else_block,
             } => {
                 self.instantiate_expr(cond, params, state)?;
-                for stmt in then_block.iter_mut().chain(else_block) {
-                    self.instantiate_stmt(stmt, params, state)?;
-                }
+                self.instantiate_block(then_block, params, state)?;
+                self.instantiate_block(else_block, params, state)?;
             }
             ir::Stmt::Match { value, ty, arms } => {
                 self.instantiate_expr(value, params, state)?;
                 *ty = self.concrete(*ty, params, state)?;
-                for stmt in arms.iter_mut().flat_map(|arm| &mut arm.body) {
-                    self.instantiate_stmt(stmt, params, state)?;
+                for arm in arms {
+                    self.instantiate_block(&mut arm.body, params, state)?;
                 }
             }
-            ir::Stmt::Loop(body) => {
-                for stmt in body {
-                    self.instantiate_stmt(stmt, params, state)?;
-                }
-            }
+            ir::Stmt::Loop(body) => self.instantiate_block(body, params, state)?,
             ir::Stmt::Break(_) | ir::Stmt::Continue(_) => {}
         }
         Some(())
@@ -339,8 +392,124 @@ impl<'a> Checker<'a> {
                 *group = self.concrete(*group, params, state)?;
                 self.instantiate_expr(receiver, params, state)?;
             }
+            ir::Expr::Stash { value, .. } => self.instantiate_expr(value, params, state)?,
+            ir::Expr::Drop { value, ty } => {
+                self.instantiate_expr(value, params, state)?;
+                let ty = self.concrete(*ty, params, state)?;
+                let function = self.drop_function(ty, state);
+                let value = std::mem::replace(&mut **value, ir::Expr::Error);
+                *expr = ir::Expr::Call {
+                    function,
+                    args: vec![value],
+                };
+            }
         }
         Some(())
+    }
+    /// The function in an `impl` of `Drop` for the type with `id`, if it has
+    /// one, along with what its generic type's parameters stand for.
+    pub(super) fn custom_drop(&self, id: usize) -> Option<FnRef> {
+        let ty = Type {
+            id,
+            name: String::new(),
+            parts: None,
+        };
+        let (owner, args) = self.owner(&ty);
+        let implementation = self.implementations.get(&(owner, self.std_trait("Drop")))?;
+        let index = *implementation.functions.get("drop")?;
+        Some(FnRef { index, args })
+    }
+    /// Whether dropping a value of the type with `id`, which is concrete,
+    /// does anything, which it only does if it has an `impl` of `Drop`, or
+    /// holds a value that does.
+    fn needs_drop(&mut self, id: usize, state: &mut Instantiating) -> bool {
+        if let Some(&needs) = state.needs_drop.get(&id) {
+            return needs;
+        }
+        let needs = self.custom_drop(id).is_some()
+            || self
+                .contained_types(id)
+                .into_iter()
+                .any(|held| self.needs_drop(held, state));
+        state.needs_drop.insert(id, needs);
+        needs
+    }
+    /// The index of the function that drops a value of the type with `id`,
+    /// which is concrete, made if it hasn't been yet. For a type with an
+    /// `impl` of `Drop`, that's its `drop`, which drops its fields itself.
+    /// Otherwise, it drops what the value holds: a group's fields, the value
+    /// of a choice's option, or a tuple's elements.
+    fn drop_function(&mut self, id: usize, state: &mut Instantiating) -> usize {
+        if let Some(&index) = state.drops.get(&id) {
+            return index;
+        }
+        if let Some(custom) = self.custom_drop(id) {
+            let index = state.index(custom, state.site);
+            state.drops.insert(id, index);
+            return index;
+        }
+        let index = state.add();
+        state.drops.insert(id, index);
+        let mut locals = vec![id];
+        let mut body = vec![];
+        let held = |value: ir::Expr, function: usize| {
+            ir::Stmt::Expr(ir::Expr::Call {
+                function,
+                args: vec![value],
+            })
+        };
+        match &self.types[id].kind {
+            TypeKind::Group(_) | TypeKind::Tuple(_) => {
+                for (field, field_ty) in self.contained_types(id).into_iter().enumerate() {
+                    if self.needs_drop(field_ty, state) {
+                        let receiver = Box::new(ir::Expr::Local(0));
+                        let value = ir::Expr::Field {
+                            receiver,
+                            group: id,
+                            index: field,
+                        };
+                        body.push(held(value, self.drop_function(field_ty, state)));
+                    }
+                }
+            }
+            TypeKind::Choice(_) => {
+                let mut arms = vec![];
+                for (option, value_ty) in self.contained_types(id).into_iter().enumerate() {
+                    let (pattern, arm) = if self.needs_drop(value_ty, state) {
+                        let local = locals.len();
+                        locals.push(value_ty);
+                        let function = self.drop_function(value_ty, state);
+                        let arm = vec![held(ir::Expr::Local(local), function)];
+                        (ir::Pattern::Binding(local), arm)
+                    } else {
+                        (ir::Pattern::Any, vec![])
+                    };
+                    let pattern = ir::Pattern::Option {
+                        index: option,
+                        value: Box::new(pattern),
+                    };
+                    arms.push(ir::MatchArm { pattern, body: arm });
+                }
+                if arms.iter().any(|arm| !arm.body.is_empty()) {
+                    body.push(ir::Stmt::Match {
+                        value: ir::Expr::Local(0),
+                        ty: id,
+                        arms,
+                    });
+                }
+            }
+            TypeKind::Primitive(_) => {}
+        }
+        body.push(ir::Stmt::Return(self.unit()));
+        let function = ir::Function {
+            name: format!("{}.drop", self.types[id].name),
+            locals,
+            params: 1,
+            returns: self.std_type("Unit").id,
+            body: ir::Body::Stmts(body),
+        };
+        state.made_drops.push((index, function));
+        index
     }
     /// The index among the functions that `state` makes of the function at
     /// `callee` in `callees`, with what `params` says stand-ins stand for in

@@ -17,15 +17,23 @@
 // The address of allocated memory, which can change what's there: copying
 // bytes to it, resizing it and freeing it. It isn't `Copy`, so only one of it
 // can change the memory, and resizing or freeing the memory consumes it, so
-// it can't be used afterwards. Addresses offset from it are part of it, so
-// they can't be used afterwards either. A `RawPointer` to where it points,
-// made with `RawPointer.new`, can only read what's there, and is `Copy`.
+// it can't be used afterwards. Dropping it frees the memory, so memory is
+// freed once nothing has the pointer to it. Addresses offset from it are part
+// of it, so they can't be used afterwards either, and dropping them doesn't
+// free anything. A `RawPointer` to where it points, made with
+// `RawPointer.new`, can only read what's there, and is `Copy`.
 group MutableRawPointer {
     address: IntU
 }
 
-// A copy could resize or free the memory while another still used it.
-impl MutableRawPointer with ~Copy {}
+// Implementing `Drop` means it isn't `Copy`, since a copy could resize or
+// free the memory while another still used it.
+impl MutableRawPointer with Drop {
+    // Frees the memory, like `deallocate`.
+    consuming fn drop() {
+        self.deallocate()
+    }
+}
 
 impl MutableRawPointer {
     // Allocates `bytes` bytes of memory with C's `malloc`, giving the address

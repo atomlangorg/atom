@@ -1102,6 +1102,12 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                 self.builder
                     .build_extract_value(receiver, self.slot(group, index), "")?
             }
+            Expr::Stash { local, value } => {
+                let value = self.expr(value)?;
+                self.builder.build_store(self.locals[*local].0, value)?;
+                value
+            }
+            Expr::Drop { .. } => unreachable!("drops are calls by the time they're compiled"),
             Expr::Error => unreachable!("programs with mistakes aren't compiled"),
         })
     }
@@ -1388,7 +1394,10 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs, os::unix::process::ExitStatusExt, process::ExitStatus};
+    use std::{
+        cell::RefCell, collections::HashSet, env, ffi::c_void, fs,
+        os::unix::process::ExitStatusExt, process::ExitStatus,
+    };
 
     use inkwell::{execution_engine::ExecutionEngine, values::AnyValue};
 
@@ -1418,16 +1427,94 @@ mod tests {
         compile(context, &program, machine)
     }
 
+    /// The memory that the program being run on this thread has allocated
+    /// and not freed, by its address, and how many times it's freed memory
+    /// it hadn't allocated, or had already freed.
+    #[derive(Default)]
+    struct Heap {
+        allocated: HashSet<usize>,
+        bad_frees: usize,
+    }
+
+    thread_local! {
+        static HEAP: RefCell<Heap> = RefCell::default();
+    }
+
+    unsafe extern "C" {
+        fn malloc(bytes: usize) -> *mut c_void;
+        fn calloc(count: usize, bytes: usize) -> *mut c_void;
+        fn realloc(pointer: *mut c_void, bytes: usize) -> *mut c_void;
+        fn free(pointer: *mut c_void);
+    }
+
+    /// Records that `pointer` has been allocated, giving it.
+    fn allocated(pointer: *mut c_void) -> *mut c_void {
+        HEAP.with(|heap| heap.borrow_mut().allocated.insert(pointer as usize));
+        pointer
+    }
+
+    /// Whether `pointer` was allocated and not freed, which it no longer is.
+    fn freed(pointer: *mut c_void) -> bool {
+        HEAP.with(|heap| {
+            let mut heap = heap.borrow_mut();
+            let freed = heap.allocated.remove(&(pointer as usize));
+            if !freed {
+                heap.bad_frees += 1;
+            }
+            freed
+        })
+    }
+
+    extern "C" fn tracked_malloc(bytes: usize) -> *mut c_void {
+        allocated(unsafe { malloc(bytes) })
+    }
+
+    extern "C" fn tracked_calloc(count: usize, bytes: usize) -> *mut c_void {
+        allocated(unsafe { calloc(count, bytes) })
+    }
+
+    // Memory that wasn't allocated can't be reallocated, so new memory is
+    // allocated instead, which leaves the program running to be checked.
+    extern "C" fn tracked_realloc(pointer: *mut c_void, bytes: usize) -> *mut c_void {
+        match freed(pointer) {
+            true => allocated(unsafe { realloc(pointer, bytes) }),
+            false => tracked_malloc(bytes),
+        }
+    }
+
+    extern "C" fn tracked_free(pointer: *mut c_void) {
+        if freed(pointer) {
+            unsafe { free(pointer) }
+        }
+    }
+
     /// Compiles the files, then runs them with LLVM's JIT, returning the
     /// exit code. A program that traps would stop the tests, so those use
-    /// `traps` instead.
+    /// `traps` instead. The program must free all the memory it allocates,
+    /// exactly once.
     fn run_files(files: &[(&str, &str)]) -> i32 {
         let context = Context::create();
         let module = compile_files(&context, &machine(), files);
         let engine = module
             .create_jit_execution_engine(OptimizationLevel::None)
             .expect("the JIT should start");
-        unsafe { call(&engine, "main") }
+        let tracked: [(&str, usize); 4] = [
+            ("malloc", tracked_malloc as *const () as usize),
+            ("calloc", tracked_calloc as *const () as usize),
+            ("realloc", tracked_realloc as *const () as usize),
+            ("free", tracked_free as *const () as usize),
+        ];
+        for (name, tracker) in tracked {
+            if let Some(function) = module.get_function(name) {
+                engine.add_global_mapping(&function, tracker);
+            }
+        }
+        HEAP.with(|heap| *heap.borrow_mut() = Heap::default());
+        let code = unsafe { call(&engine, "main") };
+        let heap = HEAP.with(|heap| std::mem::take(&mut *heap.borrow_mut()));
+        assert_eq!(heap.bad_frees, 0, "memory should only be freed once");
+        assert_eq!(heap.allocated.len(), 0, "every allocation should be freed");
+        code
     }
 
     /// Calls the function called `name`, which takes no arguments, from code
@@ -1787,7 +1874,6 @@ mod tests {
             fn main() -> Int {
                 let sevens = Repeater<Int>.of(7).repeated(times: 3)
                 let total = IntS.new(sevens.count).unwrap() * 100 + sevens.last().unwrap()
-                sevens.deallocate()
                 return total
             }
             ";
@@ -5366,7 +5452,6 @@ mod tests {
                 let c = bit(holdsTens(numbers, from: 0), at: 4)
                 let d = bit(numbers.first().unwrap() == 0 & numbers.last().unwrap() == 490, at: 8)
                 let e = bit(numbers.element(at: 50) == Option<IntU>.none.new(), at: 16)
-                numbers.deallocate()
                 return a + b + c + d + e
             }
             ";
@@ -5420,7 +5505,6 @@ mod tests {
                     return 0
                 }
                 let total = number(from: all)
-                all.deallocate()
                 if nine == 9 {
                     return total
                 }
@@ -5458,8 +5542,6 @@ mod tests {
                 let removed = one == 1 & four == 4 & six == 6 & five == 5
                 let nothing = empty.first() == none & empty.last() == none
                 let total = number(from: rest)
-                rest.deallocate()
-                empty.deallocate()
                 if removed & nothing {
                     return total
                 }
@@ -5490,7 +5572,6 @@ mod tests {
                 let c = emptied.isEmpty() & emptied.first() == none
                 let refilled = emptied.append(4).append(5)
                 let after = number(from: refilled)
-                refilled.deallocate()
                 if a & b & c {
                     return before * 100 + after
                 }
@@ -5508,7 +5589,6 @@ mod tests {
                 let changed = digits.replace(at: 0, with: 4).assumeReplaced().remove(at: 2).assumeRemoved()
                 let chained = changed.append(3).insert(5, at: 0).assumeInserted().remove(at: 3).assumeRemoved()
                 let total = number(from: chained)
-                chained.deallocate()
                 return total
             }
             ";
@@ -5531,7 +5611,6 @@ mod tests {
                 fn main() -> Int {{
                     let list = List<Int>.new().append(1).{change}
                     let count = list.count
-                    list.deallocate()
                     return IntS.new(count).unwrap()
                 }}
                 "
@@ -5556,8 +5635,6 @@ mod tests {
                     return 0
                 }
                 let total = number(from: longer) * 100 + number(from: changed)
-                longer.deallocate()
-                changed.deallocate()
                 return total
             }
             ";
@@ -5604,9 +5681,6 @@ mod tests {
                 let c = bit(middle.small == 2 & middle.wide == -2, at: 4)
                 let d = bit(last.small == 3 & last.wide == -3 & fewerPairs.count == 2, at: 8)
                 let e = bit(unit.count == 1, at: 16)
-                fewerBytes.deallocate()
-                fewerPairs.deallocate()
-                unit.deallocate()
                 return a + b + c + d + e
             }
             ";
@@ -5632,8 +5706,6 @@ mod tests {
                 }
                 let last = rest.last().unwrap()
                 let total = number(from: first) * 100 + number(from: last)
-                first.deallocate()
-                last.deallocate()
                 let none = Option<List<Int>>.none.tag()
                 let empty = ChoiceTag.new(List<List<Int>>.new().first()) == none
                 let afterEnd = ChoiceTag.new(List<List<Int>>.new().element(at: 1)) == none
@@ -5659,8 +5731,6 @@ mod tests {
                 require same.removeLast() => .changed.new((list: let empty, removed: let removed)) else {
                     return 0
                 }
-                removed.deallocate()
-                empty.deallocate()
                 return total
             }
             ";
@@ -5688,13 +5758,426 @@ mod tests {
         assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 112);
     }
 
+    /// Lists of lists for testing dropping, along with functions that take
+    /// them, each of which `run` checks is freed exactly once.
+    const LISTS: &str = "
+        fn lists() -> List<List<Int>> {
+            return List<List<Int>>.new().append(List<Int>.new().append(1)).append(List<Int>.new().append(2))
+        }
+
+        fn take(_ lists: consuming List<List<Int>>) -> Int {
+            return IntS.new(lists.count).unwrap()
+        }
+
+        fn look(at lists: List<List<Int>>) -> Int {
+            return IntS.new(lists.count).unwrap()
+        }
+        ";
+
+    #[test]
+    fn values_are_dropped_when_their_scope_ends() {
+        let src = "
+            fn early(_ ready: Bool) -> Int {
+                let first = lists()
+                let second = lists()
+                if ready {
+                    return look(at: first)
+                }
+                let third = lists()
+                return take(second) + look(at: third)
+            }
+
+            fn main() -> Int {
+                let outer = lists()
+                var total = 0
+                if outer.isEmpty() {
+                    let unused = lists()
+                } else {
+                    let inner = lists()
+                    total = total + look(at: inner)
+                }
+                var runs = 0
+                loop {
+                    let each = lists()
+                    runs = runs + 1
+                    if runs == 3 {
+                        break
+                    }
+                    if runs == 1 {
+                        continue
+                    }
+                    total = total + look(at: each)
+                }
+                return total * 100 + early(true) * 10 + early(false)
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 424);
+    }
+
+    #[test]
+    fn values_consumed_on_some_paths_are_dropped_on_the_others() {
+        let src = "
+            fn either(_ which: Int) -> Int {
+                let first = lists()
+                let second = lists()
+                if which == 0 {
+                    take(first)
+                } else {
+                    take(second)
+                }
+                match which {
+                    0 => {
+                        return 1
+                    }
+                    _ => {}
+                }
+                var runs = 0
+                let third = lists()
+                loop {
+                    runs = runs + 1
+                    if runs == which {
+                        take(third)
+                        break
+                    }
+                    if runs > 3 {
+                        break
+                    }
+                }
+                return runs
+            }
+
+            fn main() -> Int {
+                return either(0) * 100 + either(2) * 10 + either(9)
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 124);
+    }
+
+    #[test]
+    fn vars_drop_their_values_when_they_are_given_new_ones() {
+        let src = "
+            fn main() -> Int {
+                var held = lists()
+                held = lists()
+                let first = held.first().unwrap()
+                let count = first.count
+                held = held.append(List<Int>.new())
+                held = lists()
+                return IntS.new(held.count + count).unwrap()
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 3);
+    }
+
+    #[test]
+    fn new_values_that_are_only_borrowed_are_dropped() {
+        // Each is dropped once the statement it's in has run, unless
+        // something is still part of it, which holds it until the end of its
+        // scope.
+        let src = "
+            group Pair {
+                left: List<Int>
+                right: List<Int>
+            }
+
+            impl Pair {
+                static fn new() -> Self {
+                    return Self {
+                        left: List<Int>.new().append(3),
+                        right: List<Int>.new().append(4),
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                let a = IntS.new(lists().count).unwrap()
+                let b = look(at: lists())
+                let c = lists().first().unwrap().first().unwrap()
+                let inner = lists().last().unwrap()
+                let d = inner.first().unwrap()
+                let e = Pair.new().right.first().unwrap()
+                var total = 0
+                if lists().isEmpty() {
+                    total = 100
+                }
+                lists().append(List<Int>.new())
+                match lists().first() {
+                    .some.new(let first) => {
+                        total = total + first.first().unwrap()
+                    }
+                    .none.new(_) => {}
+                }
+                return total * 100000 + a * 10000 + b * 1000 + c * 100 + d * 10 + e
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 122124);
+    }
+
+    #[test]
+    fn what_patterns_match_without_binding_is_dropped() {
+        let src = "
+            fn removedCount(_ lists: consuming List<List<Int>>) -> Int {
+                match lists.remove(at: 0) {
+                    .same.new(_) => {
+                        return 0
+                    }
+                    .changed.new((list: let rest, removed: _)) => {
+                        return IntS.new(rest.count).unwrap()
+                    }
+                }
+            }
+
+            fn changed(_ lists: consuming List<List<Int>>) -> (list: List<List<Int>>, removed: List<Int>) {
+                match lists.remove(at: 1) {
+                    .same.new(_) => {
+                        exit()
+                    }
+                    .changed.new(let changed) => {
+                        return changed
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                let a = removedCount(lists())
+                let b = removedCount(List<List<Int>>.new())
+                var c = 0
+                if lists().remove(at: 0) => .changed.new((list: _, removed: let removed)) {
+                    c = removed.first().unwrap()
+                }
+                require lists().remove(at: 5) => .changed.new(_) else {
+                    let d = IntS.new(lists().remove(at: 0).assumeRemoved().count).unwrap()
+                    (list: let rest, removed: _) = changed(lists())
+                    return a * 1000 + b * 100 + c * 10 + d + IntS.new(rest.count).unwrap()
+                }
+                return 0
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 1012);
+    }
+
+    #[test]
+    fn values_matched_by_parts_drop_what_is_left_of_them() {
+        // Taking one of what a pattern binds from a local leaves the rest of
+        // it to the others it binds, including those it matches with `_`.
+        let src = "
+            fn kept(_ lists: consuming List<List<Int>>, first: Bool) -> Int {
+                let after = lists.remove(at: 0)
+                match after {
+                    .same.new(_) => {
+                        return 0
+                    }
+                    .changed.new((list: let rest, removed: let removed)) => {
+                        if first {
+                            return take(rest)
+                        }
+                        return removed.first().unwrap()
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                let assumed = lists().remove(at: 0).assumeRemoved()
+                return kept(lists(), first: true) * 10 + kept(lists(), first: false) + look(at: assumed) * 100
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 111);
+    }
+
+    #[test]
+    fn types_can_drop_what_they_hold_themselves() {
+        // A choice holding memory, a group freeing its own, and a group that
+        // only says how it's dropped, whose fields are dropped afterwards.
+        let src = "
+            choice Slot {
+                empty
+                full: MutableRawPointer
+            }
+
+            group Owner {
+                memory: MutableRawPointer
+                size: IntU
+            }
+
+            impl Owner {
+                static fn of(size: IntU) -> Self {
+                    return Self {
+                        memory: MutableRawPointer.allocate(bytes: size),
+                        size: size,
+                    }
+                }
+            }
+
+            impl Owner with Drop {
+                consuming fn drop() {
+                    self.memory.deallocate()
+                }
+            }
+
+            group Noted {
+                memory: MutableRawPointer
+                slots: List<Slot>
+            }
+
+            impl Noted {
+                static fn new() -> Self {
+                    let full = Slot.full.new(MutableRawPointer.allocate(bytes: 1))
+                    return Self {
+                        memory: MutableRawPointer.allocate(bytes: 4),
+                        slots: List<Slot>.new().append(full).append(Slot.empty.new()),
+                    }
+                }
+            }
+
+            impl Noted with Drop {
+                consuming fn drop() {
+                    let count = self.slots.count
+                }
+            }
+
+            fn main() -> Int {
+                let empty = Slot.empty.new()
+                let full = Slot.full.new(MutableRawPointer.allocate(bytes: 8))
+                let owner = Owner.of(size: 16)
+                let noted = Noted.new()
+                let early = Owner.of(size: 2)
+                early.drop()
+                return IntS.new(owner.size + noted.slots.count).unwrap()
+            }
+            ";
+        assert_eq!(run(src), 18);
+    }
+
+    #[test]
+    fn generic_types_drop_what_they_are_given() {
+        let src = "
+            group Box<Value> {
+                value: Value
+            }
+
+            impl Box {
+                static fn of(_ value: consuming Self.Value) -> Self {
+                    return Self { value: value }
+                }
+
+                consuming fn emptied() {
+                    self.value.drop()
+                }
+            }
+
+            fn main() -> Int {
+                let numbers = Box<Int>.of(3)
+                let boxed = Box<List<List<Int>>>.of(lists())
+                Box<List<Int>>.of(List<Int>.new().append(1)).emptied()
+                Box<Int>.of(1).emptied()
+                let dropped: Unit = List<Int>.new().append(2).drop()
+                let copied: Unit = numbers.value.drop()
+                return numbers.value + look(at: boxed.value)
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 5);
+    }
+
+    #[test]
+    fn values_are_dropped_on_every_path_out_of_their_code() {
+        let src = "
+            fn leave(after limit: Int) -> Int {
+                let outer = lists()
+                var runs = 0
+                rows: loop {
+                    let row = lists()
+                    loop {
+                        runs = runs + 1
+                        let cell = lists()
+                        if runs == limit {
+                            take(outer)
+                            break rows
+                        }
+                        if runs > 5 {
+                            break rows
+                        }
+                        if runs / 2 * 2 == runs {
+                            continue rows
+                        }
+                    }
+                }
+                return runs
+            }
+
+            fn split(_ lists: consuming List<List<Int>>, taking: Bool) -> Int {
+                match lists.remove(at: 0) {
+                    .same.new(_) => {
+                        return 0
+                    }
+                    .changed.new((list: let rest, removed: let removed)) => {
+                        if taking {
+                            take(rest)
+                        }
+                        return removed.first().unwrap()
+                    }
+                }
+            }
+
+            fn partly(_ lists: consuming List<List<Int>>, taking: Bool) -> Int {
+                let after = lists.remove(at: 0)
+                match after {
+                    .same.new(_) => {
+                        return 0
+                    }
+                    .changed.new((list: let rest, removed: _)) => {
+                        if taking {
+                            take(rest)
+                        }
+                        return 1
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                var total = leave(after: 3) * 10 + leave(after: 100)
+                total = total + partly(lists(), taking: true) + partly(lists(), taking: false) - 2
+                let held = lists()
+                match (lists(), held) {
+                    (let fresh, _) => {
+                        total = total * 10 + look(at: fresh)
+                    }
+                }
+                match (lists().first(), lists()) {
+                    (.none.new(_), _) => {}
+                    (.some.new(let first), _) => {
+                        total = total * 10 + IntS.new(first.count).unwrap()
+                    }
+                }
+                require lists().remove(at: 0) => .changed.new((list: let rest, removed: let first)) else {
+                    return 0
+                }
+                fn nested() -> Int {
+                    let inside = lists()
+                    return look(at: inside)
+                }
+                var replaced = lists()
+                var runs = 0
+                loop {
+                    replaced = lists()
+                    runs = runs + 1
+                    if runs == 3 {
+                        break
+                    }
+                }
+                let options = Option<List<Int>>.some.new(List<Int>.new().append(7))
+                let seven = options.unwrap().first().unwrap()
+                return total * 10000 + split(lists(), taking: true) * 1000 + split(lists(), taking: false) * 100 + nested() * 10 + seven - look(at: rest) - IntS.new(first.count).unwrap()
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 36_211_125);
+    }
+
     #[test]
     fn executables_use_lists() {
         let src = "
             fn main() -> Int {
                 let numbers = List<Int>.new().append(40).insert(2, at: 0).assumeInserted()
                 let total = numbers.first().unwrap() + numbers.last().unwrap()
-                numbers.deallocate()
                 return total
             }
             ";

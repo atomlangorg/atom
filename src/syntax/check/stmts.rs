@@ -28,6 +28,9 @@ pub(super) enum CheckedCondition {
         value: ir::Expr,
         ty: usize,
         pattern: ir::Pattern,
+        /// What matches it otherwise, which binds what nothing else holds,
+        /// to drop it, as `Checker::otherwise_pattern` says.
+        otherwise: ir::Pattern,
     },
 }
 
@@ -42,7 +45,12 @@ impl CheckedCondition {
                 then_block,
                 else_block,
             },
-            Self::Match { value, ty, pattern } => ir::Stmt::Match {
+            Self::Match {
+                value,
+                ty,
+                pattern,
+                otherwise,
+            } => ir::Stmt::Match {
                 value,
                 ty,
                 arms: vec![
@@ -51,13 +59,27 @@ impl CheckedCondition {
                         body: then_block,
                     },
                     ir::MatchArm {
-                        pattern: ir::Pattern::Any,
+                        pattern: otherwise,
                         body: else_block,
                     },
                 ],
             },
         }
     }
+}
+
+/// A condition that's been checked, as `Checker::condition` gives it.
+pub(super) struct Checked {
+    /// What it compiles to, or `None` if it has an error.
+    lowered: Option<CheckedCondition>,
+    /// Whether it evaluates a `Never`.
+    never: bool,
+    /// What its pattern matches and its type, if it has one, for what
+    /// matches it otherwise.
+    matched: Option<(Matched, Option<Type>)>,
+    /// What drops what its pattern matches without binding, from a new
+    /// value, when it matches.
+    dropped: Vec<ir::Stmt>,
 }
 
 /// What a `let` or `var` declaration's value is, besides a value of its own,
@@ -152,21 +174,31 @@ impl<'a> Checker<'a> {
     /// afterwards, returning what they compile to, and whether they never
     /// finish, as `stmt` says.
     pub(super) fn block(&mut self, stmts: &'a [Stmt]) -> (Vec<ir::Stmt>, bool) {
-        self.cx.scopes.push(HashMap::new());
-        let checked = self.stmts(stmts);
-        self.cx.scopes.pop();
-        checked
+        self.enter_scope();
+        let (mut lowered, never) = self.stmts(stmts);
+        lowered.extend(self.exit_scope(never));
+        (lowered, never)
     }
     /// Checks `stmts` in the current scope, returning what they compile to,
     /// and whether they never finish, as `stmt` says, which they don't if
-    /// any of them doesn't.
+    /// any of them doesn't. What each statement stashes is dropped once it's
+    /// run, as `Checker::drop_temps` says.
     pub(super) fn stmts(&mut self, stmts: &'a [Stmt]) -> (Vec<ir::Stmt>, bool) {
         let mut lowered = vec![];
         let mut returns = false;
         for stmt in stmts {
-            let (checked, always_returns) = self.stmt(stmt);
+            let function = self.function();
+            let scope = function.drops.len() - 1;
+            let outer = std::mem::replace(&mut function.statement_scope, scope);
+            let first = function.temps.len();
+            let (checked, never) = self.stmt(stmt);
             lowered.extend(checked);
-            returns |= always_returns;
+            let temps = self.function().temps.split_off(first);
+            if !never {
+                lowered.extend(self.drop_temps(&temps));
+            }
+            self.function().statement_scope = outer;
+            returns |= never;
         }
         (lowered, returns)
     }
@@ -183,7 +215,7 @@ impl<'a> Checker<'a> {
     ///
     /// At the top of a function's body, nothing can leave a loop around it,
     /// so a body that never finishes always returns, or never ends.
-    pub(super) fn stmt(&mut self, stmt: &'a Stmt) -> (Option<ir::Stmt>, bool) {
+    pub(super) fn stmt(&mut self, stmt: &'a Stmt) -> (Vec<ir::Stmt>, bool) {
         match &stmt.kind {
             StmtKind::Use(_)
             | StmtKind::Impl { .. }
@@ -208,7 +240,7 @@ impl<'a> Checker<'a> {
                     Some(Bound::Kept(kept)) => self.keep_parts(kept, local, name),
                     None => {}
                 }
-                (Some(ir::Stmt::Assign { local, value: expr }), never)
+                (vec![ir::Stmt::Assign { local, value: expr }], never)
             }
             StmtKind::Assign { name, value } => {
                 let target = Name {
@@ -228,13 +260,31 @@ impl<'a> Checker<'a> {
                             self.evaluating(|checker| checker.expr_as(value, expected.as_ref()));
                         let by = format!("assigning to `{name}`");
                         let kept = self.consume_expr(value, found.ty.as_ref(), &by);
+                        // Its value is replaced, so it's dropped, unless
+                        // something has consumed it, once the new value has
+                        // been evaluated, which can use it.
+                        let flow = self.flow();
+                        let replaced = self.holds_own(local, &flow);
                         self.reassign(local);
                         if let Some(kept) = kept {
                             self.keep_parts(kept, local, name);
                         }
+                        let ty = expected.clone();
                         self.check_assignable(name, value.span, expected, found.ty);
                         let value = found.expr;
-                        return (Some(ir::Stmt::Assign { local, value }), never);
+                        let Some(ty) = ty.filter(|_| replaced) else {
+                            return (vec![ir::Stmt::Assign { local, value }], never);
+                        };
+                        let new = self.push_local(Some(ty.clone()));
+                        let lowered = vec![
+                            ir::Stmt::Assign { local: new, value },
+                            drop_stmt(ir::Expr::Local(local), ty.id),
+                            ir::Stmt::Assign {
+                                local,
+                                value: ir::Expr::Local(new),
+                            },
+                        ];
+                        return (lowered, never);
                     }
                     Ok(Binding::Value {
                         mutability: Mutability::Let,
@@ -261,7 +311,7 @@ impl<'a> Checker<'a> {
                 }
                 // The value is still checked, so its errors are found.
                 let (_, never) = self.evaluating(|checker| checker.expr(value));
-                (None, never)
+                (vec![], never)
             }
             StmtKind::If {
                 cond,
@@ -271,25 +321,33 @@ impl<'a> Checker<'a> {
                 // The values the condition binds are only visible in the
                 // first block, which is the only one where its pattern
                 // matched.
-                self.cx.scopes.push(HashMap::new());
-                let (checked, never) = self.condition(cond, "if");
+                self.enter_scope();
+                let checked = self.condition(cond, "if");
+                let candidates = self.in_scope(1);
                 let before = self.flow();
                 // So it only holds what its value keeps there.
                 if let Condition::Match { value, pattern } = cond {
                     self.keep_matched(value, pattern);
                 }
-                let (then_block, then_returns) = self.stmts(then_block);
-                self.cx.scopes.pop();
+                let (mut then_lowered, then_returns) = self.stmts(then_block);
+                then_lowered.splice(0..0, checked.dropped);
+                then_lowered.extend(self.exit_scope(then_returns));
                 let then_flow = self.set_flow(before.clone());
-                let (else_block, else_returns) = match else_block {
+                let (mut lowered, otherwise) = self.otherwise(checked.lowered, checked.matched);
+                let (mut else_lowered, else_returns) = match else_block {
                     Some(else_block) => self.block(else_block),
                     None => (vec![], false),
                 };
+                else_lowered.splice(0..0, otherwise);
                 let else_flow = self.flow();
                 let paths = vec![(then_flow, then_returns), (else_flow, else_returns)];
-                self.join_paths(paths, before);
-                let lowered = checked.map(|cond| cond.branch(then_block, else_block));
-                (lowered, never || then_returns && else_returns)
+                let blocks = vec![&mut then_lowered, &mut else_lowered];
+                self.join_blocks(paths, blocks, before, &candidates);
+                let lowered = lowered
+                    .take()
+                    .map(|cond| cond.branch(then_lowered, else_lowered));
+                let never = checked.never || then_returns && else_returns;
+                (lowered.into_iter().collect(), never)
             }
             // Compiles to an `if` that does nothing when `cond` holds.
             StmtKind::Require { cond, else_block } => {
@@ -298,11 +356,17 @@ impl<'a> Checker<'a> {
                 // the code after it is the only place its pattern matched.
                 // The `else` block never finishes, so what it consumes is
                 // never consumed after it.
-                self.cx.scopes.push(HashMap::new());
-                let (checked, never) = self.condition(cond, "require");
+                self.enter_scope();
+                let checked = self.condition(cond, "require");
+                let never = checked.never;
                 let bindings = self.cx.scopes.pop().expect("pushed above");
+                // Nor are they dropped by what leaves the `else` block, since
+                // they're never bound there.
+                let bound = self.function().drops.pop().expect("pushed above");
                 let before = self.flow();
-                let (else_block, else_returns) = self.block(else_block);
+                let (mut lowered, otherwise) = self.otherwise(checked.lowered, checked.matched);
+                let (mut else_lowered, else_returns) = self.block(else_block);
+                else_lowered.splice(0..0, otherwise);
                 self.set_flow(before);
                 // Once the condition is known to be `Never`, the `else` block
                 // can never run, so it doesn't matter whether it finishes.
@@ -314,12 +378,19 @@ impl<'a> Checker<'a> {
                     .last_mut()
                     .expect("statements are only checked inside functions")
                     .extend(bindings);
+                self.function()
+                    .drops
+                    .last_mut()
+                    .expect("statements are only checked inside functions")
+                    .extend(bound);
                 // They hold what its value keeps there too.
                 if let Condition::Match { value, pattern } = cond {
                     self.keep_matched(value, pattern);
                 }
-                let lowered = checked.map(|cond| cond.branch(vec![], else_block));
-                (lowered, never)
+                let lowered = lowered
+                    .take()
+                    .map(|cond| cond.branch(checked.dropped, else_lowered));
+                (lowered.into_iter().collect(), never)
             }
             StmtKind::Loop { label, body } => {
                 let label = label.as_deref();
@@ -330,6 +401,8 @@ impl<'a> Checker<'a> {
                 }
                 let before = self.start_loop();
                 let first_local = self.local_count();
+                let scope_depth = self.function().drops.len();
+                let index = self.loops().len();
                 self.loops().push(LoopContext {
                     label,
                     broken: false,
@@ -338,13 +411,17 @@ impl<'a> Checker<'a> {
                     copied: HashMap::new(),
                     repeats: vec![],
                     breaks: vec![],
+                    scope_depth,
                 });
                 // Its block starts again when it finishes.
-                let (body, never) = self.block(body);
+                let (mut body, never) = self.block(body);
                 let loop_ = self.loops().pop().expect("pushed above");
                 let broken = loop_.broken;
-                self.end_loop(before, loop_, !never);
-                (Some(ir::Stmt::Loop(body)), !broken)
+                let drops = self.end_loop(before, loop_, !never);
+                if drops.iter().any(|dropped| !dropped.is_empty()) {
+                    drop_before_breaks(&mut body, index, &mut drops.into_iter());
+                }
+                (vec![ir::Stmt::Loop(body)], !broken)
             }
             StmtKind::Break(label) | StmtKind::Continue(label) => {
                 let is_break = matches!(stmt.kind, StmtKind::Break(_));
@@ -352,21 +429,33 @@ impl<'a> Checker<'a> {
                 let Some(index) = self.loop_index(keyword, label.as_deref(), stmt.span) else {
                     // It still can't finish, so the code after it isn't
                     // reported as reachable.
-                    return (None, true);
+                    return (vec![], true);
                 };
+                // What's declared inside the loop is dropped as it leaves
+                // it, along with anything else the code after it won't drop,
+                // which `end_loop` works out.
+                let depth = self.loops()[index].scope_depth;
+                let inside: Vec<_> = self.function().drops[depth..]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect();
                 // What's consumed here is consumed after the loop, or in
-                // its next run.
-                let flow = self.flow();
+                // its next run. Nothing after this runs, so it's still
+                // checked as though nothing was dropped.
+                let after = self.flow();
+                let mut lowered = self.drop_locals(&inside, true);
+                let flow = self.set_flow(after);
                 let loop_ = &mut self.loops()[index];
-                let lowered = if is_break {
+                lowered.push(if is_break {
                     loop_.broken = true;
                     loop_.breaks.push(flow);
                     ir::Stmt::Break(index)
                 } else {
                     loop_.repeats.push(flow);
                     ir::Stmt::Continue(index)
-                };
-                (Some(lowered), true)
+                });
+                (lowered, true)
             }
             // Inside functions, functions and groups are only visible after
             // they're declared.
@@ -389,19 +478,19 @@ impl<'a> Checker<'a> {
                     FnKind::Function,
                     (None, None),
                 );
-                (None, false)
+                (vec![], false)
             }
             StmtKind::Group { name, params, .. } | StmtKind::Choice { name, params, .. }
                 if !params.is_empty() =>
             {
                 self.error(stmt.span, CheckError::GenericInFunction(name.clone()));
-                (None, false)
+                (vec![], false)
             }
             StmtKind::Group { name, .. } | StmtKind::Choice { name, .. } => {
                 let id = self.declare_type(name, stmt);
                 self.define_type(id, stmt);
                 self.check_not_recursive(id, name, stmt.span);
-                (None, false)
+                (vec![], false)
             }
             // Like other names inside functions, an alias is only visible
             // after it's declared, so it's worked out straight away.
@@ -410,12 +499,18 @@ impl<'a> Checker<'a> {
             }) => {
                 let target = self.resolve_type(ty);
                 self.declare_alias(name, stmt.span, ty, LazyType::Checked(target));
-                (None, false)
+                (vec![], false)
             }
             // Only a `trait`'s aliases have no type.
-            StmtKind::Alias(_) => (None, false),
-            StmtKind::Match { value, arms } => self.match_(stmt, value, arms),
-            StmtKind::Destructure { pattern, value } => self.destructure(pattern, value),
+            StmtKind::Alias(_) => (vec![], false),
+            StmtKind::Match { value, arms } => {
+                let (lowered, never) = self.match_(stmt, value, arms);
+                (lowered.into_iter().collect(), never)
+            }
+            StmtKind::Destructure { pattern, value } => {
+                let (lowered, never) = self.destructure(pattern, value);
+                (lowered.into_iter().collect(), never)
+            }
             StmtKind::Return(value) => {
                 let FnContext {
                     name,
@@ -466,14 +561,70 @@ impl<'a> Checker<'a> {
                     Some(found) => found.expr,
                     None => self.unit(),
                 };
-                (Some(ir::Stmt::Return(lowered)), true)
+                // Everything else is dropped once what it returns has been
+                // evaluated, which can use it.
+                let all = self.in_scope(0);
+                let dropped = self.drop_locals(&all, false);
+                if dropped.is_empty() {
+                    return (vec![ir::Stmt::Return(lowered)], true);
+                }
+                let returns = self.function().returns.clone();
+                let returned = self.push_local(returns);
+                let mut stmts = vec![ir::Stmt::Assign {
+                    local: returned,
+                    value: lowered,
+                }];
+                stmts.extend(dropped);
+                stmts.push(ir::Stmt::Return(ir::Expr::Local(returned)));
+                (stmts, true)
             }
             StmtKind::Expr(expr) => {
-                // A call's return value can be ignored.
+                // A call's return value can be ignored, which drops it if
+                // it's a new value that isn't `Copy`.
                 let (found, never) = self.evaluating(|checker| checker.expr(expr));
-                (Some(ir::Stmt::Expr(found.expr)), never)
+                let unused = found.ty.as_ref().filter(|ty| {
+                    !self.is_copy(ty) && self.cx.current_fn.is_some() && self.root(expr).is_none()
+                });
+                let lowered = match unused {
+                    Some(ty) => ir::Expr::Drop {
+                        value: Box::new(found.expr),
+                        ty: ty.id,
+                    },
+                    None => found.expr,
+                };
+                (vec![ir::Stmt::Expr(lowered)], never)
             }
         }
+    }
+    /// What `lowered`, a condition whose pattern matched `matched`, if it has
+    /// one, does when it doesn't hold, which drops what nothing else holds
+    /// that it would have matched, as `Checker::otherwise_pattern` says. Returns the
+    /// condition, along with what drops that, for the start of the block
+    /// that runs then.
+    fn otherwise(
+        &mut self,
+        lowered: Option<CheckedCondition>,
+        matched: Option<(Matched, Option<Type>)>,
+    ) -> (Option<CheckedCondition>, Vec<ir::Stmt>) {
+        let Some((matched, ty)) = matched else {
+            return (lowered, vec![]);
+        };
+        let (pattern, dropped) = self.otherwise_pattern(&matched, ty.as_ref());
+        let lowered = lowered.map(|lowered| match lowered {
+            CheckedCondition::Match {
+                value,
+                ty,
+                pattern: matching,
+                ..
+            } => CheckedCondition::Match {
+                value,
+                ty,
+                pattern: matching,
+                otherwise: pattern,
+            },
+            lowered => lowered,
+        });
+        (lowered, dropped)
     }
     /// The loops that the code being checked is inside, in the function being
     /// checked, from the outermost.
@@ -521,11 +672,7 @@ impl<'a> Checker<'a> {
     /// Returns what it compiles to, or `None` if its pattern has an error or
     /// its value's type is unknown, along with whether it evaluates a
     /// `Never`.
-    pub(super) fn condition(
-        &mut self,
-        cond: &'a Condition,
-        keyword: &'static str,
-    ) -> (Option<CheckedCondition>, bool) {
+    pub(super) fn condition(&mut self, cond: &'a Condition, keyword: &'static str) -> Checked {
         match cond {
             Condition::Bool(cond) => {
                 let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.expr(cond));
@@ -534,23 +681,36 @@ impl<'a> Checker<'a> {
                 {
                     self.error(cond.span, CheckError::ConditionNotBool { keyword, found });
                 }
-                (Some(CheckedCondition::Bool(expr)), never)
+                Checked {
+                    lowered: Some(CheckedCondition::Bool(expr)),
+                    never,
+                    matched: None,
+                    dropped: vec![],
+                }
             }
             Condition::Match { value, pattern } => {
                 let (Typed { ty, expr }, never) =
                     self.evaluating(|checker| checker.matching(value));
                 let matched = self.matched(value, ty.as_ref());
                 let first = self.local_count();
-                let (checked, _) = self.pattern(pattern, ty.as_ref());
-                self.bind_matched(&matched, first, pattern);
-                let lowered = ty
-                    .zip(checked)
-                    .map(|(ty, pattern)| CheckedCondition::Match {
-                        value: expr,
-                        ty: ty.id,
-                        pattern,
-                    });
-                (lowered, never)
+                let (mut checked, _) = self.pattern(pattern, ty.as_ref());
+                let dropped =
+                    self.bind_matched(&matched, first, (pattern, checked.as_mut()), ty.as_ref());
+                let lowered =
+                    ty.as_ref()
+                        .zip(checked)
+                        .map(|(ty, pattern)| CheckedCondition::Match {
+                            value: expr,
+                            ty: ty.id,
+                            pattern,
+                            otherwise: ir::Pattern::Any,
+                        });
+                Checked {
+                    lowered,
+                    never,
+                    matched: Some((matched, ty)),
+                    dropped,
+                }
             }
         }
     }
@@ -583,33 +743,50 @@ impl<'a> Checker<'a> {
     ) -> (Option<ir::Stmt>, bool) {
         let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.matching(value));
         let matched = self.matched(value, ty.as_ref());
-        let mut lowered = vec![];
+        let mut patterns = vec![];
+        let mut bodies = vec![];
         let mut spaces = vec![];
         let mut returns = true;
         // Each arm starts with what was consumed before the `match`. Its
         // pattern's bindings are parts of what the value is part of.
+        let candidates = self.in_scope(0);
         let before = self.flow();
         let mut paths = vec![];
         for arm in arms {
             // A pattern's bindings are only visible in its arm's block. Arms
             // are still checked when the type is unknown, so the errors in
             // their blocks are found.
-            self.cx.scopes.push(HashMap::new());
+            self.enter_scope();
             self.set_flow(before.clone());
             let first = self.local_count();
-            let (pattern, space) = self.pattern(&arm.pattern, ty.as_ref());
-            self.bind_matched(&matched, first, &arm.pattern);
+            let (mut pattern, space) = self.pattern(&arm.pattern, ty.as_ref());
+            let dropped = self.bind_matched(
+                &matched,
+                first,
+                (&arm.pattern, pattern.as_mut()),
+                ty.as_ref(),
+            );
             self.keep_matched(value, &arm.pattern);
-            let (body, arm_returns) = self.stmts(&arm.body);
-            self.cx.scopes.pop();
+            let (mut body, arm_returns) = self.stmts(&arm.body);
+            body.splice(0..0, dropped);
+            body.extend(self.exit_scope(arm_returns));
             paths.push((self.flow(), arm_returns));
             spaces.push(space);
             returns &= arm_returns;
-            if let Some(pattern) = pattern {
-                lowered.push(ir::MatchArm { pattern, body });
-            }
+            patterns.push(pattern);
+            bodies.push(body);
         }
-        self.join_paths(paths, before);
+        self.join_blocks(paths, bodies.iter_mut().collect(), before, &candidates);
+        let lowered: Vec<_> = patterns
+            .into_iter()
+            .zip(bodies)
+            .filter_map(|(pattern, body)| {
+                Some(ir::MatchArm {
+                    pattern: pattern?,
+                    body,
+                })
+            })
+            .collect();
         let returns = never || returns;
 
         // Patterns with errors have already been reported, and can't be told
@@ -640,8 +817,17 @@ impl<'a> Checker<'a> {
         let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.matching(value));
         let matched = self.matched(value, ty.as_ref());
         let first = self.local_count();
-        let destructured = self.destructured(pattern, ty, expr);
-        self.bind_matched(&matched, first, pattern);
+        let mut destructured = self.destructured(pattern, ty.clone(), expr);
+        let lowered = match &mut destructured {
+            Some(ir::Stmt::Match { arms, .. }) => arms.first_mut().map(|arm| &mut arm.pattern),
+            _ => None,
+        };
+        let dropped = self.bind_matched(&matched, first, (pattern, lowered), ty.as_ref());
+        if let Some(ir::Stmt::Match { arms, .. }) = &mut destructured
+            && let Some(arm) = arms.first_mut()
+        {
+            arm.body = dropped;
+        }
         self.keep_matched(value, pattern);
         (destructured, never)
     }

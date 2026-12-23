@@ -23,8 +23,10 @@
 //
 // It isn't `Copy`, since it holds a `MutableRawPointer`, so only one of it
 // can change the memory, and resizing or freeing the memory consumes it.
-// Addresses offset from it are part of it, so they can't be used once it's
-// resized or freed. A `Pointer` to where it points, made with `Pointer.new`,
+// Dropping it frees the memory, as dropping its `MutableRawPointer` does,
+// without dropping the `Value`s there, which whatever holds them, such as a
+// `List`, drops first. Addresses offset from it are part of it, so they
+// can't be used once it's resized or freed. A `Pointer` to where it points, made with `Pointer.new`,
 // can only read, and is `Copy`. Like a `Pointer`, nothing checks that what
 // it reads was written, or that only one copy of what it reads is used.
 group MutablePointer<Value> {
