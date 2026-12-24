@@ -35,7 +35,7 @@ impl Bool with Not {
     primitive fn not() -> Bool
 }
 
-impl Bool with Equal {
+impl Bool with Equate {
     primitive fn isEqual(to rhs: Self) -> Bool
     primitive fn isNotEqual(to rhs: Self) -> Bool
 }

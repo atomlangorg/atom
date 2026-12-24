@@ -28,7 +28,7 @@ impl ChoiceTag {
     static primitive fn new(_ value: Self.Base) -> Self
 }
 
-impl ChoiceTag with Equal {
+impl ChoiceTag with Equate {
     primitive fn isEqual(to rhs: Self) -> Bool
     primitive fn isNotEqual(to rhs: Self) -> Bool
 }
@@ -56,7 +56,7 @@ impl ChoiceOption where Self.Value == Unit {
 
 // `ChoiceOption`s are equal if their tags are, since then they're the same
 // option.
-impl ChoiceOption with Equal {
+impl ChoiceOption with Equate {
     fn isEqual(to rhs: Self) -> Bool {
         return self.tag() == rhs.tag()
     }

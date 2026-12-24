@@ -337,14 +337,14 @@ where
     let ident = select! { Token::Ident(name) => name.to_string() }.labelled("identifier");
     // An identifier in a type, or naming a type or trait. `some` is a
     // keyword in types, where it can only come before a trait, as in `some
-    // Equal`, so no type or trait can be called it, and no type can be
+    // Equate`, so no type or trait can be called it, and no type can be
     // written with it.
     let type_ident = ident
         .validate(|name, e, emitter| {
             if name == "some" {
                 emitter.emit(Rich::custom(
                     e.span(),
-                    "`some` can only come before a trait, as in `some Equal`, so it can't \
+                    "`some` can only come before a trait, as in `some Equate`, so it can't \
                      name a type or trait",
                 ));
             }
@@ -755,10 +755,10 @@ where
             }
         });
 
-    // `Self.T == some Equal`, optionally giving the trait's aliases types, as
-    // in `some Equal<Rhs = Self.T>`, or `Self.T == Unit`, for exactly that
+    // `Self.T == some Equate`, optionally giving the trait's aliases types, as
+    // in `some Equate<Rhs = Self.T>`, or `Self.T == Unit`, for exactly that
     // type. A generic type's own constraints are written the same way, but
-    // name its parameters without `Self.`, as in `T == some Equal`. `some` is
+    // name its parameters without `Self.`, as in `T == some Equate`. `some` is
     // a keyword anywhere in a constraint, as it is in types, so it always
     // starts a trait, but it can still be a name outside them, such as an
     // option's.
@@ -5073,16 +5073,16 @@ mod tests {
         };
         assert_eq!(
             parse(
-                "impl Pair with Equal where Self.A == some Equal<Rhs = Self.A>, \
+                "impl Pair with Equate where Self.A == some Equate<Rhs = Self.A>, \
                  Self.B == some other::Compare {}\nimpl Pair where Self.A == some Add {}"
             ),
             Ok(vec![
                 stmt_node(StmtKind::Impl {
                     ty: Name::new("Pair"),
-                    with: Some(Name::new("Equal")),
+                    with: Some(Name::new("Equate")),
                     opts_out: false,
                     constraints: vec![
-                        constraint(param("A"), Name::new("Equal"), vec![rhs]),
+                        constraint(param("A"), Name::new("Equate"), vec![rhs]),
                         constraint(param("B"), qualified("other", "Compare"), vec![]),
                     ],
                     aliases: vec![],
@@ -5107,7 +5107,7 @@ mod tests {
         assert_eq!(
             parse(
                 "impl Pair where Self.A == Unit, Self.B == Optional<Self.A> {}\n\
-                 impl Pair where Self.A == Int, Self.B == some Equal {}"
+                 impl Pair where Self.A == Int, Self.B == some Equate {}"
             ),
             Ok(vec![
                 stmt_node(StmtKind::Impl {
@@ -5133,7 +5133,7 @@ mod tests {
                     opts_out: false,
                     constraints: vec![
                         equal(param("A"), TypeName::new("Int")),
-                        constraint(param("B"), Name::new("Equal"), vec![]),
+                        constraint(param("B"), Name::new("Equate"), vec![]),
                     ],
                     aliases: vec![],
                     functions: vec![],
@@ -5164,7 +5164,7 @@ mod tests {
             span: Span::default(),
         };
         let src = "
-            group Pair<A, B> where A == some Equal<Rhs = A>, B == some other::Compare {
+            group Pair<A, B> where A == some Equate<Rhs = A>, B == some other::Compare {
                 first: A
             }
             choice Either<A> where A == some Tuple {
@@ -5188,7 +5188,7 @@ mod tests {
             constraints,
             [
                 vec![
-                    constraint(param("A"), Name::new("Equal"), vec![rhs]),
+                    constraint(param("A"), Name::new("Equate"), vec![rhs]),
                     constraint(param("B"), qualified("other", "Compare"), vec![]),
                 ],
                 vec![constraint(param("A"), Name::new("Tuple"), vec![])],
@@ -5197,9 +5197,9 @@ mod tests {
         );
         // Only a generic type can have a `where`.
         for src in [
-            "group Point where A == some Equal {}",
-            "choice Shape where A == some Equal {}",
-            "primitive Raw where A == some Equal",
+            "group Point where A == some Equate {}",
+            "choice Shape where A == some Equate {}",
+            "primitive Raw where A == some Equate",
         ] {
             let errs = parse(src).unwrap_err();
             assert_eq!(
@@ -5214,7 +5214,7 @@ mod tests {
     #[test]
     fn parses_traits_with_constraints() {
         let src = "
-            trait Call where Input == some Tuple, Output == some Equal<Rhs = Output> {
+            trait Call where Input == some Tuple, Output == some Equate<Rhs = Output> {
                 alias Input
                 alias Output
             }
@@ -5248,7 +5248,7 @@ mod tests {
             constraints,
             &[
                 constraint("Input", "Tuple", vec![]),
-                constraint("Output", "Equal", vec![rhs]),
+                constraint("Output", "Equate", vec![rhs]),
             ]
         );
         assert!(parse("trait Call where {}").is_err());
@@ -5258,7 +5258,7 @@ mod tests {
     fn rejects_some_as_a_type_or_trait() {
         // `some` is a keyword in types, where it only comes before a trait,
         // so neither a type nor a trait can be called it.
-        let message = "`some` can only come before a trait, as in `some Equal`, so it can't \
+        let message = "`some` can only come before a trait, as in `some Equate`, so it can't \
                        name a type or trait";
         for src in [
             "let x: some = 1",
@@ -5282,7 +5282,7 @@ mod tests {
             "impl Pair where Self.A == Optional<some> {}",
             "impl Pair where some == Int {}",
             "impl Pair where Self.A == some some {}",
-            "impl Pair where Self.A == some Equal<some = Int> {}",
+            "impl Pair where Self.A == some Equate<some = Int> {}",
         ] {
             let errs = parse(src).unwrap_err();
             assert_eq!(errs[0].to_string(), message, "{src:?}");
@@ -5698,7 +5698,7 @@ mod tests {
     #[test]
     fn parses_default_trait_functions() {
         let src = "
-            trait Equal {
+            trait Equate {
                 fn isEqual(to rhs: Self) -> Bool
                 fn isNotEqual(to rhs: Self) -> Bool {
                     return !self.isEqual(to: rhs)
@@ -5733,7 +5733,7 @@ mod tests {
                 call
             )))))])
         );
-        assert!(parse("trait Equal {\nfn isEqual(to rhs: Self) -> Bool {\n}").is_err());
+        assert!(parse("trait Equate {\nfn isEqual(to rhs: Self) -> Bool {\n}").is_err());
     }
 
     #[test]

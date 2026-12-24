@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-//! The constraints of an `impl`'s `where`, as in `impl Optional with Equal
-//! where Self.T == some Equal<Rhs = Self.T>`.
+//! The constraints of an `impl`'s `where`, as in `impl Optional with Equate
+//! where Self.T == some Equate<Rhs = Self.T>`.
 //!
 //! A generic type can have constraints too, as in `group Fn<Input, Output>
 //! where Input == some Tuple`, which every type made from it must meet, so
