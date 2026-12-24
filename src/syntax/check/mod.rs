@@ -47,7 +47,7 @@
 //! function is made for each set of arguments it's used with.
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, btree_map, hash_map::Entry},
     fmt,
     hash::{Hash, Hasher},
     iter,
@@ -85,8 +85,8 @@ pub use errors::{Borrowed, CheckError, Consumption, MemberKind, Overlap};
 use exprs::{Member, Receiver, Typed, call, split};
 use overloads::OverloadCall;
 use ownership::{
-    Flow, Kept, Matched, Path, Place, Step, drop_before_breaks, field_path_base, is_whole,
-    taken_paths,
+    Flow, Kept, Lends, Matched, Path, Place, Projection, drop_before_breaks, field_path_base,
+    is_whole, taken_paths,
 };
 use patterns::{Space, bindings};
 use types::int_range;
@@ -367,6 +367,8 @@ enum Callee {
     Method {
         function: FnRef,
         receiver: ir::Expr,
+        /// The type of `receiver`.
+        ty: Type,
     },
     /// `value`, whose `call` takes a tuple `input`, which the arguments
     /// build. `call` and `returns` are `None` if they're unknown.
@@ -726,9 +728,15 @@ struct FnContext<'a> {
     /// outermost. Functions nested in it have their own, so `break` and
     /// `continue` can't leave a function.
     loops: Vec<LoopContext<'a>>,
-    /// Whether it's a method that returns `borrowing`, so it returns part of
-    /// `self` rather than consuming what it returns.
+    /// Whether it's a method that returns `borrowing`, so it can only return
+    /// part of `self`, not of anything else it borrows.
     returns_borrowed: bool,
+    /// Whether it can return part of what it borrows, as `Checker::can_lend`
+    /// says.
+    can_lend: bool,
+    /// What it returns, if it can be either part of what it borrows or a
+    /// value of its own, as `Checker::either_type` says.
+    returns_either: Option<Type>,
     /// Where the value being returned is written, while it's checked, if the
     /// function returns `borrowing`. A group built there with `Self { ... }`
     /// can be built from part of `self`, as `Checker::construct` says.
@@ -751,10 +759,8 @@ struct FnContext<'a> {
     /// a field of one, being checked, checks instead, as only using that
     /// part of it.
     path_base: Option<Span>,
-    /// Where in `self` each `return` so far of a method that returns
-    /// `borrowing` gives part of it, if that's known, for
-    /// `Checker::places`.
-    returned: Vec<Option<Vec<Step>>>,
+    /// What each `return` so far lends its callers, for `Checker::lends`.
+    lends: Lends,
     /// Which of its locals are consumed where the code being checked is.
     flow: Flow,
     /// The locals declared in each of its scopes around the code being
@@ -770,6 +776,9 @@ struct FnContext<'a> {
     /// The local each value that's been stashed is in, by where the value
     /// is written, which is what it's part of.
     stashed: HashMap<Span, usize>,
+    /// The locals holding what calls gave that might be values of their own,
+    /// as `Checker::either` says, and their types.
+    either: HashMap<usize, Type>,
     /// Whether it's the `drop` of an `impl` of `Drop`, so its `self` isn't
     /// dropped, which would run it again, but its fields are, as
     /// `Checker::drop_local` says.
@@ -971,16 +980,14 @@ struct Checker<'a> {
     /// The functions in `functions` that stand for a constraint's trait's
     /// methods, by their indexes.
     fn_stand_ins: HashMap<usize, FnStandIn<'a>>,
-    /// The method calls that were last checked as calling a method that
-    /// returns `borrowing`, by their files and where they're written, whose
-    /// values are part of what they're called on, like fields, with where
-    /// in that, which isn't known unless the method's body says, as
-    /// `places` does.
-    projections: HashMap<(usize, Span), Path>,
-    /// Where in `self` each method that returns `borrowing` returns part of
-    /// it, by its index in `functions`, where its body says so, since
-    /// every `return` gives what's at the same place in it.
-    places: HashMap<usize, Vec<Step>>,
+    /// The calls that were last checked as calling a function that lends
+    /// what it returns, as `lends` says, by their files and where they're
+    /// written, whose values are part of what they're given, like fields.
+    projections: HashMap<(usize, Span), Projection>,
+    /// What each function that borrows something returns part of, by its
+    /// index in `functions`, once `infer_lends` has worked it out, or what's
+    /// been found so far while it does.
+    lends: HashMap<usize, Lends>,
     /// The index of the field that each read of a field reads, in the order
     /// its group or tuple declares them, by its file and where it's
     /// written, for `place`.
@@ -1293,28 +1300,32 @@ impl<'a> Checker<'a> {
         // Calls to them can be checked before their bodies are.
         self.infer_keeping();
 
-        // The bodies of methods that return `borrowing` say where in `self`
-        // what they return is, which their callers need, so they're checked
-        // first.
-        let mut pending = std::mem::take(&mut self.pending);
-        pending.sort_by_key(|(_, pending)| {
-            !matches!(pending, Pending::Fn { index, .. } if self.functions[*index].returns_borrowed)
-        });
+        let pending = std::mem::take(&mut self.pending);
+        self.infer_lends(&pending);
         for (file, pending) in pending {
             self.cx.file = file;
-            match pending {
-                Pending::Global(index) => {
-                    self.global_type(index);
-                }
-                Pending::Fn {
-                    index,
-                    name,
-                    span,
-                    body,
-                    kind,
-                    aliases,
-                    constraints,
-                } => self.fn_body(index, name, span, body, kind, (aliases, constraints)),
+            self.pending_fn(&pending);
+        }
+    }
+    /// Checks `pending`, which is in the current file, returning what it lends
+    /// its callers if it's a function, as `fn_body` does.
+    fn pending_fn(&mut self, pending: &Pending<'a>) -> Lends {
+        match pending {
+            Pending::Global(index) => {
+                self.global_type(*index);
+                Lends::nothing()
+            }
+            Pending::Fn {
+                index,
+                name,
+                span,
+                body,
+                kind,
+                aliases,
+                constraints,
+            } => {
+                let impl_ = (*aliases, *constraints);
+                self.fn_body(*index, name, *span, body, kind.clone(), impl_)
             }
         }
     }

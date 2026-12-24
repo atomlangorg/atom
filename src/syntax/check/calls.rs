@@ -152,7 +152,25 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Typed {
         let arity = signature.params.len();
-        let returns = self.check_args(name, args, found, signature, span);
+        // What it's given, starting with its receiver, for what it lends.
+        let (lends, receiver) = match &callee {
+            Callee::Function(function) => (self.lends_of(function.index), None),
+            Callee::Method { function, ty, .. } => (
+                self.lends_of(function.index),
+                Some((None, Some(ty.clone()))),
+            ),
+            Callee::Value { .. } => (Lends::nothing(), None),
+        };
+        let given: Vec<_> = receiver
+            .into_iter()
+            .chain(
+                found
+                    .iter()
+                    .enumerate()
+                    .map(|(index, ty)| (Some(index), ty.clone())),
+            )
+            .collect();
+        let returns = self.check_args(name.clone(), args, found, signature, span);
         // A value's arguments build a tuple.
         let build = |tuple: Option<&Type>, fields: Vec<ir::Expr>| match tuple {
             Some(tuple) if fields.len() == arity => ir::Expr::Construct {
@@ -166,7 +184,9 @@ impl<'a> Checker<'a> {
                 function: self.callee(function, span),
                 args: lowered,
             },
-            Callee::Method { function, receiver } => ir::Expr::Call {
+            Callee::Method {
+                function, receiver, ..
+            } => ir::Expr::Call {
                 function: self.callee(function, span),
                 args: iter::once(receiver).chain(lowered).collect(),
             },
@@ -181,6 +201,7 @@ impl<'a> Checker<'a> {
                 call(function, vec![value, input])
             }
         };
+        let expr = self.project((expr, returns.as_ref()), lends, &given, &name, span);
         Typed { ty: returns, expr }
     }
     /// The generic type that `receiver` names without its arguments, as an
@@ -275,6 +296,7 @@ impl<'a> Checker<'a> {
                 let callee = Callee::Method {
                     function,
                     receiver: expr,
+                    ty: value.clone(),
                 };
                 Some((callee, format!("{value}.{method}")))
             }
@@ -384,10 +406,10 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<&Type>,
     ) -> Typed {
-        // It's only part of its receiver if it's found to call a method that
-        // returns `borrowing` this time, which `root` reads straight after,
-        // and likewise only keeps what it consumes if it's found to call one
-        // that returns `keeping`, which `kept` reads.
+        // It's only part of what it's given if it's found to call a function
+        // that lends that this time, which `place` reads straight after, and
+        // likewise only keeps what it consumes if it's found to call one that
+        // returns `keeping`, which `kept` reads.
         self.projections.remove(&(self.cx.file, span));
         self.kept_calls.remove(&(self.cx.file, span));
         // A generic type's name can leave out its arguments when they can be
@@ -451,26 +473,19 @@ impl<'a> Checker<'a> {
                         keeps = signature.keeps.clone();
                         consumed = self.moved(receiver, Some(&ty));
                     } else {
-                        // A `Copy` value only holds `Copy` values, so one
-                        // that isn't is a value of its own.
-                        if signature.returns_borrowed && !self.is_copy(&ty) {
-                            let lent = match self.places.get(&function.index) {
-                                Some(place) => Path::Known(place.clone()),
-                                None => Path::Unknown(format!("`{ty}.{method}`")),
-                            };
-                            self.projections.insert((self.cx.file, span), lent);
-                        }
                         self.lend(receiver, Some(&ty));
                     }
                     let lowered = match self.functions[function.index].consuming {
                         true => lowered,
                         false => self.stash(receiver, Some(&ty), lowered),
                     };
+                    let name = format!("{ty}.{method}");
                     let callee = Callee::Method {
                         function,
                         receiver: lowered,
+                        ty,
                     };
-                    (callee, format!("{ty}.{method}"))
+                    (callee, name)
                 }
                 None => {
                     let error = self.no_member(ty, method);
@@ -534,6 +549,7 @@ impl<'a> Checker<'a> {
     /// `Call` trait.
     pub(super) fn call(&mut self, callee: &Name, args: &[Arg], span: Span) -> Typed {
         let name = callee.to_string();
+        self.projections.remove(&(self.cx.file, span));
         match self.lookup(callee) {
             Ok(Binding::Function(index)) => {
                 let function = Callee::Function(self.own_fn(index));

@@ -11036,9 +11036,9 @@ fn borrowed_values_cannot_be_consumed() {
     // A parameter is borrowed unless it's `consuming`, but can still be
     // used.
     let src = "
-        fn keep(_ token: Token) -> Token {
+        fn keep(_ token: Token) {
             let id = token.id
-            return token
+            take(token)
         }
 
         fn keepConsumed(_ token: consuming Token) -> Token {
@@ -11063,8 +11063,8 @@ fn borrowed_values_cannot_be_consumed() {
         }
 
         impl Wallet {
-            fn borrowed() -> Self {
-                return self
+            fn borrowed() {
+                var taken = self
             }
 
             consuming fn given() -> Self {
@@ -12021,8 +12021,8 @@ fn generic_primitives_treat_their_parameters_as_not_copy() {
     // copy values of their parameters' types.
     let src = "
         impl ChoiceOption {
-            fn copy(_ value: Self.Value) -> Self.Value {
-                return value
+            fn copy(_ value: Self.Value) -> (copied: Self.Value) {
+                return (copied: value)
             }
         }
 
@@ -12320,8 +12320,8 @@ fn types_constrained_to_copy_can_be_copied() {
     assert_eq!(
         messages_top(&src),
         [
-            "cannot consume `value` because it's a parameter, which is borrowed unless it's \
-             declared `consuming`",
+            "cannot return `value` because it's borrowed, and the trait this function \
+             implements doesn't say that what it returns is",
             "`ChoiceOption<Slot, Token>` only has `twice` where `Self.Value == some Copy`, but \
              its `Value` is `Token`",
             "`Pair<Token>` can only be used where `T == some Copy`, but its `T` is `Token`",
@@ -12402,13 +12402,13 @@ fn list_elements_are_part_of_the_list() {
             return inner.count
         }
 
-        fn taken(from lists: List<List<Int>>) -> List<Int> {
-            return lists.first().unwrap()
+        fn taken(from lists: List<List<Int>>) {
+            var inner = lists.first().unwrap()
         }
 
-        fn named(from lists: List<List<Int>>) -> List<Int> {
+        fn named(from lists: List<List<Int>>) {
             let inner = lists.first().unwrap()
-            return inner
+            var taken = inner
         }
         ";
     assert_eq!(pointed_at_top(src), ["lists.first().unwrap()", "inner"]);
@@ -12451,8 +12451,9 @@ fn unwrapping_an_option_borrows_it_until_its_value_is_consumed() {
 #[test]
 fn methods_return_part_of_self_with_borrowing() {
     // Generic code doesn't know whether its elements are `Copy`, so it can
-    // only give one away as part of `self`. Consuming `self` doesn't help,
-    // since `last` doesn't say where in the list it is.
+    // only give one away as part of `self`, whether or not it says so.
+    // Consuming `self` doesn't help, since `last` doesn't say where in the
+    // list it is.
     let src = "
         group Shelf<T> {
             items: List<T>
@@ -12478,14 +12479,10 @@ fn methods_return_part_of_self_with_borrowing() {
             }
         }
         ";
-    assert_eq!(
-        pointed_at_top(src),
-        ["self.items.last()", "self.items.last()"]
-    );
+    assert_eq!(pointed_at_top(src), ["self.items.last()"]);
     assert_eq!(
         messages_top(src),
         [
-            "cannot consume `self` because it's borrowed in a method that isn't a `consuming fn`",
             "cannot consume `self.items.last()` because `List<T>.last` doesn't say where in \
              `self` it is, so what's left of `self` couldn't be dropped",
         ]
@@ -12585,8 +12582,13 @@ fn traits_say_whether_methods_return_borrowing() {
                 return self.value.peek()
             }}
 
-            fn taken() -> Token {{
+            fn lent() -> Token {{
                 return self.value.peek()
+            }}
+
+            fn taken() -> Token {{
+                var token = self.value.peek()
+                return token
             }}
         }}
         "
@@ -12848,6 +12850,318 @@ fn only_mutable_pointers_change_memory_and_there_is_one_of_each() {
         [
             "`Pointer<Int>` has no field or method `write`",
             "`RawPointer` has no static function `allocate`",
+        ]
+    );
+}
+
+/// Atom source declaring functions that return what they borrow, for using
+/// after `TOKENS`.
+const LENDING: &str = "
+    group Pair {
+        left: Token
+        right: Token
+    }
+
+    impl Pair {
+        static fn new() -> Self {
+            return Self { left: Token.new(), right: Token.new() }
+        }
+
+        fn first() -> Token {
+            return self.left
+        }
+    }
+
+    fn same(_ token: Token) -> Token {
+        return token
+    }
+
+    fn pick(_ a: Token, _ b: Token, first: Bool) -> Token {
+        if first {
+            return a
+        } else {
+            let other = b
+            return same(other)
+        }
+    }
+
+    fn orNew(_ token: Token, new: Bool) -> Token {
+        if new {
+            return Token.new()
+        }
+        return token
+    }
+
+    fn look(at token: Token) {}
+";
+
+/// The messages of the errors from checking `src` as the body of a function
+/// with a parameter `borrowed: Token` and another `ready: Bool`, which
+/// returns a `Token`, after `TOKENS` and `LENDING`.
+fn messages_lending(src: &str) -> Vec<String> {
+    messages_top(&format!(
+        "{TOKENS}{LENDING}\nfn body(borrowed: Token, ready: Bool) -> Token {{\n{src}\n}}"
+    ))
+}
+
+#[test]
+fn returning_what_is_borrowed_needs_no_annotations() {
+    // The value can still be used by the name it had before.
+    let src = "
+        fn main() -> Int {
+            let l1 = List<Int>.new()
+            let l2 = foo(l: l1)
+            let count = l1.count + l2.count
+            return 0
+        }
+
+        fn foo(l: List<Int>) -> List<Int> {
+            return l
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    let src = "
+        let a = Token.new()
+        let b = same(a)
+        let c = pick(a, b, first: ready)
+        look(at: a)
+        look(at: c)
+        // It's always `a`, so taking it takes `a`.
+        take(b)
+        return borrowed
+        ";
+    assert_eq!(messages_lending(src), [""; 0]);
+    // Until what it's part of is gone.
+    let src = "
+        let a = Token.new()
+        let b = same(a)
+        take(a)
+        look(at: b)
+        let c = Token.new()
+        take(same(c))
+        look(at: c)
+        let pair = Pair.new()
+        take(pair.first())
+        look(at: pair.right)
+        look(at: pair.left)
+        return borrowed
+        ";
+    assert_eq!(
+        messages_lending(src),
+        [
+            "cannot use `b` because it's part of `a`, which was consumed by `take`",
+            "cannot use `c` because it was consumed by `take`",
+            "cannot use `pair.left` because `pair.first()`, which is the same value, was \
+             consumed by `take`",
+        ]
+    );
+}
+
+#[test]
+fn what_is_returned_can_be_part_of_different_parameters_on_each_path() {
+    // Ending either ends it, on whichever paths that happens.
+    let src = "
+        let a = Token.new()
+        var b = Token.new()
+        let first = pick(a, b, first: ready)
+        b = Token.new()
+        look(at: first)
+        let second = pick(a, b, first: ready)
+        look(at: second)
+        if ready {
+            take(a)
+        }
+        look(at: second)
+        var c = Token.new()
+        let third = pick(b, c, first: ready)
+        loop {
+            look(at: third)
+            c = Token.new()
+        }
+        ";
+    assert_eq!(
+        messages_lending(src),
+        [
+            "cannot use `first` because it's part of `b`, which was given a new value",
+            "cannot use `second` because it's part of `a`, which might have been consumed by \
+             `take`",
+            "cannot use `third` because it's part of `c`, which was given a new value in an \
+             earlier run of the loop",
+        ]
+    );
+    // It can't be taken out of one without knowing which.
+    let src = "
+        let a = Token.new()
+        let b = Token.new()
+        let picked = pick(a, b, first: ready)
+        take(picked)
+        let pair = Pair.new()
+        take(pick(pair.left, pair.right, first: ready))
+        take(orNew(a, new: ready))
+        take(pick(a, a, first: ready))
+        return borrowed
+        ";
+    assert_eq!(
+        messages_lending(src),
+        [
+            "cannot consume `picked` because it could be part of `a` or `b`, so which of them \
+             would still need dropping isn't known",
+            "cannot consume `pick(...)` because `pick` doesn't say where in `pair` it is, so \
+             what's left of `pair` couldn't be dropped",
+            "cannot consume `orNew(...)` because it might be part of `a` rather than a value of \
+             its own",
+        ]
+    );
+    // A call that borrows it borrows both.
+    let src = "
+        fn both(_ a: Token, _ b: consuming Token) {}
+
+        fn body(ready: Bool) {
+            let a = Token.new()
+            let b = Token.new()
+            both(pick(a, b, first: ready), b)
+        }
+        ";
+    assert_eq!(
+        messages_top(&format!("{TOKENS}{LENDING}{src}")),
+        ["cannot consume `b` because the call it's in also borrows it"]
+    );
+}
+
+#[test]
+fn functions_cannot_return_part_of_what_they_drop() {
+    let returning = |value: &str| {
+        messages_lending(&format!(
+            "let own = Token.new()\nlet found = {value}\nreturn found"
+        ))
+    };
+    for value in [
+        "borrowed",
+        "same(borrowed)",
+        "same(own)",
+        "orNew(borrowed, new: ready)",
+        "pick(borrowed, same(borrowed), first: ready)",
+    ] {
+        assert_eq!(returning(value), [""; 0], "{value}");
+    }
+    assert_eq!(
+        returning("pick(borrowed, own, first: ready)"),
+        [
+            "cannot return `found` because it might be part of `own`, which is dropped when the \
+             function returns"
+        ]
+    );
+    // Only one of these would be returned, so the other would be dropped.
+    assert_eq!(
+        returning("pick(orNew(borrowed, new: ready), orNew(borrowed, new: ready), first: ready)"),
+        [
+            "cannot return `found` because it might be a value of its own, which is dropped when \
+             the function returns"
+        ]
+    );
+    // What a trait's function returns is only borrowed if the trait says so.
+    let src = "
+        trait Find {
+            fn find(_ token: Token) -> Token
+        }
+
+        impl Int with Find {
+            fn find(_ token: Token) -> Token {
+                return token
+            }
+        }
+        ";
+    assert_eq!(
+        messages_top(&format!("{TOKENS}{src}")),
+        [
+            "cannot return `token` because it's borrowed, and the trait this function implements \
+             doesn't say that what it returns is"
+        ]
+    );
+}
+
+#[test]
+fn parts_of_several_locals_are_kept_only_while_all_of_them_are() {
+    let src = |body: &str| {
+        format!(
+            "
+            fn lists() -> List<List<Int>> {{
+                return List<List<Int>>.new().append(List<Int>.new())
+            }}
+
+            fn pick(
+                _ a: List<List<Int>>,
+                _ b: List<List<Int>>,
+                first: Bool,
+            ) -> List<List<Int>> {{
+                if first {{
+                    return a
+                }}
+                return b
+            }}
+
+            fn body(ready: Bool) {{
+                var a = lists()
+                var b = lists()
+                let part = pick(a, b, first: ready)
+                {body}
+            }}
+            "
+        )
+    };
+    let body = "
+        a = a.append(List<Int>.new())
+        let c = b
+        let first = part.first()
+        ";
+    assert_eq!(messages_top(&src(body)), [""; 0]);
+    let body = "
+        b = a
+        let first = part.first()
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        ["cannot use `part` because it's part of `a`, which was consumed by assigning to `b`"]
+    );
+    // Paths can move what it's part of to different locals.
+    let body = "
+        let inner = a.first().unwrap()
+        var c = lists()
+        if ready {
+            b = a
+        } else {
+            c = a
+        }
+        let first = inner.first()
+        c = lists()
+        let again = inner.first()
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        ["cannot use `inner` because it's part of `c`, which was given a new value"]
+    );
+}
+
+#[test]
+fn parts_moved_by_one_run_of_a_loop_are_moved_in_the_next() {
+    // `inner` is part of `other` once the loop's block has run, so the next
+    // run would drop it before using it.
+    let src = "
+        var other = List<List<Int>>.new()
+        var lists = List<List<Int>>.new().append(List<Int>.new())
+        let inner = lists.first().unwrap()
+        loop {
+            other = List<List<Int>>.new()
+            let first = inner.first()
+            other = lists.append(List<Int>.new())
+            lists = List<List<Int>>.new()
+        }
+        ";
+    assert_eq!(
+        messages(src),
+        [
+            "cannot use `inner` because it's part of `lists`, which was consumed by \
+             `List<List<Int>>.append` in an earlier run of the loop"
         ]
     );
 }

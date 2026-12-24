@@ -429,6 +429,14 @@ pub enum CheckError {
         whole: String,
         by: String,
     },
+    /// A value shown as `name`, which might be part of any of `wholes`, or a
+    /// value of its own if `own`, was consumed, so which of them would still
+    /// need dropping isn't known.
+    ConsumedEither {
+        name: String,
+        wholes: Vec<String>,
+        own: bool,
+    },
     /// Part of a value of `ty`, which implements `Drop` itself, was
     /// consumed outside the file declaring `ty`, which would stop the value
     /// being dropped as `ty` says.
@@ -437,6 +445,14 @@ pub enum CheckError {
     /// that's borrowed from something other than `self`, which its callers
     /// would keep borrowing after it could have stopped existing.
     ReturnedBorrowed(String),
+    /// A function returned a value shown as `name`, which might be part of
+    /// what it borrows from its callers, but might also be part of the local
+    /// `whole`, or a value of its own if that's `None`, which is dropped when
+    /// it returns.
+    ReturnedPart { name: String, whole: Option<String> },
+    /// A function implementing a trait's, which doesn't return `borrowing`,
+    /// returned a value shown as `name`, which it borrows from its callers.
+    ReturnedInTraitFn(String),
     /// A function whose parameters, which are `input`, aren't all `Copy` was
     /// used as a value, whose `Fn` would borrow its arguments, which the
     /// function could consume.
@@ -1145,6 +1161,22 @@ impl fmt::Display for CheckError {
                 "cannot consume `{name}` because {by} doesn't say where in `{whole}` it is, \
                  so what's left of `{whole}` couldn't be dropped"
             ),
+            Self::ConsumedEither { name, wholes, own } => {
+                let wholes = quoted_list(wholes, "or");
+                if *own {
+                    write!(
+                        f,
+                        "cannot consume `{name}` because it might be part of {wholes} rather than \
+                         a value of its own"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "cannot consume `{name}` because it could be part of {wholes}, so which \
+                         of them would still need dropping isn't known"
+                    )
+                }
+            }
             Self::TakenApart { name, ty } => write!(
                 f,
                 "cannot consume `{name}` because it's part of a `{ty}`, which implements \
@@ -1154,6 +1186,22 @@ impl fmt::Display for CheckError {
                 f,
                 "a method that returns `borrowing` can only return part of `self`, which its \
                  callers borrow it from, but `{name}` is borrowed from somewhere else"
+            ),
+            Self::ReturnedPart { name, whole } => {
+                let what = match whole {
+                    Some(whole) => format!("part of `{whole}`"),
+                    None => "a value of its own".to_string(),
+                };
+                write!(
+                    f,
+                    "cannot return `{name}` because it might be {what}, which is dropped when the \
+                     function returns"
+                )
+            }
+            Self::ReturnedInTraitFn(name) => write!(
+                f,
+                "cannot return `{name}` because it's borrowed, and the trait this function \
+                 implements doesn't say that what it returns is"
             ),
             Self::NotCopyFnInput(input) => write!(
                 f,

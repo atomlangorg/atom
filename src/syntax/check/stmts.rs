@@ -126,8 +126,9 @@ impl<'a> Checker<'a> {
     /// Checks a `let` or `var` declaration's value, which consumes it,
     /// returning the type it's declared with, along with what the value
     /// compiles to. A `let` in a function only borrows a value that's part
-    /// of a local, such as a field, rather than consuming it, so that local
-    /// is returned too, to make it part of that once it's declared. So is
+    /// of a local, such as a field, or that's borrowed itself, such as a
+    /// parameter, rather than consuming it, so that local is returned too, to
+    /// make it part of that once it's declared. So is
     /// what a value that keeps what it consumed keeps, such as a local it
     /// moves, which it holds once it's declared.
     pub(super) fn decl_type(
@@ -147,7 +148,10 @@ impl<'a> Checker<'a> {
         };
         // A `var` can be changed, so it needs a value of its own.
         let part_of = match mutability {
-            Mutability::Let if self.cx.current_fn.is_some() && !is_whole(value) => {
+            Mutability::Let
+                if self.cx.current_fn.is_some()
+                    && (!is_whole(value) || self.is_borrowed(value)) =>
+            {
                 self.place(value)
             }
             _ => None,
@@ -474,15 +478,19 @@ impl<'a> Checker<'a> {
                 );
                 // Only the top level can have a `primitive fn`, so it has a
                 // body.
-                let body = function.body.as_deref().unwrap_or_default();
-                self.fn_body(
+                let pending = Pending::Fn {
                     index,
-                    &function.name,
-                    function.span,
-                    body,
-                    FnKind::Function,
-                    (None, None),
-                );
+                    name: &function.name,
+                    span: function.span,
+                    body: function.body.as_deref().unwrap_or_default(),
+                    kind: FnKind::Function,
+                    aliases: None,
+                    constraints: None,
+                };
+                let pending = [(self.cx.file, pending)];
+                self.infer_lends(&pending);
+                let [(_, pending)] = pending;
+                self.pending_fn(&pending);
                 (vec![], false)
             }
             StmtKind::Group { name, params, .. } | StmtKind::Choice { name, params, .. }
@@ -521,6 +529,7 @@ impl<'a> Checker<'a> {
                     name,
                     returns,
                     returns_borrowed,
+                    returns_either,
                     ..
                 } = self
                     .cx
@@ -533,12 +542,17 @@ impl<'a> Checker<'a> {
                     }
                     let found = self.expr_as(value, returns.as_ref());
                     self.function().returning = None;
-                    if returns_borrowed {
-                        self.return_borrowed(value, found.ty.as_ref());
-                    } else {
-                        self.consume_expr(value, found.ty.as_ref(), "`return`");
-                    }
-                    found
+                    let owned = self.return_value(value, found.ty.as_ref());
+                    // Its callers can only tell whether it's theirs if it
+                    // says.
+                    let expr = match &returns_either {
+                        Some(tuple) => ir::Expr::Construct {
+                            group: tuple.id,
+                            fields: vec![found.expr, owned],
+                        },
+                        None => found.expr,
+                    };
+                    Typed { expr, ..found }
                 });
 
                 // A bare `return` returns `Unit`.
@@ -573,7 +587,8 @@ impl<'a> Checker<'a> {
                 if dropped.is_empty() {
                     return (vec![ir::Stmt::Return(lowered)], true);
                 }
-                let returns = self.function().returns.clone();
+                let function = self.function();
+                let returns = function.returns_either.clone().or(function.returns.clone());
                 let returned = self.push_local(returns);
                 let mut stmts = vec![ir::Stmt::Assign {
                     local: returned,
@@ -588,7 +603,7 @@ impl<'a> Checker<'a> {
                 // it's a new value that isn't `Copy`.
                 let (found, never) = self.evaluating(|checker| checker.expr(expr));
                 let unused = found.ty.as_ref().filter(|ty| {
-                    !self.is_copy(ty) && self.cx.current_fn.is_some() && self.root(expr).is_none()
+                    !self.is_copy(ty) && self.cx.current_fn.is_some() && self.place(expr).is_none()
                 });
                 let lowered = match unused {
                     Some(ty) => ir::Expr::Drop {
