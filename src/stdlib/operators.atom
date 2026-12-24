@@ -43,6 +43,19 @@ trait Not {
     fn not() -> Output
 }
 
+// Types that `!!` can be used on after a value, which calls `assumeOk`, as in
+// `a!!`, where the result is an `Ok`. They're types whose values might not
+// have what's expected, such as `Option`, where `assumeOk` is for when they
+// must have. It's part of the value, like a field: using it borrows the
+// value, as in `a!!.count` or `let ok = a!!`.
+trait Assume {
+    alias Ok
+
+    // The expected value. Stops the program, such as with `exit`, if it
+    // doesn't have it.
+    fn assumeOk() -> borrowing Ok
+}
+
 // Types that `==` and `!=` can be used on, which call `isEqual` and
 // `isNotEqual`, as in `a == b`, where `b` is an `Rhs`. `isNotEqual` is the
 // opposite of `isEqual` unless it's implemented too.

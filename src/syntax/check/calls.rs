@@ -454,12 +454,7 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<&Type>,
     ) -> Typed {
-        // It's only part of what it's given if it's found to call a function
-        // that lends that this time, which `place` reads straight after, and
-        // likewise only keeps what it consumes if it's found to call one that
-        // returns `keeping`, which `kept` reads.
-        self.projections.remove(&(self.cx.file, span));
-        self.kept_calls.remove(&(self.cx.file, span));
+        self.forget_call(span);
         // A generic type's name can leave out its arguments when they can be
         // worked out from the call.
         if let Some((name, template, call)) = self.generic_call(receiver, method)
@@ -467,10 +462,6 @@ impl<'a> Checker<'a> {
         {
             return typed;
         }
-        // A `consuming fn` consumes its receiver once its arguments have been
-        // evaluated, so they can still use it.
-        let mut consumed = None;
-        let mut keeps = None;
         let (callee, name) = match self.receiver(receiver, method, expected) {
             // Every type has `Drop`'s `drop`, which only some implement
             // themselves.
@@ -513,26 +504,8 @@ impl<'a> Checker<'a> {
                     let Some(function) = self.overload(&ty, method, false, overloaded) else {
                         return Typed::UNKNOWN;
                     };
-                    // Choosing it only tries its arguments, which consumes
-                    // nothing, so this is found as if it were straight after
-                    // the receiver was evaluated.
-                    let signature = &self.functions[function.index];
-                    if signature.consuming {
-                        keeps = signature.keeps.clone();
-                        consumed = self.moved(receiver, Some(&ty));
-                    } else {
-                        self.lend(receiver, Some(&ty));
-                    }
-                    let lowered = match self.functions[function.index].consuming {
-                        true => lowered,
-                        false => self.stash(receiver, Some(&ty), lowered),
-                    };
-                    let callee = Callee::Method {
-                        function,
-                        receiver: lowered,
-                        place: self.lent_place(receiver, Some(&ty)),
-                    };
-                    (callee, format!("{ty}.{method}"))
+                    let name = format!("{ty}.{method}");
+                    return self.call_method((receiver, ty, lowered), function, name, args, span);
                 }
                 None => {
                     let error = self.no_member(ty, method);
@@ -576,14 +549,59 @@ impl<'a> Checker<'a> {
                 return Typed::UNKNOWN;
             }
         };
+        self.call_callee(callee, name, args, span)
+    }
+    /// Forgets what the method call at `span` was found to give when it was
+    /// last checked. It's only part of what it's given if it's found to call a
+    /// function that lends that this time, which `place` reads straight
+    /// after, and likewise only keeps what it consumes if it's found to call
+    /// one that keeps it, which `kept` reads.
+    pub(super) fn forget_call(&mut self, span: Span) {
+        self.projections.remove(&(self.cx.file, span));
+        self.kept_calls.remove(&(self.cx.file, span));
+    }
+    /// Checks a call at `span` to `function`, a method called `name`, with
+    /// `args`, on `receiver`, which has just been checked, along with its
+    /// type and what it compiles to.
+    pub(super) fn call_method(
+        &mut self,
+        (receiver, ty, lowered): (&Expr, Type, ir::Expr),
+        function: FnRef,
+        name: String,
+        args: &[Arg],
+        span: Span,
+    ) -> Typed {
+        // Choosing it only tries its arguments, which consumes nothing, so
+        // this is found as if it were straight after the receiver was
+        // evaluated. A `consuming fn` consumes its receiver once its
+        // arguments have been evaluated, so they can still use it.
+        let index = function.index;
+        let Signature {
+            consuming, keeps, ..
+        } = self.functions[index].clone();
+        let mut consumed = None;
+        let lowered = if consuming {
+            consumed = self.moved(receiver, Some(&ty));
+            lowered
+        } else {
+            self.lend(receiver, Some(&ty));
+            self.stash(receiver, Some(&ty), lowered)
+        };
+        let callee = Callee::Method {
+            function,
+            receiver: lowered,
+            place: self.lent_place(receiver, Some(&ty)),
+        };
         let shown = format!("`{name}`");
         let called = self.call_callee(callee, name, args, span);
+        if !consuming {
+            self.keep_lent(receiver, index, span);
+            return called;
+        }
         // Consuming a local ends its parts, unless what it returns keeps
         // them, as does calling it on what keeps them.
-        let kept = match consumed {
-            Some(moved) => Some(Kept::new(self.consume(moved, &shown), shown)),
-            None => self.kept(receiver),
-        };
+        let moved = consumed.map(|moved| Kept::new(self.consume(moved, &shown), shown));
+        let kept = self.kept(receiver).or(moved);
         if let Some((keeps, kept)) = keeps.zip(kept) {
             let kept = kept.called(keeps, called.ty.clone());
             self.kept_calls.insert((self.cx.file, span), kept);

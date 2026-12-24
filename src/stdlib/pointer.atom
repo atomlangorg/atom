@@ -51,7 +51,7 @@ impl Pointer {
     // negative. Going past either end of memory stops the program, like
     // `RawPointer.offset`.
     fn offset(by count: IntS) -> Self {
-        let stride = IntS.new(MemoryLayout<Self.Value>.stride()).unwrap()
+        let stride = IntS.new(MemoryLayout<Self.Value>.stride())!!
         return Self {
             raw: self.raw.offset(by: stride * count),
         }

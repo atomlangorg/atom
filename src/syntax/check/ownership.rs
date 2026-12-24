@@ -147,7 +147,9 @@
 //! the tuple it is, if every `return` that could give that option gives `self`
 //! there that way, as `remove` does with `same`, so matching that option, with
 //! `match`, `if` or `require`, holds what `self` held, while other options end
-//! it. A trait's `keeping` still has to be written in its `impl`s. A part
+//! it. So does what a method that borrows `self` gives, if that's all of where
+//! it was kept, as `assumeOk` gives `changed` from what `insert` does, as in
+//! `lists = lists.insert(list, at: 0)!!`. A trait's `keeping` still has to be written in its `impl`s. A part
 //! that's part of different locals on paths that meet might be part of either
 //! after that. Where a call that keeps them puts them isn't known, so they
 //! can't be consumed then.
@@ -169,7 +171,7 @@
 //! without consuming `list`, and consuming it takes it out of that, or can't
 //! if that's borrowed. That needs where it is in `self` to be known, which it
 //! is if every `return` in the method gives what's at the same place in
-//! `self`, as `Option.unwrap` does with its value. Otherwise, as with
+//! `self`, as `Option.assumeOk` does with its value. Otherwise, as with
 //! `List.first`, which reads it through a pointer, it can't be consumed, and a
 //! `consuming fn` such as `remove` has to take it out. Called on a new value,
 //! such as the result of another call, it's part of that new value. So it's
@@ -1262,6 +1264,7 @@ fn shown(expr: &Expr) -> String {
             method,
             args: given,
         } => format!("{}.{method}{}", shown(receiver), args(given)),
+        ExprKind::Assume(value) => format!("{}{}", shown(value), ast::ASSUME_SYMBOL),
         ExprKind::Call {
             callee,
             args: given,
@@ -1449,6 +1452,7 @@ impl<'a> Checker<'a> {
                 return Some(place.then(&path));
             }
             ExprKind::MethodCall { .. }
+            | ExprKind::Assume(_)
             | ExprKind::Call { .. }
             | ExprKind::Tuple(_)
             | ExprKind::Construct(_) => {
@@ -1847,10 +1851,10 @@ impl<'a> Checker<'a> {
     /// found can let others be found. Then, for a `consuming fn` that says it
     /// returns `keeping` a choice, works out where in its options' values,
     /// where its body says, as in `insert`, whose `same` holds `self` as its
-    /// `list`.
-    pub(super) fn infer_keeping(&mut self) {
-        let methods: Vec<_> = self
-            .pending
+    /// `list`. The functions are those in `pending`, whose bodies haven't been
+    /// checked yet, though what they lend must be known.
+    pub(super) fn infer_keeping(&mut self, pending: &[(usize, Pending<'a>)]) {
+        let methods: Vec<_> = pending
             .iter()
             .filter_map(|(_, pending)| match pending {
                 Pending::Fn {
@@ -2046,9 +2050,12 @@ impl<'a> Checker<'a> {
             ExprKind::MethodCall {
                 receiver, method, ..
             } => {
-                let ty = self.keeps_self(receiver, owner)?;
-                self.kept_return(&ty, method, None)
+                if let Some(ty) = self.keeps_self(receiver, owner) {
+                    return self.kept_return(&ty, method, None);
+                }
+                self.lent_return(receiver, method, owner)
             }
+            ExprKind::Assume(value) => self.lent_return(value, ast::ASSUME_FUNCTION.1, owner),
             ExprKind::Field { receiver, field } => {
                 let ExprKind::MethodCall {
                     receiver, method, ..
@@ -2086,9 +2093,117 @@ impl<'a> Checker<'a> {
         }
         kept
     }
+    /// What calling `method`, which borrows what it's called on, on `value`
+    /// gives, if `value` is a call that keeps all of `self`, whose type is
+    /// `owner`, and `method` gives what's where that keeps it, as in
+    /// `self.insert(element, at: 0).assumeOk()`.
+    fn lent_return(&mut self, value: &Expr, method: &str, owner: &Type) -> Option<Type> {
+        let (receiver, called) = match &value.kind {
+            ExprKind::Paren(value) => return self.lent_return(value, method, owner),
+            ExprKind::MethodCall {
+                receiver, method, ..
+            } => (receiver, method),
+            _ => return None,
+        };
+        let ty = self.keeps_self(receiver, owner)?;
+        let keeps = self.called_keeps(&ty, called)?;
+        let [called] = &self.declared_methods(&ty, called, false)[..] else {
+            return None;
+        };
+        let kept = self.signature_of(called, Span::default()).returns?;
+        let [method] = &self.declared_methods(&kept, method, false)[..] else {
+            return None;
+        };
+        let steps = self.lent_steps(method.index)?;
+        if !self.holds_at(&keeps, Some(&kept), &steps) {
+            return None;
+        }
+        self.signature_of(method, Span::default()).returns
+    }
+    /// Where in `self` what the method at `index` in `functions` gives is, if
+    /// it borrows `self`, and always gives what's at the same place in it.
+    fn lent_steps(&self, index: usize) -> Option<Vec<Step>> {
+        let lends = self.lends_of(index);
+        if lends.is_tagged() {
+            return None;
+        }
+        let shape: Vec<_> = lends.shapes.into_iter().next()?.into_iter().collect();
+        match &shape[..] {
+            [(at, Origin::Param(SELF, Some(steps)))] if at.is_empty() => Some(steps.clone()),
+            _ => None,
+        }
+    }
+    /// Whether what's at `steps` in a value of type `ty` that keeps
+    /// everything as `keeps` says holds it, when it's there, like `holder`.
+    fn holds_at(&self, keeps: &Keeps, ty: Option<&Type>, steps: &[Step]) -> bool {
+        let Some((step, inside)) = steps.split_first() else {
+            return self.holds_all(keeps, ty);
+        };
+        match (step, keeps) {
+            // A choice is only the value of its option.
+            (Step::Option(_), Keeps::Whole) => self.holds_at(&Keeps::Whole, None, inside),
+            (Step::Option(index), Keeps::Options(options)) => {
+                let value = ty
+                    .and_then(|ty| self.options(ty.id)?.get(*index))
+                    .and_then(|option| option.ty.as_ref());
+                let place = options.iter().find(|(kept, _)| kept == index);
+                place.is_some_and(|(_, place)| self.holds_at(place, value, inside))
+            }
+            (Step::Field(index), Keeps::Element(kept)) if index == kept => {
+                self.holds_at(&Keeps::Whole, None, inside)
+            }
+            _ => false,
+        }
+    }
+    /// Records what the call at `span`, which has just been checked, keeps,
+    /// if it called the method at `index` in `functions`, which borrows
+    /// `receiver`, and that gave what's where `receiver` keeps what it
+    /// consumed. If `receiver` was stashed, the local it's in holds that,
+    /// until this is taken out of it.
+    pub(super) fn keep_lent(&mut self, receiver: &Expr, index: usize, span: Span) {
+        let Some(mut kept) = self.kept_call(receiver) else {
+            return;
+        };
+        let Some(steps) = self.lent_steps(index) else {
+            return;
+        };
+        if self.cx.current_fn.is_none() || !self.holds_at(&kept.keeps, kept.ty.as_ref(), &steps) {
+            return;
+        }
+        if let Some(&local) = self.function().stashed.get(&receiver.span) {
+            self.keep_parts(kept.clone(), local, &shown(receiver));
+            for (_, of) in &mut kept.parts {
+                *of = local;
+            }
+        }
+        let kept = kept.called(Keeps::Whole, None);
+        self.kept_calls.insert((self.cx.file, span), kept);
+    }
+    /// Whether `expr`, which has just been checked, keeps all of what a call
+    /// consumed, as `kept` says, and can be taken out of the new value it's
+    /// part of, as in `list.insert(1, at: 0)!!`.
+    pub(super) fn takes_kept(&mut self, expr: &Expr) -> bool {
+        if self.kept(expr).is_none() {
+            return false;
+        }
+        let Some(place) = self.place(expr) else {
+            return false;
+        };
+        let [owner] = &self.owners(&place)[..] else {
+            return false;
+        };
+        let function = self.function();
+        let ty = function.locals[owner.of].clone();
+        let is_new = function.stashed.values().any(|local| *local == owner.of);
+        let (Some(ty), Some(steps)) = (ty, owner.path.steps()) else {
+            return false;
+        };
+        is_new && owner.at.is_empty() && self.drops_itself(ty, steps).is_none()
+    }
     /// What `expr`, which has just been checked, keeps all of, if it's a
     /// call to a `consuming fn` that returns `keeping` whatever it returns,
-    /// or an element of a tuple one returns that's `keeping`.
+    /// or an element of a tuple one returns that's `keeping`, or a call that
+    /// gives where one keeps it, as `keep_lent` says.
     pub(super) fn kept(&self, expr: &Expr) -> Option<Kept> {
         match &expr.kind {
             ExprKind::Paren(value) => self.kept(value),
@@ -2166,11 +2281,14 @@ impl<'a> Checker<'a> {
         }
     }
     /// What `expr`, which has just been checked, keeps, if it's a call to a
-    /// `consuming fn` that returns `keeping`.
+    /// `consuming fn` that returns `keeping`, or to a method that gives where
+    /// one keeps it, as `keep_lent` says.
     pub(super) fn kept_call(&self, expr: &Expr) -> Option<Kept> {
         match &expr.kind {
             ExprKind::Paren(value) => self.kept_call(value),
-            ExprKind::MethodCall { .. } => self.kept_calls.get(&(self.cx.file, expr.span)).cloned(),
+            ExprKind::MethodCall { .. } | ExprKind::Assume(_) => {
+                self.kept_calls.get(&(self.cx.file, expr.span)).cloned()
+            }
             _ => None,
         }
     }
@@ -2202,7 +2320,10 @@ impl<'a> Checker<'a> {
             return self.kept(expr);
         };
         let parts = self.consume(moved, by);
-        is_whole(expr).then(|| Kept::new(parts, by.to_string()))
+        match is_whole(expr) {
+            true => Some(Kept::new(parts, by.to_string())),
+            false => self.kept(expr),
+        }
     }
     /// Records that the call whose operands are being checked borrows
     /// `expr`, of type `ty`, if it isn't `Copy` and is part of a local, so

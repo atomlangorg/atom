@@ -181,6 +181,10 @@ pub enum Token<'src> {
     Percent,
     #[token("!")]
     Bang,
+    /// After a value, the assume operator, as in `option!!`, or before one,
+    /// two `!`s.
+    #[token("!!")]
+    BangBang,
     /// Before a trait in an `impl`, as in `impl List with ~Copy {}`, opts
     /// the type out of it.
     #[token("~")]
@@ -340,6 +344,7 @@ impl fmt::Display for Token<'_> {
             Self::Slash => write!(f, "/"),
             Self::Percent => write!(f, "%"),
             Self::Bang => write!(f, "!"),
+            Self::BangBang => write!(f, "!!"),
             Self::Tilde => write!(f, "~"),
             Self::Amp => write!(f, "&"),
             Self::Pipe => write!(f, "|"),
@@ -445,15 +450,29 @@ mod tests {
     #[test]
     fn comparisons_take_the_longest_match() {
         assert_eq!(
-            lex("= === !!= ! ="),
+            lex("= === != ! ="),
             vec![
                 Token::Eq,
                 Token::EqEq,
                 Token::Eq,
-                Token::Bang,
                 Token::BangEq,
                 Token::Bang,
                 Token::Eq,
+            ]
+        );
+        assert_eq!(
+            lex("a!!==b!!!=c!!!d"),
+            vec![
+                Token::Ident("a"),
+                Token::BangBang,
+                Token::EqEq,
+                Token::Ident("b"),
+                Token::BangBang,
+                Token::BangEq,
+                Token::Ident("c"),
+                Token::BangBang,
+                Token::Bang,
+                Token::Ident("d"),
             ]
         );
         assert_eq!(

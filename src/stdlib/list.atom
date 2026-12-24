@@ -30,7 +30,7 @@
 // Its elements can be of a type that isn't `Copy` either, such as in
 // `List<List<Int>>`. `element`, `first` and `last` give an element as part
 // of the list, like a field: using it borrows the list, as in
-// `lists.first().unwrap().count` or `let inner = lists.first().unwrap()`,
+// `lists.first()!!.count` or `let inner = lists.first()!!`,
 // so the list can still be used afterwards. It's read from the list's
 // memory, so where it is in the list isn't known, and the rest of the list
 // couldn't be dropped without it. So it can't be consumed, unless it's
@@ -38,16 +38,15 @@
 // instead, giving back the rest of the list. A list of elements that aren't
 // `Copy` has no `clone`. `append` and `insert` keep the elements the list
 // already had, so they're part of the list they give instead, as in `lists =
-// lists.append(list)`, while `inner` from `lists.first().unwrap()` can still
+// lists.append(list)`, while `inner` from `lists.first()!!` can still
 // be used. So do `remove` and `replace` when they give the same list.
 //
 // Elements are numbered from 0, so an element's index is from 0 to one less
 // than `count`. Functions given an index past that give `none`, or `same`
 // along with the list, without changing anything, rather than stopping the
-// program. Where an index can't be past it, `assumeInserted`,
-// `assumeReplaced` and `assumeRemoved` give the changed list instead, so
-// changes can be chained, as in
-// `list.insert(1, at: 0).assumeInserted().remove(at: 2).assumeRemoved()`.
+// program. Where an index can't be past it, `!!` gives the changed list from
+// what they give instead, so changes can be chained, as in
+// `list.insert(1, at: 0)!!.remove(at: 2)!!`.
 group List<Element> {
     // Where its elements are.
     elements: MutablePointer<Element>
@@ -78,7 +77,7 @@ impl List {
         if index >= self.count {
             return .none.new()
         }
-        return .some.new(self.elements.offset(by: IntS.new(index).unwrap()).read())
+        return .some.new(self.elements.offset(by: IntS.new(index)!!).read())
     }
 
     // The first element, or `none` if it's empty, which is part of the list.
@@ -106,7 +105,7 @@ impl List {
         if index >= self.count {
             return .same.new((list: self, replacing: element))
         }
-        let slot = self.elements.offset(by: IntS.new(index).unwrap())
+        let slot = self.elements.offset(by: IntS.new(index)!!)
         let replaced = slot.read()
         slot.write(element)
         return .changed.new((list: self, replaced: replaced))
@@ -116,7 +115,7 @@ impl List {
     // other elements as they were, like `insert`.
     consuming fn append(_ element: consuming Self.Element) -> Self {
         // `count` is never past the end, so it's always `changed`.
-        return self.insert(element, at: self.count).assumeInserted()
+        return self.insert(element, at: self.count)!!
     }
 
     // Adds `element` at `index`, moving the elements from there on along by
@@ -148,7 +147,7 @@ impl List {
             }
             elements = elements.reallocate(count: capacity)
         }
-        let slot = elements.offset(by: IntS.new(index).unwrap())
+        let slot = elements.offset(by: IntS.new(index)!!)
         slot.copy(count: count - index, to: slot.offset(by: 1))
         slot.write(element)
         let list = Self {
@@ -168,7 +167,7 @@ impl List {
         if index >= self.count {
             return .same.new(self)
         }
-        let slot = self.elements.offset(by: IntS.new(index).unwrap())
+        let slot = self.elements.offset(by: IntS.new(index)!!)
         let removed = slot.read()
         slot.offset(by: 1).copy(count: self.count - index - 1, to: slot)
         let count = self.count - 1
@@ -200,7 +199,7 @@ impl List {
             }
             // Nothing reads the element from the list again, so the copy
             // read is the only one left to drop.
-            self.elements.offset(by: IntS.new(index).unwrap()).read().drop()
+            self.elements.offset(by: IntS.new(index)!!).read().drop()
             index = index + 1
         }
         let capacity = self.capacity
@@ -245,12 +244,12 @@ choice ListAfterInsert<Element> {
     changed: List<Element>
 }
 
-impl ListAfterInsert {
+impl ListAfterInsert with Assume {
     // The list with the element added, for when the index can't have been
-    // past its end, as in `list.insert(1, at: 0).assumeInserted()`. Stops
-    // the program with `exit` if it's `same`. It keeps what the list kept,
-    // so what was part of the list is part of it.
-    consuming fn assumeInserted() -> keeping List<Self.Element> {
+    // past its end, as in `list.insert(1, at: 0)!!`. Stops the program with
+    // `exit` if it's `same`. It keeps what the list kept, so what was part
+    // of the list is part of it.
+    fn assumeOk() -> borrowing List<Self.Element> {
         match self {
             .same.new(_) => {
                 exit()
@@ -270,12 +269,12 @@ choice ListAfterReplace<Element> {
     changed: (list: List<Element>, replaced: Element)
 }
 
-impl ListAfterReplace {
+impl ListAfterReplace with Assume {
     // The list with the element replaced, for when the index can't have
-    // been past its end, as in `list.replace(at: 0, with: 1).assumeReplaced()`.
-    // Stops the program with `exit` if it's `same`. It drops the element it
-    // replaced, which `match` can take instead.
-    consuming fn assumeReplaced() -> List<Self.Element> {
+    // been past its end, as in `list.replace(at: 0, with: 1)!!`. Stops the
+    // program with `exit` if it's `same`. The element it replaced is left to
+    // be dropped, which `match` can take instead.
+    fn assumeOk() -> borrowing List<Self.Element> {
         match self {
             .same.new(_) => {
                 exit()
@@ -295,12 +294,12 @@ choice ListAfterRemove<Element> {
     changed: (list: List<Element>, removed: Element)
 }
 
-impl ListAfterRemove {
+impl ListAfterRemove with Assume {
     // The list without the element, for when the index can't have been past
-    // its end, as in `list.remove(at: 0).assumeRemoved()`. Stops the program
-    // with `exit` if it's `same`. It drops the element, which `match` can
+    // its end, as in `list.remove(at: 0)!!`. Stops the program with `exit`
+    // if it's `same`. The element is left to be dropped, which `match` can
     // take instead.
-    consuming fn assumeRemoved() -> List<Self.Element> {
+    fn assumeOk() -> borrowing List<Self.Element> {
         match self {
             .same.new(_) => {
                 exit()

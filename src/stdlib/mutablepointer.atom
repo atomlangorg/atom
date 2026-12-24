@@ -84,7 +84,7 @@ impl MutablePointer {
     // negative, like `Pointer.offset`. It's part of this pointer, so it can't
     // be used once this is resized or freed.
     fn offset(by count: IntS) -> borrowing Self {
-        let stride = IntS.new(MemoryLayout<Self.Value>.stride()).unwrap()
+        let stride = IntS.new(MemoryLayout<Self.Value>.stride())!!
         return Self {
             raw: self.raw.offset(by: stride * count),
         }

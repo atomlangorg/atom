@@ -12342,12 +12342,12 @@ fn list_elements_are_part_of_the_list() {
     let src = "
         var lists = List<List<Int>>.new()
         lists = lists.append(List<Int>.new().append(3))
-        let value = lists.element(at: 0).unwrap().element(at: 0).unwrap()
-        let count = lists.first().unwrap().count + lists.last().unwrap().count
+        let value = lists.element(at: 0)!!.element(at: 0)!!
+        let count = lists.first()!!.count + lists.last()!!.count
         lists = lists.append(List<Int>.new().append(5))
         let numbers = List<Int>.new().append(1)
         let first = numbers.first()
-        let last = numbers.last().unwrap()
+        let last = numbers.last()!!
         let copy = numbers.clone()
         let longer = numbers.append(2)
         ";
@@ -12356,7 +12356,7 @@ fn list_elements_are_part_of_the_list() {
     // only what it holds itself can be copied out of it.
     let src = "
         let lists = List<List<Int>>.new().append(List<Int>.new())
-        let inner = lists.first().unwrap()
+        let inner = lists.first()!!
         let count = lists.count + inner.count
         require lists.remove(at: 0) => .changed.new((list: let rest, removed: _)) else {
             return
@@ -12376,9 +12376,9 @@ fn list_elements_are_part_of_the_list() {
     // takes one out instead.
     let src = "
         let lists = List<List<Int>>.new()
-        let inner = lists.first().unwrap()
+        let inner = lists.first()!!
         let longer = inner.append(1)
-        let more = lists.append(lists.last().unwrap())
+        let more = lists.append(lists.last()!!)
         ";
     assert_eq!(
         check_body(src),
@@ -12389,13 +12389,13 @@ fn list_elements_are_part_of_the_list() {
                 by: "`List<List<Int>>.first`".to_string(),
             },
             CheckError::ConsumedUnplaced {
-                name: "lists.last().unwrap()".to_string(),
+                name: "lists.last()!!".to_string(),
                 whole: "lists".to_string(),
                 by: "`List<List<Int>>.last`".to_string(),
             },
         ])
     );
-    assert_eq!(pointed_at_body(src), ["inner", "lists.last().unwrap()"]);
+    assert_eq!(pointed_at_body(src), ["inner", "lists.last()!!"]);
     assert_eq!(
         messages(src)[0],
         "cannot consume `inner` because `List<List<Int>>.first` doesn't say where in `lists` it \
@@ -12404,20 +12404,20 @@ fn list_elements_are_part_of_the_list() {
     // A borrowed list's elements are borrowed too.
     let src = "
         fn count(of lists: List<List<Int>>) -> IntU {
-            let inner = lists.first().unwrap()
+            let inner = lists.first()!!
             return inner.count
         }
 
         fn taken(from lists: List<List<Int>>) {
-            lists.first().unwrap().drop()
+            lists.first()!!.drop()
         }
 
         fn named(from lists: List<List<Int>>) {
-            var inner = lists.first().unwrap()
+            var inner = lists.first()!!
             inner.drop()
         }
         ";
-    assert_eq!(pointed_at_top(src), ["lists.first().unwrap()", "inner"]);
+    assert_eq!(pointed_at_top(src), ["lists.first()!!", "inner"]);
     assert_eq!(
         messages_top(src),
         [
@@ -12440,15 +12440,15 @@ fn list_elements_are_part_of_the_list() {
 fn unwrapping_an_option_borrows_it_until_its_value_is_consumed() {
     let src = "
         let option = Option<Token>.some.new(Token.new())
-        let id = option.unwrap().id
-        take(Option<Token>.some.new(Token.new()).unwrap())
-        take(option.unwrap())
-        let again = option.unwrap().id
+        let id = option!!.id
+        take(Option<Token>.some.new(Token.new())!!)
+        take(option!!)
+        let again = option!!.id
         ";
     assert_eq!(
         messages_tokens(src),
         [
-            "cannot use `option` because `option.unwrap()`, which is part of it, was consumed by \
+            "cannot use `option` because `option!!`, which is part of it, was consumed by \
           `take`"
         ]
     );
@@ -12624,7 +12624,7 @@ fn values_that_keep_what_they_consume_keep_its_parts() {
 
             fn body() {{
                 var lists = List<List<Int>>.new().append(List<Int>.new().append(3))
-                let inner = lists.first().unwrap()
+                let inner = lists.first()!!
                 {body}
             }}
             "
@@ -13066,7 +13066,7 @@ fn functions_cannot_return_part_of_what_they_drop() {
     let src = "
         fn pair(borrowed: Token) -> (a: Token, b: Token) {
             let own = List<Token>.new()
-            return (a: borrowed, b: own.first().unwrap())
+            return (a: borrowed, b: own.first()!!)
         }
 
         impl Pair {
@@ -13137,9 +13137,9 @@ fn values_built_around_what_is_borrowed_only_borrow_it() {
         let token = Token.new()
         let wrapped = wrap(token)
         let tuple = (first: borrowed, second: wrap(borrowed), third: Token.new())
-        look(at: tuple.second.unwrap())
+        look(at: tuple.second!!)
         look(at: tuple.third)
-        look(at: wrapped.unwrap())
+        look(at: wrapped!!)
         look(at: both(token, borrowed).b)
         look(at: Pair.of(borrowed).swapped().left)
         match Option.some.new(borrowed) {
@@ -13157,7 +13157,7 @@ fn values_built_around_what_is_borrowed_only_borrow_it() {
         let wrapped = wrap(token)
         let pair = both(token, borrowed)
         take(token)
-        look(at: wrapped.unwrap())
+        look(at: wrapped!!)
         look(at: pair.a)
         look(at: pair.b)
         ";
@@ -13172,10 +13172,10 @@ fn values_built_around_what_is_borrowed_only_borrow_it() {
     // where it is is known.
     let body = "
         let lists = List<Token>.new()
-        let first = lists.first().unwrap()
+        let first = lists.first()!!
         let tuple = (first, 1)
         var taken = tuple
-        take(wrap(Token.new()).unwrap())
+        take(wrap(Token.new())!!)
         take((first: borrowed, second: 1).first)
         ";
     assert_eq!(
@@ -13195,7 +13195,7 @@ fn values_built_around_what_is_borrowed_only_borrow_it() {
 
         fn body() {
             let lists = List<List<Token>>.new()
-            let tuple = (lists.first().unwrap(), eaten(lists))
+            let tuple = (lists.first()!!, eaten(lists))
         }
 
         fn eaten(_ lists: consuming List<List<Token>>) -> Int {
@@ -13560,7 +13560,7 @@ fn parts_of_several_locals_are_kept_only_while_all_of_them_are() {
     );
     // Paths can move what it's part of to different locals.
     let body = "
-        let inner = a.first().unwrap()
+        let inner = a.first()!!
         var c = lists()
         if ready {
             b = a
@@ -13584,7 +13584,7 @@ fn parts_moved_by_one_run_of_a_loop_are_moved_in_the_next() {
     let src = "
         var other = List<List<Int>>.new()
         var lists = List<List<Int>>.new().append(List<Int>.new())
-        let inner = lists.first().unwrap()
+        let inner = lists.first()!!
         loop {
             other = List<List<Int>>.new()
             let first = inner.first()
@@ -13705,7 +13705,7 @@ fn removing_from_a_list_only_ends_its_parts_if_it_changes() {
             "
             fn body() {{
                 let lists = List<List<Int>>.new().append(List<Int>.new().append(3))
-                let inner = lists.first().unwrap()
+                let inner = lists.first()!!
                 {body}
             }}
             "
@@ -13831,7 +13831,7 @@ fn what_holds_everything_can_be_part_of_an_option() {
             "
             fn body() {{
                 let lists = List<List<Int>>.new().append(List<Int>.new().append(3))
-                let inner = lists.first().unwrap()
+                let inner = lists.first()!!
                 match lists.insert(List<Int>.new(), at: 5) {{
                     .same.new((list: let same, inserting: let inserting)) => {{
                         {arm}
@@ -13910,7 +13910,7 @@ fn replacing_in_a_list_only_ends_its_parts_if_it_changes() {
     let src = "
         fn body() {
             let lists = List<List<Int>>.new().append(List<Int>.new().append(3))
-            let inner = lists.first().unwrap()
+            let inner = lists.first()!!
             match lists.replace(at: 5, with: List<Int>.new()) {
                 .same.new((list: let same, replacing: let replacing)) => {
                     replacing.drop()
@@ -13938,19 +13938,19 @@ fn list_changes_assumed_to_happen_only_keep_parts_if_the_change_does() {
             "
             fn body() {{
                 var lists = List<List<Int>>.new().append(List<Int>.new().append(3))
-                let inner = lists.first().unwrap()
+                let inner = lists.first()!!
                 {body}
             }}
             "
         )
     };
-    // `assumeInserted` gives the list that `insert` keeps everything in,
-    // whether it's called on what `insert` gives or on a local holding it.
+    // `!!` gives the list that `insert` keeps everything in, whether it's
+    // used on what `insert` gives or on a local holding it.
     let body = "
-        lists = lists.insert(List<Int>.new(), at: 0).assumeInserted()
+        lists = lists.insert(List<Int>.new(), at: 0)!!
         let first = inner.first()
         let inserted = lists.insert(List<Int>.new(), at: 0)
-        let longer = inserted.assumeInserted()
+        let longer = inserted!!
         let again = inner.first()
         longer.drop()
         let last = inner.first()
@@ -13958,18 +13958,41 @@ fn list_changes_assumed_to_happen_only_keep_parts_if_the_change_does() {
     assert_eq!(
         messages_top(&src(body)),
         [
-            "cannot use `inner` because it's part of `longer`, which was consumed by \
+            "cannot use `inner` because it might overlap `longer`, which was consumed by \
              `List<List<Int>>.drop`"
         ]
     );
-    // `assumeRemoved` and `assumeReplaced` give a list that gave an element
-    // away, which could have been anything that was part of it.
+    // Naming its function does the same, as does a function that returns
+    // what it gives, and what it gives can be bound or passed on.
+    let body = "
+        lists = lists.insert(List<Int>.new(), at: 0).assumeOk().prepend(List<Int>.new())
+        let first = inner.first()
+        let longer = (lists.insert(List<Int>.new(), at: 0))!!
+        let again = inner.first()
+        let longest = longer.append(List<Int>.new())
+        let last = inner.first()
+        longest.drop()
+        let gone = inner.first()
+        ";
+    let prepend = "
+        impl List {
+            consuming fn prepend(_ element: consuming Self.Element) -> Self {
+                return self.insert(element, at: 0)!!
+            }
+        }
+        ";
+    assert_eq!(
+        messages_top(&format!("{}{prepend}", src(body))),
+        [
+            "cannot use `inner` because it's part of `longest`, which was consumed by \
+             `List<List<Int>>.drop`"
+        ]
+    );
+    // What `remove` and `replace` give is a list that gave an element away,
+    // which could have been anything that was part of it.
     for (change, name) in [
-        ("remove(at: 0).assumeRemoved()", "remove"),
-        (
-            "replace(at: 0, with: List<Int>.new()).assumeReplaced()",
-            "replace",
-        ),
+        ("remove(at: 0)!!", "remove"),
+        ("replace(at: 0, with: List<Int>.new())!!", "replace"),
     ] {
         let body = format!("let changed = lists.{change}\nlet first = inner.first()");
         assert_eq!(
@@ -13980,6 +14003,46 @@ fn list_changes_assumed_to_happen_only_keep_parts_if_the_change_does() {
             )]
         );
     }
+}
+
+#[test]
+fn assuming_needs_a_type_that_implements_assume() {
+    let src = "
+        group Fake {}
+
+        impl Fake {
+            static fn new() -> Self {
+                return Self {}
+            }
+
+            fn assumeOk() -> Int {
+                return 1
+            }
+        }
+
+        fn f(option: Option<Int>) -> Int {
+            let a = 1!!
+            let b = Fake.new()!!
+            let c = Option!!
+            let d = option!!!!
+            let e: Bool = option!!
+            return option!!
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "operator `!!` expects a type that implements `Assume`, found `Int`",
+            "operator `!!` expects a type that implements `Assume`, found `Fake`",
+            "`Option` is a type, not a value",
+            "operator `!!` expects a type that implements `Assume`, found `Int`",
+            "cannot assign `Int` to `e`, which has type `Bool`",
+        ]
+    );
+    assert_eq!(
+        pointed_at_top(src),
+        ["1", "Fake.new()", "Option", "option!!", "option!!"]
+    );
 }
 
 #[test]
@@ -14112,7 +14175,7 @@ fn parts_end_when_what_holds_them_is_dropped() {
             "
             fn body() {{
                 let lists = List<List<Int>>.new().append(List<Int>.new().append(3))
-                let inner = lists.first().unwrap()
+                let inner = lists.first()!!
                 let ready = true
                 if ready {{
                     let longer = lists.append(List<Int>.new())
@@ -14134,7 +14197,7 @@ fn parts_end_when_what_holds_them_is_dropped() {
     let src = "
         fn body() {
             var lists = List<List<Int>>.new().append(List<Int>.new().append(3))
-            let inner = lists.first().unwrap()
+            let inner = lists.first()!!
             loop {
                 let first = inner.first()
                 let longer = lists.append(List<Int>.new())
@@ -14274,7 +14337,7 @@ fn what_methods_return_borrowing_can_be_taken_out_where_their_bodies_say_it_is()
             let count = wallet.tokens.count
             let other = Wallet.new()
             take(other.either(true))
-            let id = top.unwrap().id
+            let id = top!!.id
             let spare = wallet.spare
             let more = Wallet.new()
             take(more.held())
