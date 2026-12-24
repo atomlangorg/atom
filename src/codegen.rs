@@ -6096,6 +6096,578 @@ mod tests {
     }
 
     #[test]
+    fn functions_return_part_of_what_they_borrow() {
+        // The same value is used by both names, and dropped once. Which one
+        // it is can depend on what runs, including a function that calls
+        // itself, or another that calls it back.
+        let src = "
+            fn main() -> Int {
+                let a = lists()
+                let b = a.first().unwrap()
+                let same = whole(a)
+                let longer = lists().append(List<Int>.new())
+                let picked = pick(a, longer, first: false)
+                let deep = nested(a, longer, which: 2)
+                var total = look(at: same) + look(at: picked) * 10 + look(at: deep) * 100
+                total = total + look(at: whole(lists())) * 1000
+                total = total + look(at: countdown(a, longer, from: 5)) * 10000
+                total = total + look(at: a) * 100000 + b.first().unwrap() * 1000000
+                // Taking what's always all of it takes all of it.
+                total = total + take(whole(longer)) * 10000000
+                var changing = lists()
+                changing = whole(changing).append(List<Int>.new())
+                changing = whole(changing)
+                return total + take(changing) * 100000000
+            }
+
+            fn whole(_ lists: List<List<Int>>) -> List<List<Int>> {
+                let same = lists
+                return same
+            }
+
+            fn pick(
+                _ a: List<List<Int>>,
+                _ b: List<List<Int>>,
+                first: Bool,
+            ) -> List<List<Int>> {
+                if first {
+                    return a
+                }
+                return whole(b)
+            }
+
+            fn nested(
+                _ a: List<List<Int>>,
+                _ b: List<List<Int>>,
+                which: Int,
+            ) -> List<List<Int>> {
+                let unused = lists()
+                fn inner(_ value: List<List<Int>>) -> List<List<Int>> {
+                    return value
+                }
+                loop {
+                    if which == 1 {
+                        return inner(a)
+                    }
+                    match which {
+                        2 => {
+                            let found = pick(inner(a), b, first: true)
+                            return found
+                        }
+                        _ => {
+                            return b
+                        }
+                    }
+                }
+            }
+
+            fn countdown(
+                _ a: List<List<Int>>,
+                _ b: List<List<Int>>,
+                from count: Int,
+            ) -> List<List<Int>> {
+                if count == 0 {
+                    return a
+                }
+                return swapped(a, b, from: count - 1)
+            }
+
+            fn swapped(
+                _ a: List<List<Int>>,
+                _ b: List<List<Int>>,
+                from count: Int,
+            ) -> List<List<Int>> {
+                return countdown(b, a, from: count)
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 331_232_232);
+    }
+
+    #[test]
+    fn functions_return_either_part_of_what_they_borrow_or_their_own() {
+        // Whether the caller has to drop it is only known when it runs.
+        let src = "
+            fn orNew(_ given: List<List<Int>>, new: Bool) -> List<List<Int>> {
+                if new {
+                    return lists().append(List<Int>.new())
+                }
+                return given
+            }
+
+            // Passing on what might be its own passes on dropping it.
+            fn again(_ given: List<List<Int>>, new: Bool) -> List<List<Int>> {
+                let unused = orNew(given, new: new)
+                let found = orNew(given, new: new)
+                if look(at: found) == 9 {
+                    return given
+                }
+                return found
+            }
+
+            fn orGiven(
+                _ borrowed: List<List<Int>>,
+                _ owned: consuming List<List<Int>>,
+                own: Bool,
+            ) -> List<List<Int>> {
+                if own {
+                    return owned
+                }
+                return borrowed
+            }
+
+            fn counted(new: Bool) -> Int {
+                let a = lists()
+                let found = again(a, new: new)
+                orNew(a, new: new)
+                var total = look(at: found) + look(at: orNew(lists(), new: new)) * 10
+                var runs = 0
+                loop {
+                    let each = orNew(a, new: new)
+                    runs = runs + 1
+                    if orNew(each, new: new).count == 2 {
+                        total = total + 100
+                        break
+                    }
+                    if runs == 3 {
+                        break
+                    }
+                }
+                match orGiven(orNew(a, new: new), lists(), own: new).first() {
+                    .some.new(let inner) => {
+                        total = total + inner.first().unwrap() * 1000
+                    }
+                    .none.new(_) => {}
+                }
+                return total + look(at: a) * 10000
+            }
+
+            fn main() -> Int {
+                return counted(new: true) + counted(new: false) * 1000
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 21_122_000 + 21_033);
+    }
+
+    #[test]
+    fn methods_return_part_of_what_they_borrow() {
+        let src = "
+            group Pair<T> {
+                left: T
+                right: T
+            }
+
+            impl Pair {
+                static fn of(left: consuming Self.T, right: consuming Self.T) -> Self {
+                    return Self { left: left, right: right }
+                }
+
+                static fn either(_ a: Self.T, _ b: Self.T, first: Bool) -> Self.T {
+                    if first {
+                        return a
+                    }
+                    return b
+                }
+
+                fn first() -> Self.T {
+                    return self.left
+                }
+
+                fn side(left: Bool) -> Self.T {
+                    if left {
+                        return self.first()
+                    }
+                    return self.right
+                }
+
+                fn or(_ other: Self.T, _ last: consuming Self.T, which: Int) -> Self.T {
+                    if which == 0 {
+                        return self.side(left: false)
+                    }
+                    if which == 1 {
+                        return other
+                    }
+                    return last
+                }
+            }
+
+            choice Kept {
+                nothing
+                something: List<List<Int>>
+            }
+
+            impl Kept {
+                fn held() -> Option<List<List<Int>>> {
+                    return .none.new()
+                }
+            }
+
+            fn found(in pairs: Pair<Option<List<List<Int>>>>, any: Bool) -> Option<List<List<Int>>> {
+                if any {
+                    return pairs.left
+                }
+                return .none.new()
+            }
+
+            fn main() -> Int {
+                let pair = Pair.of(left: lists(), right: lists().append(List<Int>.new()))
+                var total = look(at: pair.side(left: true)) + look(at: pair.side(left: false)) * 10
+                let other = lists()
+                var which = 0
+                loop {
+                    if which == 3 {
+                        break
+                    }
+                    total = total + look(at: pair.or(other, lists(), which: which)) * 100
+                    which = which + 1
+                }
+                let either = Pair<List<List<Int>>>.either(pair.left, other, first: false)
+                total = total + look(at: either) * 1000
+                // Every type it's used with shares its code, even those that
+                // are copied.
+                let numbers = Pair.of(left: 4, right: 5)
+                let last = numbers.or(6, 7, which: 0) + numbers.or(6, 7, which: 1) + numbers.or(6, 7, which: 2)
+                total = total + last * 10000 + Pair<Int>.either(1, 2, first: true) * 1000000
+                // Only the field that's always returned is taken.
+                total = total + take(pair.first()) * 10000000 + look(at: pair.right)
+                let options = Pair.of(left: Option.some.new(lists()), right: Option.some.new(lists()))
+                if found(in: options, any: false) => .some.new(_) {
+                    total = 0
+                }
+                if found(in: options, any: true) => .some.new(let inner) {
+                    total = total + look(at: inner) * 100000000
+                }
+                let kept = Kept.something.new(lists())
+                let held = kept.held()
+                return total
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}")), 221_182_735);
+    }
+
+    /// Functions that return part of what they borrow, for using after
+    /// `LISTS`, along with `sized`, which gives a number of lists.
+    const LENDING: &str = "
+        fn sized(_ count: Int) -> List<List<Int>> {
+            var found = List<List<Int>>.new()
+            var at = 0
+            loop {
+                if at == count {
+                    return found
+                }
+                found = found.append(List<Int>.new().append(at))
+                at = at + 1
+            }
+        }
+
+        fn pick(_ a: List<List<Int>>, _ b: List<List<Int>>, first: Bool) -> List<List<Int>> {
+            if first {
+                return a
+            }
+            return b
+        }
+
+        fn orNew(_ given: List<List<Int>>, new: Bool) -> List<List<Int>> {
+            if new {
+                return sized(9)
+            }
+            return given
+        }
+        ";
+
+    #[test]
+    fn taking_what_might_be_part_of_several_values_takes_the_one_it_is() {
+        // The others are still dropped, wherever that is, and whether or not
+        // it was only taken on some paths.
+        let src = "
+            group Pair {
+                left: List<List<Int>>
+                right: List<List<Int>>
+            }
+
+            impl Pair {
+                static fn new() -> Self {
+                    return Self { left: sized(1), right: sized(2) }
+                }
+
+                fn side(left: Bool) -> List<List<Int>> {
+                    if left {
+                        return self.left
+                    }
+                    return self.right
+                }
+            }
+
+            fn taken(first: Bool, ready: Bool) -> Int {
+                let a = sized(1)
+                let b = sized(2)
+                let picked = pick(a, b, first: first)
+                if ready {
+                    return take(picked) * 100
+                }
+                let c = sized(3)
+                let deep = pick(orNew(c, new: first), pick(a, b, first: first), first: ready)
+                var total = 0
+                if first {
+                    total = take(deep)
+                } else {
+                    total = look(at: c) * 10
+                }
+                var changing = sized(4)
+                changing = orNew(changing, new: first)
+                changing = pick(changing, sized(5), first: first)
+                return total + take(changing) * 1000
+            }
+
+            fn sides(left: Bool) -> Int {
+                let pair = Pair.new()
+                var total = take(pair.side(left: left))
+                var runs = 0
+                loop {
+                    runs = runs + 1
+                    let other = Pair.new()
+                    let own = sized(3)
+                    let side = pick(other.side(left: left), own, first: runs == 1)
+                    if runs == 3 {
+                        break
+                    }
+                    if runs == 1 {
+                        total = total + take(side) * 10
+                        continue
+                    }
+                    total = total + look(at: side) * 100
+                }
+                return total
+            }
+
+            fn main() -> Int {
+                var total = taken(first: true, ready: true) + taken(first: false, ready: true)
+                total = total + taken(first: true, ready: false) + taken(first: false, ready: false)
+                return total + (sides(left: true) + sides(left: false)) * 100000
+            }
+            ";
+        assert_eq!(
+            run(&format!("{src}{LISTS}{LENDING}")),
+            100 + 200 + 9001 + 5030 + (311 + 322) * 100_000
+        );
+    }
+
+    #[test]
+    fn functions_can_return_part_of_several_values_or_their_own() {
+        // Which it is goes through every function that returns it, and
+        // whatever it isn't is dropped if it was their own.
+        let src = "
+            fn deep(_ a: List<List<Int>>, _ b: consuming List<List<Int>>, which: Int) -> List<List<Int>> {
+                let own = sized(3)
+                let left = pick(orNew(a, new: which == 1), own, first: which < 3)
+                let right = pick(b, orNew(orNew(a, new: which == 5), new: which == 6), first: which == 4)
+                return pick(left, right, first: which < 4)
+            }
+
+            fn total(of which: Int) -> Int {
+                let a = sized(1)
+                let found = deep(a, sized(2), which: which)
+                let again = deep(found, sized(2), which: 0)
+                return look(at: again) + look(at: a) * 10
+            }
+
+            fn main() -> Int {
+                var which = 0
+                var all = 0
+                loop {
+                    if which == 8 {
+                        break
+                    }
+                    all = all * 10 + total(of: which) - 10
+                    which = which + 1
+                }
+                let taken = sized(1)
+                return all + take(deep(taken, sized(2), which: 0))
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}{LENDING}")), 19_132_991 + 1);
+    }
+
+    #[test]
+    fn values_built_around_what_is_borrowed_do_not_drop_it() {
+        let src = "
+            group Holder {
+                lists: List<List<Int>>
+            }
+
+            impl Holder {
+                static fn around(_ lists: List<List<Int>>) -> Self {
+                    return Self { lists: lists }
+                }
+            }
+
+            group Adder {
+                lists: List<List<Int>>
+            }
+
+            impl Adder with Call {
+                alias Input = (to: List<List<Int>>, more: List<List<Int>>)
+
+                fn call(input: Input) -> Int {
+                    return look(at: self.lists) + look(at: input.to) + look(at: input.more)
+                }
+            }
+
+            impl Adder {
+                static fn new() -> Self {
+                    return Self { lists: sized(1) }
+                }
+            }
+
+            fn wrap(_ lists: List<List<Int>>, some: Bool) -> Option<List<List<Int>>> {
+                if some {
+                    return .some.new(lists)
+                }
+                return .none.new()
+            }
+
+            fn wrapNew(_ lists: List<List<Int>>, new: Bool) -> Option<List<List<Int>>> {
+                if new {
+                    return .some.new(sized(6))
+                }
+                return Option.some.new(lists)
+            }
+
+            fn both(
+                _ a: List<List<Int>>,
+                _ b: List<List<Int>>,
+            ) -> (a: List<List<Int>>, holder: Holder) {
+                return (a: a, holder: Holder.around(b))
+            }
+
+            fn held(_ lists: List<List<Int>>, new: Bool) -> Int {
+                let own = sized(4)
+                let tuple = (first: lists, second: own, third: sized(5))
+                var total = look(at: tuple.first) + look(at: tuple.second) * 10 + look(at: tuple.third) * 100
+                (a: let a, holder: let holder) = both(lists, sized(7))
+                total = total + (look(at: a) + look(at: holder.lists)) * 1000
+                match wrapNew(lists, new: new) {
+                    .some.new(let inner) => {
+                        total = total + look(at: inner) * 10000
+                    }
+                    .none.new(_) => {}
+                }
+                if wrap(lists, some: new) => .some.new(_) {
+                    total = total + 100000
+                }
+                return total
+            }
+
+            fn main() -> Int {
+                let lists = sized(2)
+                let adder = Adder.new()
+                let added = adder(to: lists, more: sized(5)) + adder(to: lists, more: lists)
+                return held(lists, new: true) + held(lists, new: false) + added * 1000000
+            }
+            ";
+        assert_eq!(
+            run(&format!("{src}{LISTS}{LENDING}")),
+            169_542 + 29_542 + 13_000_000
+        );
+    }
+
+    #[test]
+    fn vars_can_borrow_different_values() {
+        let src = "
+            fn longest(in lists: List<List<Int>>, or other: List<Int>) -> List<Int> {
+                var found = other
+                var at: IntU = 0
+                loop {
+                    if at == lists.count {
+                        return found
+                    }
+                    let each = lists.element(at: at).unwrap()
+                    if each.count > found.count {
+                        found = each
+                    }
+                    at = at + 1
+                }
+            }
+
+            fn main() -> Int {
+                let other = List<Int>.new().append(5)
+                let lists = lists().append(List<Int>.new().append(6).append(7)).append(List<Int>.new())
+                let found = longest(in: lists, or: other)
+                let same = longest(in: sized(1), or: other)
+                return found.last().unwrap() * 10 + same.first().unwrap()
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}{LENDING}")), 75);
+    }
+
+    #[test]
+    fn loops_start_each_run_with_the_same_values() {
+        // What one run takes was dropped before the loop, or by the runs that
+        // don't take it, so it's never dropped twice, or not at all.
+        let src = "
+            fn replaced(_ limit: Int) -> Int {
+                var lists = sized(5)
+                var total = 0
+                var runs = 0
+                loop {
+                    if runs == limit {
+                        break
+                    }
+                    runs = runs + 1
+                    lists = sized(runs)
+                    if runs == 2 {
+                        continue
+                    }
+                    total = total + take(lists)
+                }
+                return total
+            }
+
+            fn given(_ limit: Int) -> Int {
+                var lists = sized(5)
+                let count = take(lists)
+                var runs = 0
+                loop {
+                    runs = runs + 1
+                    lists = sized(runs)
+                    if runs == limit {
+                        break
+                    }
+                }
+                return count + look(at: lists)
+            }
+
+            fn parts(_ limit: Int) -> Int {
+                var pair = (left: sized(1), right: sized(2))
+                var total = 0
+                var runs = 0
+                outer: loop {
+                    loop {
+                        runs = runs + 1
+                        if runs > limit {
+                            break outer
+                        }
+                        pair = (left: sized(3), right: sized(4))
+                        if runs == 2 {
+                            continue outer
+                        }
+                        total = total + take(pick(pair.left, pair.right, first: runs == 1))
+                    }
+                }
+                return total
+            }
+
+            fn main() -> Int {
+                let first = replaced(0) + replaced(1) + replaced(4)
+                return first + given(3) * 100 + (parts(0) + parts(1) + parts(3)) * 10000
+            }
+            ";
+        assert_eq!(
+            run(&format!("{src}{LISTS}{LENDING}")),
+            (1 + 8) + 800 + (3 + 7) * 10_000
+        );
+    }
+
+    #[test]
     fn var_patterns_own_what_they_bind() {
         // A `var` takes what it binds out of what it matches, so a local
         // drops only what's left of it, and the `var` drops its value when

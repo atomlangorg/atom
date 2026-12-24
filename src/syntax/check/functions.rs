@@ -136,7 +136,8 @@ impl<'a> Checker<'a> {
         self.lowered_functions.push(None);
         self.functions.len() - 1
     }
-    /// Checks the body of the function at `index` in `functions`.
+    /// Checks the body of the function at `index` in `functions`, returning
+    /// what it lends its callers, as `infer_lends` says.
     /// `aliases` and `constraints` are those of the `impl` a method or static
     /// function is in, as indexes into `impl_aliases` and `constraints`.
     /// Other functions keep those of the code they're nested in.
@@ -148,7 +149,7 @@ impl<'a> Checker<'a> {
         body: &'a [Stmt],
         kind: FnKind,
         (aliases, constraints): (Option<usize>, Option<usize>),
-    ) {
+    ) -> Lends {
         let Signature {
             name: full_name,
             params,
@@ -157,6 +158,12 @@ impl<'a> Checker<'a> {
             returns_borrowed,
             ..
         } = self.functions[index].clone();
+
+        let sources = self.lends_of(index);
+        let returns_tagged = returns
+            .clone()
+            .filter(|_| sources.is_tagged())
+            .map(|returns| self.tagged_type(returns));
 
         // The body starts a new function scope holding the parameters. It can
         // see the functions and types declared outside it, but not values.
@@ -170,7 +177,9 @@ impl<'a> Checker<'a> {
             // Parsing only lets a method that borrows `self` return
             // `borrowing`, whose `self` is what it returns part of.
             returns_borrowed: returns_borrowed && matches!(kind, FnKind::Method(_)) && !consuming,
-            returning: None,
+            can_lend: self.can_lend(index),
+            returns_tagged: returns_tagged.clone(),
+            sources,
             matching: None,
             locals: vec![],
             loops: vec![],
@@ -178,12 +187,13 @@ impl<'a> Checker<'a> {
             copying_out: None,
             lent: vec![],
             path_base: None,
-            returned: vec![],
+            lends: Lends::default(),
             flow: Flow::default(),
             drops: vec![],
             statement_scope: 0,
             temps: vec![],
             stashed: HashMap::new(),
+            tagged: HashMap::new(),
             drops_self: self.drop_fns.contains(&index),
         });
         self.enter_scope();
@@ -229,20 +239,8 @@ impl<'a> Checker<'a> {
         // itself.
         lowered.extend(self.exit_scope(returns_always));
 
-        let FnContext {
-            locals,
-            returned,
-            returns_borrowed,
-            ..
-        } = std::mem::replace(&mut self.cx.current_fn, outer_fn).expect("set above");
-        // Callers can take what it returns out of what they call it on if
-        // it's always at the same place there.
-        if returns_borrowed
-            && let Some(Some(place)) = returned.first()
-            && returned.iter().all(|other| other.as_ref() == Some(place))
-        {
-            self.places.insert(index, place.clone());
-        }
+        let FnContext { locals, lends, .. } =
+            std::mem::replace(&mut self.cx.current_fn, outer_fn).expect("set above");
         self.cx.fn_scope_start = outer_scope_start;
         self.cx.impl_type = outer_impl_type;
         self.cx.impl_aliases = outer_impl_aliases;
@@ -268,7 +266,7 @@ impl<'a> Checker<'a> {
             .into_iter()
             .map(|ty| ty.map(|ty| ty.id))
             .collect::<Option<_>>()
-            .zip(returns)
+            .zip(returns_tagged.or(returns))
             .map(|(locals, returns)| ir::Function {
                 name: full_name,
                 locals,
@@ -276,6 +274,7 @@ impl<'a> Checker<'a> {
                 returns: returns.id,
                 body: ir::Body::Stmts(lowered),
             });
+        lends
     }
     /// Records the primitive function called `name` at `index` in
     /// `functions`, such as `exit`, or `and` from an `impl` of the type

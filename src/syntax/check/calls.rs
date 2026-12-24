@@ -61,7 +61,7 @@ impl<'a> Checker<'a> {
             // only known to implement `Tuple`, as a generic type's parameter
             // can be, so the arguments can't build it.
             input => {
-                let found = self.tuple(args, None, true).ty;
+                let found = self.tuple(args, None, Some(span)).ty;
                 if let (Some(expected), Some(found)) = (input, found) {
                     let name = name.to_string();
                     let error = CheckError::WrongCallInput {
@@ -99,8 +99,8 @@ impl<'a> Checker<'a> {
         }
     }
     /// The parameters whose arguments build the tuple `ty`, which are read
-    /// by its labels. The tuple holds what it's built from, so they consume
-    /// their arguments.
+    /// by its labels. `Call`'s `call` only borrows the tuple, so they only
+    /// borrow their arguments.
     pub(super) fn tuple_params(&self, ty: &Type) -> Vec<ParamSignature<'a>> {
         let elements = self.elements(ty.id).unwrap_or_default();
         elements
@@ -110,7 +110,7 @@ impl<'a> Checker<'a> {
                 name: None,
                 span: Span::default(),
                 ty: Some(element.ty.clone()),
-                consuming: true,
+                consuming: false,
             })
             .collect()
     }
@@ -126,6 +126,15 @@ impl<'a> Checker<'a> {
         let elements = elements.collect::<Option<_>>()?;
         Some(self.tuple_type(elements, None))
     }
+    /// Where `value`, of type `ty`, which has just been checked, is, if it
+    /// isn't `Copy` or a new value. A `Copy` value only holds `Copy` values,
+    /// so what's from one that isn't is a value of its own.
+    fn lent_place(&mut self, value: &Expr, ty: Option<&Type>) -> Option<Place> {
+        match ty {
+            Some(ty) if !self.is_copy(ty) => self.place(value),
+            _ => None,
+        }
+    }
     /// Checks a call to `callee`, called `name`, with `args`, which are
     /// checked as its parameters.
     pub(super) fn call_callee(
@@ -136,8 +145,35 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Typed {
         let signature = self.callee_signature(&callee, span);
+        if signature.builds_choice()
+            && let [arg] = args
+        {
+            let ty = signature.params[0].ty.clone();
+            let Typed { ty, expr } = self.expr_as(&arg.value, ty.as_ref());
+            let held = self.hold(&arg.value, ty.as_ref(), &format!("`{name}`"));
+            let checked = (vec![ty], vec![expr]);
+            return self.built_choice(callee, name, signature, (arg, held), checked, span);
+        }
         let checked = self.args(args, &signature.params, &name);
         self.checked_call(callee, name, signature, args, checked, span)
+    }
+    /// Checks a call to `callee`, as `checked_call` does, where it's an
+    /// option's `new`, which builds a choice holding `arg`. If that can't be
+    /// given away, `held` says where it is, as `Checker::hold` does, and the
+    /// choice only borrows it.
+    fn built_choice(
+        &mut self,
+        callee: Callee,
+        name: String,
+        signature: Signature,
+        (arg, held): (&Arg, Option<Place>),
+        (found, mut lowered): (Vec<Option<Type>>, Vec<ir::Expr>),
+        span: Span,
+    ) -> Typed {
+        let values = iter::once(&arg.value);
+        self.view(span, vec![held], values, &found, &mut lowered);
+        let args = std::slice::from_ref(arg);
+        self.checked_call(callee, name, signature, args, (found, lowered), span)
     }
     /// Checks a call to `callee`, as `call_callee` does, against its
     /// `signature`, where `args` have already been checked, with the types
@@ -152,7 +188,21 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Typed {
         let arity = signature.params.len();
-        let returns = self.check_args(name, args, found, signature, span);
+        // Where what it's given is, starting with its receiver, for what it
+        // lends.
+        let (lends, receiver) = match &callee {
+            Callee::Function(function) => (self.lends_of(function.index), None),
+            Callee::Method {
+                function, place, ..
+            } => (self.lends_of(function.index), Some(place.clone())),
+            Callee::Value { .. } => (Lends::nothing(), None),
+        };
+        let mut given: Vec<_> = receiver.into_iter().collect();
+        for ((arg, ty), param) in args.iter().zip(&found).zip(&signature.params) {
+            let place = self.lent_place(&arg.value, ty.as_ref());
+            given.push(place.filter(|_| !param.consuming));
+        }
+        let returns = self.check_args(name.clone(), args, found, signature, span);
         // A value's arguments build a tuple.
         let build = |tuple: Option<&Type>, fields: Vec<ir::Expr>| match tuple {
             Some(tuple) if fields.len() == arity => ir::Expr::Construct {
@@ -166,7 +216,9 @@ impl<'a> Checker<'a> {
                 function: self.callee(function, span),
                 args: lowered,
             },
-            Callee::Method { function, receiver } => ir::Expr::Call {
+            Callee::Method {
+                function, receiver, ..
+            } => ir::Expr::Call {
                 function: self.callee(function, span),
                 args: iter::once(receiver).chain(lowered).collect(),
             },
@@ -181,6 +233,7 @@ impl<'a> Checker<'a> {
                 call(function, vec![value, input])
             }
         };
+        let expr = self.project((expr, returns.as_ref()), lends, &given, &name, span);
         Typed { ty: returns, expr }
     }
     /// The generic type that `receiver` names without its arguments, as an
@@ -275,6 +328,7 @@ impl<'a> Checker<'a> {
                 let callee = Callee::Method {
                     function,
                     receiver: expr,
+                    place: None,
                 };
                 Some((callee, format!("{value}.{method}")))
             }
@@ -305,6 +359,7 @@ impl<'a> Checker<'a> {
         }
         // The type, once every one of its arguments is known.
         let mut made = None;
+        let mut held = None;
         let mut found = vec![];
         let mut lowered = vec![];
         let shown = match call {
@@ -323,7 +378,9 @@ impl<'a> Checker<'a> {
             };
             let Typed { ty, mut expr } = self.expr_as(&arg.value, expected.as_ref());
             let param = declared.params.get(index);
-            if param.is_some_and(|param| param.consuming) {
+            if declared.builds_choice() && args.len() == 1 {
+                held = self.hold(&arg.value, ty.as_ref(), &shown);
+            } else if param.is_some_and(|param| param.consuming) {
                 self.consume_expr(&arg.value, ty.as_ref(), &shown);
             } else {
                 self.lend(&arg.value, ty.as_ref());
@@ -358,7 +415,13 @@ impl<'a> Checker<'a> {
             return Some(Typed::UNKNOWN);
         };
         let signature = self.callee_signature(&callee, span);
-        Some(self.checked_call(callee, name, signature, args, (found, lowered), span))
+        let checked = (found, lowered);
+        if signature.builds_choice()
+            && let [arg] = args
+        {
+            return Some(self.built_choice(callee, name, signature, (arg, held), checked, span));
+        }
+        Some(self.checked_call(callee, name, signature, args, checked, span))
     }
     /// The type of the parameter at `index` of what `call` calls on `ty`
     /// with `args`, for the code at `span`.
@@ -384,10 +447,10 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<&Type>,
     ) -> Typed {
-        // It's only part of its receiver if it's found to call a method that
-        // returns `borrowing` this time, which `root` reads straight after,
-        // and likewise only keeps what it consumes if it's found to call one
-        // that returns `keeping`, which `kept` reads.
+        // It's only part of what it's given if it's found to call a function
+        // that lends that this time, which `place` reads straight after, and
+        // likewise only keeps what it consumes if it's found to call one that
+        // returns `keeping`, which `kept` reads.
         self.projections.remove(&(self.cx.file, span));
         self.kept_calls.remove(&(self.cx.file, span));
         // A generic type's name can leave out its arguments when they can be
@@ -451,15 +514,6 @@ impl<'a> Checker<'a> {
                         keeps = signature.keeps.clone();
                         consumed = self.moved(receiver, Some(&ty));
                     } else {
-                        // A `Copy` value only holds `Copy` values, so one
-                        // that isn't is a value of its own.
-                        if signature.returns_borrowed && !self.is_copy(&ty) {
-                            let lent = match self.places.get(&function.index) {
-                                Some(place) => Path::Known(place.clone()),
-                                None => Path::Unknown(format!("`{ty}.{method}`")),
-                            };
-                            self.projections.insert((self.cx.file, span), lent);
-                        }
                         self.lend(receiver, Some(&ty));
                     }
                     let lowered = match self.functions[function.index].consuming {
@@ -469,6 +523,7 @@ impl<'a> Checker<'a> {
                     let callee = Callee::Method {
                         function,
                         receiver: lowered,
+                        place: self.lent_place(receiver, Some(&ty)),
                     };
                     (callee, format!("{ty}.{method}"))
                 }
@@ -534,6 +589,7 @@ impl<'a> Checker<'a> {
     /// `Call` trait.
     pub(super) fn call(&mut self, callee: &Name, args: &[Arg], span: Span) -> Typed {
         let name = callee.to_string();
+        self.projections.remove(&(self.cx.file, span));
         match self.lookup(callee) {
             Ok(Binding::Function(index)) => {
                 let function = Callee::Function(self.own_fn(index));

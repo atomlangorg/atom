@@ -19,13 +19,14 @@
 //!
 //! Every type is `Copy` unless it opts out, as in `impl List with ~Copy {}`,
 //! or implements `Drop`, which only the file declaring it can do, or holds a
-//! type that isn't `Copy` as a field, an option's value or a tuple's
-//! element. A value of a type that isn't `Copy` is consumed by anything that
-//! takes it: `let` and `var`, assigning it, `return`, building a group or
-//! tuple with it, passing it to a `consuming` parameter, or calling a
-//! `consuming fn` on it. A local can't be used once it's been consumed on any
-//! path to where it's used, until a `var` is given a new value. Consuming
-//! part of a local, such as a field, only takes that part out of it.
+//! type that isn't `Copy` as a field, an option's value or a tuple's element.
+//! A value of a type that isn't `Copy` is consumed by anything that takes it:
+//! `let` and `var`, assigning it, `return`, building a group or tuple with it,
+//! passing it to a `consuming` parameter, or calling a `consuming fn` on it. A
+//! local can't be used once it's been consumed on any path to where it's used,
+//! until a `var` is given a new value. Consuming part of a local, such as a
+//! field, only takes that part out of it. A `let` or `return` of something
+//! borrowed only borrows it too.
 //!
 //! Everything else borrows a value, such as calling a method on it that isn't
 //! a `consuming fn`, passing it to a parameter that isn't `consuming`, or
@@ -53,30 +54,66 @@
 //! with `_` or by not matching, is dropped straight away. Dropping a value
 //! ends its parts, like consuming it does.
 //!
-//! A `let` of part of a local, as in `let members = team.members`, and what
-//! a pattern binds from one, are parts of it rather than values of their
-//! own, so they only borrow it, and it can still be used. Consuming part of
-//! a local, written as one, as in `take(team.members)`, or as a part, takes
-//! it out of the local, which still holds the rest, and drops it when its
-//! scope ends, including what a pattern matched with `_`. What doesn't
-//! overlap what was taken can still be used, such as other fields and the
-//! other parts a pattern binds, but neither what was taken nor all of the
-//! local can. Only the file declaring a type that implements `Drop` itself
-//! can take its values apart, since that stops them being dropped as it
-//! says. And once the local is consumed or given a new value, its parts
-//! can't be used, except to copy a `Copy` value out of their own fields, as
-//! in `members.count`, which they hold themselves, so it can't have changed
-//! or gone, unless part of the part was taken out. Anything else could use
-//! what they point to, which whatever has the local now could have changed or
-//! freed. A `let` of a whole local still consumes it, and so does a `var`,
-//! which can be changed, so it needs a value of its own.
+//! A `let` of part of a local, as in `let members = team.members`, and what a
+//! pattern binds from one, are parts of it rather than values of their own, so
+//! they only borrow it, and it can still be used. Consuming part of a local,
+//! written as one, as in `take(team.members)`, or as a part, takes it out of
+//! the local, which still holds the rest, and drops it when its scope ends,
+//! including what a pattern matched with `_`. What doesn't overlap what was
+//! taken can still be used, such as other fields and the other parts a pattern
+//! binds, but neither what was taken nor all of the local can. Only the file
+//! declaring a type that implements `Drop` itself can take its values apart,
+//! since that stops them being dropped as it says. And once the local is
+//! consumed or given a new value, its parts can't be used, except to copy a
+//! `Copy` value out of their own fields, as in `members.count`, which they
+//! hold themselves, so it can't have changed or gone, unless part of the part
+//! was taken out. Anything else could use what they point to, which whatever
+//! has the local now could have changed or freed. A `let` of a whole local
+//! still consumes it, unless it's borrowed, and so does a `var`, which can be
+//! changed, so it needs a value of its own. A `var` declared with something
+//! borrowed only ever borrows, so giving it a new value makes it part of that
+//! instead, without consuming it.
 //!
-//! Where a part is in its local is known through fields, tuples' elements
-//! and options' values, unless it's from a method that returns `borrowing`
-//! whose body doesn't say where, or held by a value that keeps what it
-//! consumed. Such a part can't be consumed, since what's left of the local
-//! couldn't be dropped, and it can't be used once anything's been taken out
-//! of the local, since it might overlap that.
+//! A function that returns what it borrows, or part of it, lends it to its
+//! callers, so what a call to it gives is part of what the call was given, as
+//! in `let same = whole(list)`, rather than a value of its own. Nothing has to
+//! say so, since the function's body does, as `infer_lends` works out. One
+//! that implements a trait's function can't lend what it returns, unless it
+//! returns `borrowing`, since code constrained to the trait couldn't tell.
+//!
+//! If it can return part of different things, depending on which `return`
+//! runs, as in `longest(a, b)`, or a value of its own, what it gives might be
+//! part of any of them, so it can't be used once any is consumed. Which it is
+//! is only known when it runs, so the function returns a tag that says so too,
+//! which nothing in the program sees. Consuming what it gives consumes the one
+//! the tag says it's part of, so none can be used afterwards, and the others
+//! are still dropped when they would have been. Returning it works the same
+//! way, so what might be part of a function's own local can be returned, which
+//! only gives that away if it is. A value whose tags aren't tracked, such as
+//! part of different locals on paths that meet, can't be consumed.
+//!
+//! A value built around something that can't be consumed, since it's borrowed,
+//! or since where it is isn't known, as in `(list, 1)` or `.some.new(list)`,
+//! only borrows it, so it's part of that too. So it can't be consumed, and
+//! dropping it does nothing. What else it holds is kept in locals of their
+//! own, which are dropped when their scope ends, so it can't be returned if it
+//! holds any of those, since callers couldn't tell which of what it holds is
+//! theirs.
+//!
+//! Where a part is in its local is known through fields, tuples' elements and
+//! options' values, unless it's from a function whose body doesn't say, or
+//! held by a value that keeps what it consumed, or was built around it. Such a
+//! part can't be consumed, since what's left of the local couldn't be dropped,
+//! and it can't be used once anything's been taken out of the local, since it
+//! might overlap that.
+//!
+//! Each run of a loop's block starts with whatever the last one ended with,
+//! but it's only compiled once, so a local must hold a value at the start of
+//! every run, or none. If one run consumes a local that's given a new value
+//! before it's used again, it's dropped before the loop, and by the runs that
+//! don't consume it, and the block is checked again, starting without it.
+//! Likewise, if a run makes a part part of a different local, the block is
+//! checked again with it being part of either.
 //!
 //! A tuple written as the value a `match` or other pattern matches is never
 //! used as a whole, so it isn't built, and doesn't consume what it's built
@@ -85,31 +122,29 @@
 //! only borrowed. A pattern that binds all of it takes everything in it.
 //!
 //! Some values keep all of what they consume, so its parts become theirs
-//! instead of ending, once a local holds them: a whole local moved by
-//! `let`, `var` or assigning it, and what a `consuming fn` that returns
-//! `keeping` gives when it's called on one, as in `lists =
-//! lists.append(list)`, or on another such value. A choice that keeps them
-//! is only the value of its option, so binding that with a pattern, as in
-//! `.changed.new(let list)` for what `insert` gives, holds them. Where its
-//! body says, it's known where in an option's value they are, as with
-//! `insert`'s `same`, which holds the list as its `list`, so a pattern
-//! binding only that holds them. One element
-//! of a tuple returned can be `keeping` instead, as in `(list: keeping Self,
+//! instead of ending, once a local holds them: a whole local moved by `let`,
+//! `var` or assigning it, and what a `consuming fn` that returns `keeping`
+//! gives when it's called on one, as in `lists = lists.append(list)`, or on
+//! another such value. A choice that keeps them is only the value of its
+//! option, so binding that with a pattern, as in `.changed.new(let list)` for
+//! what `insert` gives, holds them. Where its body says, it's known where in
+//! an option's value they are, as with `insert`'s `same`, which holds the list
+//! as its `list`, so a pattern binding only that holds them. One element of a
+//! tuple returned can be `keeping` instead, as in `(list: keeping Self,
 //! inserted: Bool)`, so reading that field of it, or binding it with a
-//! pattern, gives what keeps them. Nothing checks that such a function
-//! keeps everything that was part of `self`, without freeing or changing
-//! it, so it must make sure, like code using `Pointer`. One keeps it without
-//! saying so if every `return` gives `self`, or what such a call on it
-//! gives, with nothing but conditions before it, which can't change `self`.
-//! Or it keeps it in an option of a choice it returns, as all of its value
-//! or one element of the tuple it is, if every `return` that could give that
-//! option gives `self` there that way, as `remove` does with `same`, so
-//! matching that option, with `match`, `if` or `require`, holds what `self`
-//! held, while other options end it. A trait's
-//! `keeping` still has to be written in its `impl`s. A part that's part
-//! of different locals on paths that meet ends there, since which one could
-//! end it isn't tracked. Where a call that keeps them puts them isn't known,
-//! so they can't be consumed then.
+//! pattern, gives what keeps them. Nothing checks that such a function keeps
+//! everything that was part of `self`, without freeing or changing it, so it
+//! must make sure, like code using `Pointer`. One keeps it without saying so
+//! if every `return` gives `self`, or what such a call on it gives, with
+//! nothing but conditions before it, which can't change `self`. Or it keeps it
+//! in an option of a choice it returns, as all of its value or one element of
+//! the tuple it is, if every `return` that could give that option gives `self`
+//! there that way, as `remove` does with `same`, so matching that option, with
+//! `match`, `if` or `require`, holds what `self` held, while other options end
+//! it. A trait's `keeping` still has to be written in its `impl`s. A part
+//! that's part of different locals on paths that meet might be part of either
+//! after that. Where a call that keeps them puts them isn't known, so they
+//! can't be consumed then.
 //!
 //! A `consuming fn` only consumes the value it's called on once its arguments
 //! have been evaluated, when it's called, so they can still use it, as in
@@ -120,25 +155,23 @@
 //! borrowed list that it had also consumed.
 //!
 //! A method that borrows `self` can return `borrowing`, as in `fn first() ->
-//! borrowing Option<Self.Element>`, so what it returns is part of `self`,
-//! like a field, rather than a value of its own. Callers treat it as part of
-//! what they called it on: using it borrows that, so `list.first()` can be
-//! used without consuming `list`, and consuming it takes it out of that, or
-//! can't if that's borrowed. That needs where it is in `self` to be known,
-//! which it is if every `return` in the method gives what's at the same
-//! place in `self`, as `Option.unwrap` does with its value, so those bodies
-//! are checked before others. Otherwise, as with `List.first`, which reads
-//! it through a pointer, it can't be consumed, and a `consuming fn` such as
-//! `remove` has to take it out. Called on a new value, such as the result of
-//! another call, it's part of that new value. So it's never kept anywhere
-//! that `self` might stop existing first, and the method can return part of
-//! `self`, including what a pattern binds from it, which it otherwise
-//! couldn't, since it only borrows `self`, or a value of its own, but not
-//! part of anything else that's borrowed. It can also return `Self { ... }`
-//! built from one part of `self`, without consuming it, since what it builds
-//! is part of `self` too, as `MutablePointer.offset` does, though it doesn't
-//! say where, so an offset address can't be freed itself. Only one, since
-//! parts of `self` can overlap.
+//! borrowing Option<Self.Element>`, so what it returns is part of `self`, like
+//! a field, rather than a value of its own. Callers treat it as part of what
+//! they called it on: using it borrows that, so `list.first()` can be used
+//! without consuming `list`, and consuming it takes it out of that, or can't
+//! if that's borrowed. That needs where it is in `self` to be known, which it
+//! is if every `return` in the method gives what's at the same place in
+//! `self`, as `Option.unwrap` does with its value. Otherwise, as with
+//! `List.first`, which reads it through a pointer, it can't be consumed, and a
+//! `consuming fn` such as `remove` has to take it out. Called on a new value,
+//! such as the result of another call, it's part of that new value. So it's
+//! never kept anywhere that `self` might stop existing first, and the method
+//! can return part of `self`, including what a pattern binds from it, or a
+//! value of its own, but not part of anything else that's borrowed. Only a
+//! method that gives part of `self` in a way its body doesn't show, such as
+//! through a pointer, or that implements a trait's, has to say `borrowing`. It
+//! can also return `Self { ... }` built around part of `self`, as
+//! `MutablePointer.offset` does, so an offset address can't be freed itself.
 //!
 //! A generic type's code is checked once, for any arguments, which can be
 //! types that aren't `Copy`, so it treats its parameters as not `Copy`
@@ -155,6 +188,14 @@ use super::*;
 /// The local that a method's `self` is, since it's declared first.
 const SELF: usize = 0;
 
+/// Where the value is in what a function returns along with a tag, as
+/// `Checker::tagged_type` says.
+const TAGGED_VALUE: Step = Step::Field(0);
+
+/// The type of the tag a function returns along with its value, from the
+/// standard library.
+const TAG_TYPE: &str = "IntU16";
+
 /// Which locals of a function are consumed, where the code being checked is.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Flow {
@@ -162,10 +203,12 @@ pub(super) struct Flow {
     /// what consumed them.
     consumed: HashMap<usize, Consumed>,
     /// The locals bound by `let`s and patterns from part of another local,
-    /// by their index. A part of a borrowed value is also in `borrowed`.
-    /// Moving a local, or a `-> keeping` call consuming it, can make its
-    /// parts parts of another local on some paths.
-    parts: HashMap<usize, Part>,
+    /// by their index, along with each local they might be part of, since
+    /// which one it is can depend on the path taken. A part of a borrowed
+    /// value is also in `borrowed`. Moving a local, or a `-> keeping` call
+    /// consuming it, can make its parts parts of another local on some
+    /// paths.
+    parts: HashMap<usize, Vec<Part>>,
     /// The parts of locals consumed on some path to here without the rest
     /// of them, by the locals' indexes. The locals still hold the rest, and
     /// drop it.
@@ -235,10 +278,11 @@ impl Consumed {
     }
 }
 
-/// A local that a `let` or a pattern bound from part of another local,
-/// which it borrows rather than consuming. Consuming it takes it out of the
-/// other local instead, unless the other local is borrowed, in which case it
-/// can't be consumed.
+/// A local that a value is, or might be, part of, and where in it. A local
+/// that a `let` or a pattern bound from part of another borrows it rather
+/// than consuming it. Consuming it takes it out of the other local instead,
+/// unless the other local is borrowed, or it might be part of a different
+/// one, in which case it can't be consumed.
 #[derive(Debug, Clone)]
 pub(super) struct Part {
     /// The local it's part of, which isn't part of another.
@@ -247,14 +291,12 @@ pub(super) struct Part {
     whole: String,
     /// Where it is in `of`.
     path: Path,
-    /// If it was given to `of` by moving the local it was part of before,
-    /// or by a `-> keeping` call consuming that, that local's name, and the
-    /// move or call, as messages show it.
-    moved: Option<(String, String)>,
+    /// When it's part of `of`, rather than another local.
+    when: When,
 }
 
 /// A step from a value to part of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Step {
     /// The field of a group, or the element of a tuple, at this index.
     Field(usize),
@@ -270,9 +312,11 @@ pub(super) enum Path {
     /// are none.
     Known(Vec<Step>),
     /// Somewhere that isn't known, since what's shown gave it without saying
-    /// where, such as `` `List<Int>.first` ``: a method that returns
-    /// `borrowing` whose body doesn't, or a call that returns `keeping`.
+    /// where, such as `` `List<Int>.first` ``: a function whose body doesn't,
+    /// or a call that returns `keeping`.
     Unknown(String),
+    /// Held by a value that was built around it, as `Checker::view` says.
+    Held,
 }
 
 impl Path {
@@ -284,35 +328,203 @@ impl Path {
         match (self, inner) {
             (Self::Known(outer), Self::Known(inner)) => Self::Known([&outer[..], inner].concat()),
             (Self::Unknown(by), _) | (_, Self::Unknown(by)) => Self::Unknown(by.clone()),
+            (Self::Held, _) | (_, Self::Held) => Self::Held,
         }
     }
     /// Where the part at `step` of what's here is.
     fn step(&self, step: Step) -> Self {
         self.then(&Self::Known(vec![step]))
     }
+    /// The steps to it, if where it is is known.
+    fn steps(&self) -> Option<&[Step]> {
+        match self {
+            Self::Known(steps) => Some(steps),
+            Self::Unknown(_) | Self::Held => None,
+        }
+    }
+    /// Whether this is the same place as `other`, or neither is known.
+    fn is_same(&self, other: &Self) -> bool {
+        self.steps() == other.steps()
+    }
     /// Whether what's here and what's at `steps` could share anything: if
     /// either holds the other, or where this is isn't known.
     fn overlaps(&self, steps: &[Step]) -> bool {
         match self {
             Self::Known(path) => path.starts_with(steps) || steps.starts_with(path),
-            Self::Unknown(_) => true,
+            Self::Unknown(_) | Self::Held => true,
         }
     }
     /// Whether what's here and at `other` could share anything.
     fn overlaps_path(&self, other: &Self) -> bool {
         match other {
             Self::Known(steps) => self.overlaps(steps),
-            Self::Unknown(_) => true,
+            Self::Unknown(_) | Self::Held => true,
         }
     }
 }
 
-/// Where a value is: the local or top-level value it's part of, and where
-/// in that.
+/// The tags that calls gave, by the locals holding them, and what each has to
+/// be, as `Checker::tagged` says.
+type Tags = Vec<(usize, usize)>;
+
+/// When a value that might be part of several locals is part of a particular
+/// one: when all the tags of any of these are what they say, or `None` if
+/// that isn't known, since it depends on which path ran. No more than one of
+/// these ever holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct When(Option<Vec<Tags>>);
+
+impl When {
+    /// Always part of it.
+    fn always() -> Self {
+        Self(Some(vec![vec![]]))
+    }
+    /// When both this and `other` hold.
+    fn and(&self, other: &Self) -> Self {
+        let (Some(ours), Some(theirs)) = (&self.0, &other.0) else {
+            return Self(None);
+        };
+        let both = ours.iter().flat_map(|ours| {
+            theirs
+                .iter()
+                .map(move |theirs| [&ours[..], theirs].concat())
+        });
+        Self(Some(both.collect()))
+    }
+    /// When either this or `other` holds.
+    fn or(self, other: Self) -> Self {
+        let (Some(mut ours), Some(theirs)) = (self.0, other.0) else {
+            return Self(None);
+        };
+        for tags in theirs {
+            if !ours.contains(&tags) {
+                ours.push(tags);
+            }
+        }
+        Self(Some(ours))
+    }
+}
+
+/// A local or top-level value that a value is, or might be, part of.
 #[derive(Debug, Clone)]
-pub(super) struct Place {
+struct Spot {
     root: Root,
+    /// Where it is in `root`.
     path: Path,
+    /// When it's part of `root`, rather than another.
+    when: When,
+}
+
+/// Where a value is: the local or top-level value it's part of, and where
+/// in that. What a call gives can be part of any of several, as in
+/// `longest(a, b)`, depending on what the function returns when it runs, and
+/// a value built around several holds part of each, as `Checker::view` says.
+/// It's part of none if it's from a function that never returns, as far as
+/// is known while `Checker::infer_lends` works that out.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Place {
+    spots: Vec<Spot>,
+}
+
+impl Place {
+    /// All of `root`.
+    fn whole(root: Root) -> Self {
+        Self {
+            spots: vec![Spot {
+                root,
+                path: Path::WHOLE,
+                when: When::always(),
+            }],
+        }
+    }
+    /// Where what's at `path` in what's here is.
+    fn then(mut self, path: &Path) -> Self {
+        for spot in &mut self.spots {
+            spot.path = spot.path.then(path);
+        }
+        self
+    }
+}
+
+/// The parameters that what a function returns is part of, by the locals they
+/// are, where `self` is a method's first, along with where in them, if that's
+/// known. If it is, there's only one.
+type Source = BTreeMap<usize, Option<Vec<Step>>>;
+
+/// What a function returns that it doesn't give away, since it's part of
+/// what it borrows, which its body says, as `Checker::infer_lends` works
+/// out. Its callers borrow it from what they gave the function.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Lends {
+    /// What it can return part of, each on some path. Only running it says
+    /// which, so if there are several, it returns a tag too, which is the
+    /// index of the one it was, as `Checker::tagged_type` says.
+    sources: BTreeSet<Source>,
+    /// Whether it can also return a value of its own, which it gives away.
+    /// Its tag is the one after the last of `sources`.
+    owned: bool,
+}
+
+impl Lends {
+    /// Only gives values of its own.
+    pub(super) fn nothing() -> Self {
+        Self {
+            sources: BTreeSet::new(),
+            owned: true,
+        }
+    }
+    /// Gives part of `self`, without saying where in it.
+    fn part_of_self() -> Self {
+        Self {
+            sources: BTreeSet::from([Source::from([(SELF, None)])]),
+            owned: false,
+        }
+    }
+    /// Records that it can return a new value or one it's consumed. A method
+    /// that `returns_borrowed` gives it as though it were part of `self`,
+    /// without saying where.
+    fn give(&mut self, returns_borrowed: bool) {
+        match returns_borrowed {
+            true => self.join(Self::part_of_self(), true),
+            false => self.owned = true,
+        }
+    }
+    /// Records that it can return whatever `other` says too. A method that
+    /// `returns_borrowed` never returns a tag, since a trait can say it does,
+    /// so it only says where in `self` what it returns is if it's always
+    /// there.
+    fn join(&mut self, other: Self, returns_borrowed: bool) {
+        self.sources.extend(other.sources);
+        self.owned |= other.owned;
+        if returns_borrowed && self.sources.len() > 1 {
+            *self = Self::part_of_self();
+        }
+    }
+    /// Whether it returns a tag along with what it returns.
+    pub(super) fn is_tagged(&self) -> bool {
+        self.sources.len() + usize::from(self.owned) > 1
+    }
+    /// The tag for a value of its own.
+    fn own_tag(&self) -> usize {
+        self.sources.len()
+    }
+    /// The tag for `source`.
+    fn tag(&self, source: &Source) -> usize {
+        let found = self.sources.iter().position(|other| other == source);
+        // It's only missing while it's being worked out.
+        found.unwrap_or_default()
+    }
+}
+
+/// A local holding what a call gave along with a tag, as `Checker::tagged`
+/// says.
+#[derive(Debug, Clone)]
+pub(super) struct Tagged {
+    /// Its type, as `Checker::tagged_type` says.
+    ty: Type,
+    /// The tag that means what it holds is its own, so it must be dropped,
+    /// if it ever is.
+    own: Option<usize>,
 }
 
 /// Part of a local that was consumed without the rest of it, as in
@@ -326,6 +538,24 @@ pub(super) struct Taken {
     /// What consumed it, as messages show it, such as `` `take` ``.
     by: String,
     when: Consumption,
+    /// If what was consumed might have been part of another local instead,
+    /// when it was part of this one. Otherwise, it's still there.
+    only: Option<Vec<Tags>>,
+}
+
+/// Where part of a local that was taken out of it was, and when it was, as
+/// `Taken::only` says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Gone {
+    path: Vec<Step>,
+    only: Option<Vec<Tags>>,
+}
+
+impl Gone {
+    /// Whether it's all of what it was taken out of, on every path.
+    fn is_everything(&self) -> bool {
+        self.path.is_empty() && self.only.is_none()
+    }
 }
 
 impl Taken {
@@ -348,7 +578,7 @@ impl Taken {
                 };
             }
             Path::Known(_) => Overlap::Holds,
-            Path::Unknown(_) => Overlap::Unknown,
+            Path::Unknown(_) | Path::Held => Overlap::Unknown,
         };
         CheckError::UsedAfterPartConsumed {
             name,
@@ -361,12 +591,15 @@ impl Taken {
 }
 
 /// Where each part of a local that `flow` says was taken from it was.
-pub(super) fn taken_paths(flow: &Flow, local: usize) -> Vec<Vec<Step>> {
+pub(super) fn taken_paths(flow: &Flow, local: usize) -> Vec<Gone> {
     flow.taken
         .get(&local)
         .into_iter()
         .flatten()
-        .map(|taken| taken.path.clone())
+        .map(|taken| Gone {
+            path: taken.path.clone(),
+            only: taken.only.clone(),
+        })
         .collect()
 }
 
@@ -416,8 +649,8 @@ pub(super) struct Kept {
     /// The value's type, whose elements and options `keeps` refers to, if
     /// it's known.
     ty: Option<Type>,
-    /// The parts, which consuming the local ended.
-    parts: Vec<usize>,
+    /// The parts, which consuming the local ended, along with the local.
+    parts: Vec<(usize, usize)>,
     /// What consumed the local, as messages show it.
     by: String,
     /// Whether the value is the one consumed, moved, so the parts are where
@@ -428,7 +661,7 @@ pub(super) struct Kept {
 impl Kept {
     /// What a value keeps all of, where `parts` were parts of what it
     /// consumed, which `by` consumed by moving it.
-    pub(super) fn new(parts: Vec<usize>, by: String) -> Self {
+    pub(super) fn new(parts: Vec<(usize, usize)>, by: String) -> Self {
         Self {
             keeps: Keeps::Whole,
             ty: None,
@@ -491,42 +724,83 @@ impl Flow {
         for (ours, theirs) in self.reassigned.iter_mut().zip(other.reassigned) {
             ours.retain(|local| theirs.contains(local));
         }
-        // A part of different locals on each path ends where they meet,
-        // since only one of them could end it on its path, which isn't
-        // tracked.
-        let mut parted = vec![];
         for (local, theirs) in other.parts {
-            match self.parts.entry(local) {
-                Entry::Occupied(ours) if ours.get().of != theirs.of => {
-                    let moved = ours.get().moved.clone().or(theirs.moved);
-                    parted.extend(moved.map(|moved| (local, moved)));
-                }
-                // Where it is might only be known on one of them.
-                Entry::Occupied(mut ours) if ours.get().path != theirs.path => {
-                    if let Path::Unknown(_) = theirs.path {
-                        ours.get_mut().path = theirs.path;
-                    }
-                }
-                Entry::Occupied(_) => {}
-                Entry::Vacant(entry) => {
-                    entry.insert(theirs);
-                }
-            }
-        }
-        for (local, (whole, by)) in parted {
-            let why = Ended::Whole {
-                whole,
-                by: Some(by),
-            };
-            let when = Consumption::Sometimes;
-            self.end(local, Consumed { why, when });
+            self.join_parts(local, theirs);
         }
         self
     }
+    /// Records that `local` is part of what `theirs` says on another path to
+    /// here. If that's different, it might be part of any of them, so what
+    /// ends one ends it, and which it is isn't known.
+    fn join_parts(&mut self, local: usize, theirs: Vec<Part>) {
+        let ours = match self.parts.entry(local) {
+            Entry::Vacant(entry) => {
+                entry.insert(theirs);
+                return;
+            }
+            Entry::Occupied(entry) => entry.into_mut(),
+        };
+        if same_parts(ours, &theirs) {
+            return;
+        }
+        for part in theirs {
+            add_part(ours, part);
+        }
+        for part in ours {
+            part.when = When(None);
+        }
+    }
+    /// What a loop that starts with this starts each run with, given what
+    /// each run ends with in `repeats`, for the locals before `first_local`,
+    /// which are declared outside it, or `None` if that's the same. `entered`
+    /// is this once what must be dropped before the loop has been, as
+    /// `Checker::meeting_drops` says.
+    fn repeated(&self, mut entered: Self, repeats: Vec<Self>, first_local: usize) -> Option<Self> {
+        let earlier = Consumption::EarlierRun;
+        for (local, consumed) in &mut entered.consumed {
+            if !self.consumed.contains_key(local) {
+                consumed.when = earlier;
+            }
+        }
+        for (local, taken) in &mut entered.taken {
+            let before = taken_paths(self, *local);
+            for taken in taken {
+                if !before.iter().any(|gone| gone.path == taken.path) {
+                    taken.when = earlier;
+                }
+            }
+        }
+        for flow in repeats {
+            for (local, consumed) in flow.consumed {
+                if local < first_local {
+                    let why = consumed.why;
+                    let consumed = Consumed { why, when: earlier };
+                    entered.consumed.entry(local).or_insert(consumed);
+                }
+            }
+            for (local, parts) in flow.parts {
+                if local < first_local && self.parts.contains_key(&local) {
+                    entered.join_parts(local, parts);
+                }
+            }
+        }
+        let same_taken = self
+            .taken
+            .keys()
+            .chain(entered.taken.keys())
+            .all(|local| taken_paths(self, *local) == taken_paths(&entered, *local));
+        let same = same_taken
+            && self.consumed.len() == entered.consumed.len()
+            && self
+                .parts
+                .iter()
+                .all(|(local, parts)| same_parts(parts, &entered.parts[local]));
+        (!same).then_some(entered)
+    }
     /// Ends the parts of the local `whole` that `let`s and patterns bound, as
     /// `why` says, given what they're part of. Returns the ones that could
-    /// still be used before.
-    fn end_parts(&mut self, whole: usize, why: impl Fn(String) -> Ended) -> Vec<usize> {
+    /// still be used before, along with `whole`.
+    fn end_parts(&mut self, whole: usize, why: impl Fn(String) -> Ended) -> Vec<(usize, usize)> {
         self.end_parts_when(whole, why, Consumption::Always)
     }
     /// Ends parts like `end_parts`, on the paths that `when` says.
@@ -535,19 +809,21 @@ impl Flow {
         whole: usize,
         why: impl Fn(String) -> Ended,
         when: Consumption,
-    ) -> Vec<usize> {
+    ) -> Vec<(usize, usize)> {
         let ended: Vec<_> = self
             .parts
             .iter()
-            .filter(|(_, part)| part.of == whole)
-            .map(|(&local, part)| (local, part.whole.clone()))
+            .filter_map(|(&local, parts)| {
+                let part = parts.iter().find(|part| part.of == whole)?;
+                Some((local, part.whole.clone()))
+            })
             .collect();
         let mut usable = vec![];
-        for (local, whole) in ended {
+        for (local, name) in ended {
             if !self.consumed.contains_key(&local) {
-                usable.push(local);
+                usable.push((local, whole));
             }
-            let why = why(whole);
+            let why = why(name);
             self.end(local, Consumed { why, when });
         }
         usable
@@ -565,6 +841,26 @@ impl Flow {
             }
         }
     }
+}
+
+/// Adds `part` to `parts`, the locals a value might be part of, which only
+/// has one for each place it might be in each.
+fn add_part(parts: &mut Vec<Part>, part: Part) {
+    let same = |other: &&mut Part| other.of == part.of && other.path.is_same(&part.path);
+    match parts.iter_mut().find(same) {
+        Some(other) => other.when = other.when.clone().or(part.when),
+        None => parts.push(part),
+    }
+}
+
+/// Whether `a` and `b` say that a value might be part of the same places, at
+/// the same times.
+fn same_parts(a: &[Part], b: &[Part]) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|a| {
+            b.iter()
+                .any(|b| a.of == b.of && a.path.is_same(&b.path) && a.when == b.when)
+        })
 }
 
 /// What matching a value with patterns borrows or takes, as
@@ -732,45 +1028,77 @@ fn shown(expr: &Expr) -> String {
             args: given,
         } => format!("{callee}{}", args(given)),
         ExprKind::Construct(_) => "Self { ... }".to_string(),
+        ExprKind::Tuple(_) => "(...)".to_string(),
         _ => "...".to_string(),
     }
 }
 
-/// Puts `drops` before each `break` of the loop at `index` in `stmts`, its
-/// block, in the order they're written, taking them from the start of
-/// `drops`, as `Checker::end_loop` gives them.
-pub(super) fn drop_before_breaks(
+/// Puts `drops` before each statement in `stmts`, the block of a loop, that
+/// `leaves` says ends a run of it, such as each `break` that leaves it, in
+/// the order they're written, taking them from the start of `drops`, as
+/// `Checker::end_loop` gives them.
+pub(super) fn drop_before(
     stmts: &mut Vec<ir::Stmt>,
-    index: usize,
+    leaves: &impl Fn(&ir::Stmt) -> bool,
     drops: &mut std::vec::IntoIter<Vec<ir::Stmt>>,
 ) {
     let mut at = 0;
     while at < stmts.len() {
+        if leaves(&stmts[at]) {
+            let dropped = drops.next().unwrap_or_default();
+            let count = dropped.len();
+            stmts.splice(at..at, dropped);
+            at += count + 1;
+            continue;
+        }
         match &mut stmts[at] {
             ir::Stmt::If {
                 then_block,
                 else_block,
                 ..
             } => {
-                drop_before_breaks(then_block, index, drops);
-                drop_before_breaks(else_block, index, drops);
+                drop_before(then_block, leaves, drops);
+                drop_before(else_block, leaves, drops);
             }
             ir::Stmt::Match { arms, .. } => {
                 for arm in arms {
-                    drop_before_breaks(&mut arm.body, index, drops);
+                    drop_before(&mut arm.body, leaves, drops);
                 }
             }
-            ir::Stmt::Loop(body) => drop_before_breaks(body, index, drops),
-            &mut ir::Stmt::Break(broken) if broken == index => {
-                let dropped = drops.next().unwrap_or_default();
-                let count = dropped.len();
-                stmts.splice(at..at, dropped);
-                at += count;
-            }
+            ir::Stmt::Loop(body) => drop_before(body, leaves, drops),
             _ => {}
         }
         at += 1;
     }
+}
+
+/// How each run of a loop's block ends, as `Checker::end_loop` says.
+pub(super) enum Looped {
+    /// Runs after the first start with something else consumed, or something
+    /// part of something else, so its block must be checked again, starting
+    /// with `flow`, which is so for every run once `drops` have run before
+    /// it.
+    Again { flow: Flow, drops: Vec<ir::Stmt> },
+    /// Every run starts the same, once what's dropped at the end of each has
+    /// been.
+    Done {
+        /// What must be dropped before each `break` that leaves it, in the
+        /// order they're written.
+        breaks: Vec<Vec<ir::Stmt>>,
+        /// What must be dropped before each `continue` that starts it again,
+        /// in the order they're written, then at the end of its block, if
+        /// that finishes.
+        repeats: Vec<Vec<ir::Stmt>>,
+    },
+}
+
+/// What's known before something is checked, to check it again, as
+/// `Checker::checkpoint` says.
+pub(super) struct Checkpoint<'a> {
+    function: Option<FnContext<'a>>,
+    functions: usize,
+    callees: usize,
+    evaluated_never: bool,
 }
 
 /// Where the local or top-level value is written that `expr` reads a field
@@ -816,9 +1144,7 @@ pub(super) enum Root {
 /// evaluated, which `Checker::consume` consumes.
 #[derive(Debug, Clone)]
 pub(super) struct Move {
-    root: Root,
-    /// Where it is in `root`.
-    path: Path,
+    place: Place,
     /// Where the value is written, as in `team.members`.
     span: Span,
     /// How messages show it, as it's written.
@@ -856,27 +1182,17 @@ impl<'a> Checker<'a> {
         }
         true
     }
-    /// The local or top-level value that `expr` is, or is part of, as
-    /// `place` says, or `None` if it's a new value, such as the result of a
-    /// call.
-    pub(super) fn root(&mut self, expr: &Expr) -> Option<Root> {
-        self.place(expr).map(|place| place.root)
-    }
     /// Where `expr` is, if it's a local or top-level value, or part of one
-    /// through its fields and the values of methods that return
-    /// `borrowing`, or `None` if it's a new value, such as the result of a
-    /// call.
+    /// through its fields and calls whose values are part of what they're
+    /// given, as `infer_lends` says, or `None` if it's a new value, such as
+    /// the result of any other call.
     pub(super) fn place(&mut self, expr: &Expr) -> Option<Place> {
         // A new value that's been stashed is the local it's in.
         if let Some(function) = &self.cx.current_fn
             && let Some(&local) = function.stashed.get(&expr.span)
         {
             let name = shown(expr);
-            let root = Root::Local { local, name };
-            return Some(Place {
-                root,
-                path: Path::WHOLE,
-            });
+            return Some(Place::whole(Root::Local { local, name }));
         }
         let name = match &expr.kind {
             ExprKind::Var(name) => name.clone(),
@@ -887,21 +1203,26 @@ impl<'a> Checker<'a> {
             ExprKind::Field { receiver, .. } => {
                 let place = self.place(receiver)?;
                 let path = match self.fields_read.get(&(self.cx.file, expr.span)) {
-                    Some(&index) => place.path.step(Step::Field(index)),
+                    Some(&index) => Path::Known(vec![Step::Field(index)]),
                     // It's an error, which has been reported.
                     None => Path::Unknown(shown(expr)),
                 };
-                return Some(Place { path, ..place });
+                return Some(place.then(&path));
             }
-            // A method that returns `borrowing` gives part of its receiver,
-            // like a field.
-            ExprKind::MethodCall { receiver, .. } => {
-                let lent = self.projections.get(&(self.cx.file, expr.span)).cloned()?;
-                let place = self.place(receiver)?;
-                let path = place.path.then(&lent);
-                return Some(Place { path, ..place });
+            ExprKind::MethodCall { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::Tuple(_)
+            | ExprKind::Construct(_) => {
+                let key = (self.cx.file, expr.span);
+                return self.projections.get(&key).cloned().flatten();
             }
-            ExprKind::Paren(value) => return self.place(value),
+            // A tuple with one element is written like a value in brackets.
+            ExprKind::Paren(value) => {
+                return match self.projections.get(&(self.cx.file, expr.span)) {
+                    Some(place) => place.clone(),
+                    None => self.place(value),
+                };
+            }
             _ => return None,
         };
         let root = match self.lookup(&name) {
@@ -912,23 +1233,64 @@ impl<'a> Checker<'a> {
             Ok(Binding::Global(_)) => Root::Global(name.to_string()),
             _ => return None,
         };
-        Some(Place {
-            root,
-            path: Path::WHOLE,
-        })
+        Some(Place::whole(root))
     }
-    /// The local that `local` is part of, or `local` itself if it isn't a
-    /// part, along with where what's at `path` in `local` is in that.
-    fn whole_of(&self, local: usize, path: &Path) -> (usize, Path) {
-        let part = self
+    /// Each local that what's at `path` in `local`, which is called `name`,
+    /// might be part of, which is `local` itself if that isn't part of
+    /// another, and where in that it is.
+    fn whole_of(&self, local: usize, name: &str, path: &Path) -> Vec<Part> {
+        let parts = self
             .cx
             .current_fn
             .as_ref()
             .and_then(|function| function.flow.parts.get(&local));
-        match part {
-            Some(part) => (part.of, part.path.then(path)),
-            None => (local, path.clone()),
+        match parts {
+            Some(parts) => parts
+                .iter()
+                .map(|part| Part {
+                    path: part.path.then(path),
+                    ..part.clone()
+                })
+                .collect(),
+            None => vec![Part {
+                of: local,
+                whole: name.to_string(),
+                path: path.clone(),
+                when: When::always(),
+            }],
         }
+    }
+    /// Each local that what's at `place` might be part of, as `whole_of`
+    /// says, which is empty if it's only part of top-level values.
+    fn owners(&self, place: &Place) -> Vec<Part> {
+        let mut owners = vec![];
+        for Spot { root, path, when } in &place.spots {
+            if let Root::Local { local, name } = root {
+                for part in self.whole_of(*local, name, path) {
+                    let when = when.and(&part.when);
+                    add_part(&mut owners, Part { when, ..part });
+                }
+            }
+        }
+        owners
+    }
+    /// Why what's at `place` can't be consumed, if it might be part of a
+    /// value that's borrowed, along with what that's called.
+    fn borrowed(&self, place: &Place) -> Option<(String, Borrowed)> {
+        place.spots.iter().find_map(|spot| match &spot.root {
+            Root::Local { local, name } => {
+                let function = self.cx.current_fn.as_ref()?;
+                let &borrowed = function.borrowed.get(local)?;
+                Some((name.clone(), borrowed))
+            }
+            Root::Global(name) => Some((name.clone(), Borrowed::TopLevel)),
+        })
+    }
+    /// Whether `expr`, which has just been checked, is borrowed, so it can't
+    /// be consumed.
+    pub(super) fn is_borrowed(&mut self, expr: &Expr) -> bool {
+        self.place(expr)
+            .is_some_and(|place| self.borrowed(&place).is_some())
     }
     /// The value that `expr`, of type `ty`, is about to consume, if it isn't
     /// `Copy` and is part of a local or top-level value, which must be found
@@ -937,17 +1299,21 @@ impl<'a> Checker<'a> {
         if ty.is_none_or(|ty| self.is_copy(ty)) {
             return None;
         }
-        let Place { root, path } = self.place(expr)?;
-        let live = match &root {
-            Root::Local { local, .. } => self.ended(*local, ("", &path), "").is_none(),
-            Root::Global(_) => true,
-        };
+        let place = self.place(expr)?;
+        let live = self.place_ended(&place, "").is_none();
         Some(Move {
-            root,
-            path,
+            place,
             span: expr.span,
             shown: shown(expr),
             live,
+        })
+    }
+    /// The error for using what's at `place`, shown as `name`, if it can't be
+    /// used, as `ended` says of any local it might be part of.
+    fn place_ended(&self, place: &Place, name: &str) -> Option<CheckError> {
+        place.spots.iter().find_map(|spot| match &spot.root {
+            Root::Local { local, name: whole } => self.ended(*local, (whole, &spot.path), name),
+            Root::Global(_) => None,
         })
     }
     /// The error for using what's at `path` in `local`, which is called
@@ -962,117 +1328,159 @@ impl<'a> Checker<'a> {
         {
             return Some(consumed.used(whole.to_string(), consumed.when));
         }
-        let (owner, path) = self.whole_of(local, path);
-        // What a part holds itself can't have changed or gone, unless part of
-        // the part was taken.
-        let held = |taken: &Taken| {
-            copying_out
-                && function
-                    .flow
-                    .parts
-                    .get(&local)
-                    .is_some_and(|part| match &part.path {
-                        Path::Known(steps) => steps.starts_with(&taken.path),
-                        Path::Unknown(_) => true,
-                    })
-        };
-        let taken = function.flow.taken.get(&owner)?;
-        let taken = taken
-            .iter()
-            .find(|taken| path.overlaps(&taken.path) && !held(taken))?;
-        Some(taken.used(name.to_string(), &path, taken.when))
+        let parts = function.flow.parts.get(&local);
+        self.whole_of(local, whole, path).iter().find_map(|owner| {
+            // What a part holds itself can't have changed or gone, unless
+            // part of the part was taken.
+            let part = parts
+                .into_iter()
+                .flatten()
+                .find(|part| copying_out && part.of == owner.of);
+            let held = |taken: &Taken| {
+                part.is_some_and(|part| {
+                    part.path
+                        .steps()
+                        .is_none_or(|steps| steps.starts_with(&taken.path))
+                })
+            };
+            let taken = function.flow.taken.get(&owner.of)?;
+            let taken = taken
+                .iter()
+                .find(|taken| owner.path.overlaps(&taken.path) && !held(taken))?;
+            Some(taken.used(name.to_string(), &owner.path, taken.when))
+        })
     }
     /// Consumes `moved` with what's shown as `by`, such as
     /// `` `List<Int>.append` ``, which must own it. Returns the parts of it
-    /// that consuming it ended, if it's a whole local, for whatever keeps
-    /// them, as `keep_parts` says.
-    pub(super) fn consume(&mut self, moved: Move, by: &str) -> Vec<usize> {
-        let (local, name) = match moved.root {
-            Root::Local { local, name } => (local, name),
-            Root::Global(name) => {
-                let borrowed = Borrowed::TopLevel;
-                self.error(moved.span, CheckError::ConsumedBorrowed { name, borrowed });
-                return vec![];
-            }
-        };
-        let function = self.function();
-        if let Some(&borrowed) = function.borrowed.get(&local) {
+    /// that consuming it ended, if it's a whole local, along with the local,
+    /// for whatever keeps them, as `keep_parts` says.
+    pub(super) fn consume(&mut self, moved: Move, by: &str) -> Vec<(usize, usize)> {
+        if let Some((name, borrowed)) = self.borrowed(&moved.place) {
             self.error(moved.span, CheckError::ConsumedBorrowed { name, borrowed });
             return vec![];
         }
-        let part = function.flow.parts.get(&local).cloned();
-        let (owner, path) = self.whole_of(local, &moved.path);
-        if self.lent_overlaps(owner, &path) {
+        let mut owners = self.owners(&moved.place);
+        if owners
+            .iter()
+            .any(|owner| self.lent_overlaps(owner.of, &owner.path))
+        {
             self.error(moved.span, CheckError::ConsumedWhileLent(moved.shown));
             return vec![];
         }
         // What's left of its local once it's taken out couldn't be dropped.
-        let steps = match path {
-            Path::Known(steps) => steps,
-            Path::Unknown(by) => {
-                let whole = part.map_or(name, |part| part.whole);
-                let name = moved.shown;
-                self.error(moved.span, CheckError::ConsumedUnplaced { name, whole, by });
-                return vec![];
-            }
-        };
+        for owner in &owners {
+            let (name, whole) = (moved.shown.clone(), owner.whole.clone());
+            let error = match &owner.path {
+                Path::Known(_) => continue,
+                Path::Unknown(by) => {
+                    let by = by.clone();
+                    CheckError::ConsumedUnplaced { name, whole, by }
+                }
+                Path::Held => CheckError::ConsumedHolder { name, whole },
+            };
+            self.error(moved.span, error);
+            return vec![];
+        }
+        // Nor could the ones it isn't part of.
+        let known = owners.iter().all(|owner| owner.when.0.is_some());
+        if owners.len() > 1 && !known {
+            let wholes = owners.into_iter().map(|owner| owner.whole).collect();
+            let name = moved.shown;
+            self.error(moved.span, CheckError::ConsumedEither { name, wholes });
+            return vec![];
+        }
         // It was consumed after it was evaluated, such as by another of a
         // call's arguments, so the value being consumed may no longer exist.
         let earlier = match moved.live {
-            true => self.ended(local, (&name, &moved.path), &moved.shown),
+            true => self.place_ended(&moved.place, &moved.shown),
             false => None,
         };
         if let Some(earlier) = earlier {
             self.error(moved.span, earlier);
         }
         let consumed = Consumed::always(Ended::Consumed(by.to_string()));
-        if !steps.is_empty() {
+        let flow = &self.function().flow;
+        // The parts it is, or is part of, and whether it's all of them.
+        let parts: Vec<_> = moved
+            .place
+            .spots
+            .iter()
+            .filter_map(|spot| match &spot.root {
+                Root::Local { local, .. } if flow.parts.contains_key(local) => {
+                    Some((*local, spot.path == Path::WHOLE))
+                }
+                _ => None,
+            })
+            .collect();
+        let several = owners.len() > 1;
+        if several || owners.iter().any(|owner| owner.path != Path::WHOLE) {
+            // If it might be part of any of several, each is only consumed
+            // when it's that one it's part of, and still has it otherwise.
+            for owner in owners {
+                self.take(owner, several, &moved.shown, moved.span, by);
+            }
             // A part taken out of its local is gone, along with what it
             // holds, while one that has part of it taken out still holds
             // the rest.
-            let gone = part.is_some() && moved.path == Path::WHOLE;
-            self.take(owner, steps, moved.shown, moved.span, by);
-            if gone {
-                self.function().flow.consumed.insert(local, consumed);
+            for (local, _) in parts.into_iter().filter(|(_, all)| *all) {
+                let flow = &mut self.function().flow;
+                flow.consumed.insert(local, consumed.clone());
             }
             return vec![];
         }
+        let Some(owner) = owners.pop() else {
+            return vec![];
+        };
         let flow = &mut self.function().flow;
-        flow.consumed.insert(local, consumed.clone());
+        for (local, _) in &parts {
+            flow.consumed.insert(*local, consumed.clone());
+        }
         // Consuming all of the local a part is part of consumes the local,
         // along with its other parts.
-        if part.is_some() {
-            flow.end(owner, consumed);
+        match parts.is_empty() {
+            true => {
+                flow.consumed.insert(owner.of, consumed);
+            }
+            false => flow.end(owner.of, consumed),
         }
-        let ended = self.end_parts(owner, Some(by));
+        let ended = self.end_parts(owner.of, Some(by));
         // Parts of the local a part is part of overlap it in ways that
         // aren't tracked, so nothing can keep them.
-        match part {
-            Some(_) => vec![],
-            None => ended,
+        match parts.is_empty() {
+            true => ended,
+            false => vec![],
         }
     }
-    /// Records that what's at `steps` in `local`, which is shown as `shown`,
-    /// written at `span`, was consumed by what `by` shows, leaving the rest
-    /// of `local` there, which it still drops. Only the file declaring a type
-    /// that implements `Drop` itself can take its values apart, since that
-    /// stops them being dropped as it says.
-    fn take(&mut self, local: usize, steps: Vec<Step>, shown: String, span: Span, by: &str) {
-        let ty = self.function().locals[local].clone();
+    /// Records that what's part of `owner`, which is shown as `shown`, written
+    /// at `span`, was consumed by what `by` shows, leaving the rest of that
+    /// local there, which it still drops. If it might be part of `several`,
+    /// that's only when `owner` says it's part of it. Only the file declaring
+    /// a type that implements `Drop` itself can take its values apart, since
+    /// that stops them being dropped as it says.
+    fn take(&mut self, owner: Part, several: bool, shown: &str, span: Span, by: &str) {
+        let Path::Known(path) = owner.path else {
+            return;
+        };
+        let ty = self.function().locals[owner.of].clone();
         if let Some(ty) = ty
-            && let Some(ty) = self.drops_itself(ty, &steps)
+            && let Some(ty) = self.drops_itself(ty, &path)
         {
-            self.error(span, CheckError::TakenApart { name: shown, ty });
+            let name = shown.to_string();
+            self.error(span, CheckError::TakenApart { name, ty });
             return;
         }
         let taken = Taken {
-            path: steps,
-            shown,
+            path,
+            shown: shown.to_string(),
             by: by.to_string(),
-            when: Consumption::Always,
+            when: match several {
+                true => Consumption::Sometimes,
+                false => Consumption::Always,
+            },
+            only: owner.when.0.filter(|_| several),
         };
         let flow = &mut self.function().flow;
-        flow.taken.entry(local).or_default().push(taken);
+        flow.taken.entry(owner.of).or_default().push(taken);
     }
     /// The first type outside the file declaring it, of `ty` and the types
     /// of what's at each of `steps` in a value of it before the last, that
@@ -1095,8 +1503,9 @@ impl<'a> Checker<'a> {
     }
     /// Ends the parts of the local `whole` that `let`s and patterns bound,
     /// since `whole` was consumed by what `by` shows, or given a new value if
-    /// that's `None`. Returns the ones that could still be used before.
-    fn end_parts(&mut self, whole: usize, by: Option<&str>) -> Vec<usize> {
+    /// that's `None`. Returns the ones that could still be used before, along
+    /// with `whole`.
+    fn end_parts(&mut self, whole: usize, by: Option<&str>) -> Vec<(usize, usize)> {
         let by = by.map(str::to_string);
         self.function().flow.end_parts(whole, |whole| Ended::Whole {
             whole,
@@ -1106,17 +1515,28 @@ impl<'a> Checker<'a> {
     /// Makes the parts that `kept` keeps parts of `local`, called `name`,
     /// which holds what keeps them, so they can be used again. Where they
     /// are in it is only known if it's the value they were part of, moved.
+    /// One that might be part of something else too still can't be used if
+    /// that's gone, including if it's the value `local` had before.
     pub(super) fn keep_parts(&mut self, kept: Kept, local: usize, name: &str) {
         let flow = &mut self.function().flow;
-        for kept_part in kept.parts {
+        for (kept_part, of) in kept.parts {
+            let Some(parts) = flow.parts.get_mut(&kept_part) else {
+                continue;
+            };
+            let gone = |part: &Part| part.of == local || flow.consumed.contains_key(&part.of);
+            if parts.iter().any(|part| part.of != of && gone(part)) {
+                continue;
+            }
             flow.consumed.remove(&kept_part);
-            if let Some(part) = flow.parts.get_mut(&kept_part) {
-                let whole = std::mem::replace(&mut part.whole, name.to_string());
-                part.of = local;
-                if !kept.moved {
-                    part.path = Path::Unknown(kept.by.clone());
+            for mut part in std::mem::take(parts) {
+                if part.of == of {
+                    part.of = local;
+                    part.whole = name.to_string();
+                    if !kept.moved {
+                        part.path = Path::Unknown(kept.by.clone());
+                    }
                 }
-                part.moved = Some((whole, kept.by.clone()));
+                add_part(parts, part);
             }
         }
     }
@@ -1437,7 +1857,10 @@ impl<'a> Checker<'a> {
             span: pattern.span,
             ..Name::new(name)
         };
-        if let Ok(Binding::Value { local, .. }) = self.lookup(&binding) {
+        // One that's part of something else isn't what holds them.
+        if let Ok(Binding::Value { local, .. }) = self.lookup(&binding)
+            && !self.function().flow.parts.contains_key(&local)
+        {
             self.keep_parts(kept, local, name);
         }
     }
@@ -1488,13 +1911,11 @@ impl<'a> Checker<'a> {
             return;
         }
         if self.cx.current_fn.is_some()
-            && let Some(Place {
-                root: Root::Local { local, .. },
-                path,
-            }) = self.place(expr)
+            && let Some(place) = self.place(expr)
         {
-            let lent = self.whole_of(local, &path);
-            self.function().lent.push(lent);
+            let owners = self.owners(&place);
+            let lent = owners.into_iter().map(|owner| (owner.of, owner.path));
+            self.function().lent.extend(lent);
         }
     }
     /// Checks a call with `check`, so what its operands borrow is only
@@ -1542,10 +1963,14 @@ impl<'a> Checker<'a> {
         index: Option<usize>,
         span: Span,
     ) {
-        let Some(Place {
+        let root = self
+            .place(receiver)
+            .and_then(|place| place.spots.into_iter().next());
+        let Some(Spot {
             root: Root::Local { local, name },
             path,
-        }) = self.place(receiver)
+            ..
+        }) = root
         else {
             return;
         };
@@ -1578,7 +2003,7 @@ impl<'a> Checker<'a> {
             self.error(span, error);
             return;
         }
-        let (owner, owned) = self.whole_of(local, path);
+        let owners = self.whole_of(local, whole, path);
         let function = self.function();
         let copying_out = function.copying_out == Some(local);
         // If a loop around it consumes it after this, this use comes after
@@ -1594,9 +2019,12 @@ impl<'a> Checker<'a> {
                     .or_insert_with(|| (name.to_string(), span));
             }
             // So does one that takes part of it.
-            if !copying_out && owner < outer.first_local && !reassigned[index].contains(&owner) {
-                let used = (owner, owned.clone(), name.to_string(), span);
-                outer.used.push(used);
+            for owner in &owners {
+                let outside = owner.of < outer.first_local;
+                if !copying_out && outside && !reassigned[index].contains(&owner.of) {
+                    let used = (owner.of, owner.path.clone(), name.to_string(), span);
+                    outer.used.push(used);
+                }
             }
         }
     }
@@ -1719,9 +2147,10 @@ impl<'a> Checker<'a> {
     /// Makes `bound`, the locals that `bindings` in a pattern bound from a
     /// value at `place`, found before they were declared, along with where
     /// each is in that value, part of it, as `bind_parts_of` says, if they're
-    /// `let`s. A `var` can be changed, so it needs a value of its own, and
-    /// takes what it binds out of the value instead, consuming it, as
-    /// `var name = value` does, unless it's `Copy`. Nothing else has a new
+    /// `let`s, or if it's borrowed. Otherwise, a `var` can be changed, so it
+    /// needs a value of its own, and takes what it binds out of the value
+    /// instead, consuming it, as `var name = value` does, unless it's `Copy`.
+    /// Nothing else has a new
     /// value, without a place, so what's bound from that is already theirs.
     fn bind_pattern(
         &mut self,
@@ -1729,10 +2158,13 @@ impl<'a> Checker<'a> {
         bound: Vec<(usize, Path)>,
         bindings: &[(&str, Mutability, Span)],
     ) {
+        let borrowed = place
+            .as_ref()
+            .is_some_and(|place| self.borrowed(place).is_some());
         let (lets, vars): (Vec<_>, Vec<_>) = bound
             .into_iter()
             .zip(bindings)
-            .partition(|(_, (_, mutability, _))| *mutability == Mutability::Let);
+            .partition(|(_, (_, mutability, _))| borrowed || *mutability == Mutability::Let);
         let lets = lets.into_iter().map(|(bound, _)| bound).collect();
         self.bind_parts_of(place.clone(), lets);
         let Some(place) = place else {
@@ -1746,8 +2178,7 @@ impl<'a> Checker<'a> {
             // Using what it matched was checked when it was matched, which
             // was just before.
             let moved = Move {
-                root: place.root.clone(),
-                path: place.path.then(&inner),
+                place: place.clone().then(&inner),
                 span: *span,
                 shown: name.to_string(),
                 live: false,
@@ -1774,63 +2205,112 @@ impl<'a> Checker<'a> {
             .filter(|(.., ty)| ty.as_ref().is_some_and(|ty| !self.is_copy(ty)))
             .map(|(local, path, _)| (local, path))
             .collect();
-        let (local, name, path) = match place {
-            Some(Place {
-                root: Root::Local { local, name },
-                path,
-            }) if !bound.is_empty() => (local, name, path),
-            Some(Place {
-                root: Root::Global(_),
-                ..
-            }) => {
-                let function = self.function();
-                for (local, _) in bound {
-                    function.borrowed.insert(local, Borrowed::Part);
-                }
-                return;
-            }
-            _ => return,
+        let Some(place) = place else {
+            return;
         };
+        let borrowed = self.borrowed(&place).is_some();
         // Part of a part of a local is part of that local.
-        let (of, path) = self.whole_of(local, &path);
+        let owners = self.owners(&place);
         let function = self.function();
-        let borrowed = function.borrowed.contains_key(&local);
-        let whole = match function.flow.parts.get(&local) {
-            Some(part) => part.whole.clone(),
-            None => name,
-        };
         for (local, inner) in bound {
             if borrowed {
                 function.borrowed.insert(local, Borrowed::Part);
             }
-            let part = Part {
-                of,
-                whole: whole.clone(),
-                path: path.then(&inner),
-                moved: None,
-            };
-            function.flow.parts.insert(local, part);
+            let parts = owners.iter().map(|owner| Part {
+                path: owner.path.then(&inner),
+                ..owner.clone()
+            });
+            function.flow.parts.insert(local, parts.collect());
         }
     }
-    /// Whether `value`, of type `ty`, which has just been checked, is part of
-    /// `self`, which a method that borrows it hasn't consumed, and isn't
-    /// `Copy`.
-    pub(super) fn part_of_self(&mut self, value: &Expr, ty: Option<&Type>) -> bool {
-        let Some(Move {
-            root: Root::Local { local, .. },
-            ..
-        }) = self.moved(value, ty)
-        else {
-            return false;
+    /// Gives `local`, a `var` that borrows, as `decl_type` says, a new value,
+    /// `value`, which has just been checked, is of type `ty`, and compiles to
+    /// `lowered`, returning what that compiles to then. It's part of whatever
+    /// `value` is part of instead, without consuming that. A new value is
+    /// kept in a local of its own, as `stash` says, so it's dropped when this
+    /// scope ends, after which the `var` can't be used.
+    pub(super) fn borrow_again(
+        &mut self,
+        local: usize,
+        value: &Expr,
+        ty: Option<&Type>,
+        lowered: ir::Expr,
+    ) -> ir::Expr {
+        let lowered = self.stash(value, ty, lowered);
+        let owners = match self.place(value) {
+            Some(place) => self.owners(&place),
+            None => vec![],
         };
-        let function = self.function();
-        function.borrowed.contains_key(&local)
-            && function
-                .flow
-                .parts
-                .get(&local)
-                .map_or(local, |part| part.of)
-                == SELF
+        // In a loop, the tags that say which it's part of could be from
+        // different runs, so that isn't tracked.
+        let parts = owners.into_iter().map(|part| Part {
+            when: When(None),
+            ..part
+        });
+        let parts = parts.collect();
+        self.reassign(local);
+        self.function().flow.parts.insert(local, parts);
+        lowered
+    }
+    /// Gives `value`, which has just been checked and is of type `ty`, to
+    /// something that's being built, which is shown as `by`, consuming it. If
+    /// it can't be consumed, since it's borrowed, or where it is isn't known,
+    /// what's being built borrows it instead, so where it is is returned, for
+    /// `view`, and nothing can consume it until `forget_lent` is called.
+    pub(super) fn hold(&mut self, value: &Expr, ty: Option<&Type>, by: &str) -> Option<Place> {
+        if self.cx.current_fn.is_some()
+            && ty.is_some_and(|ty| !self.is_copy(ty))
+            && let Some(place) = self.place(value)
+        {
+            let owners = self.owners(&place);
+            let known = owners.iter().all(|owner| {
+                owner.path.steps().is_some() && (owners.len() == 1 || owner.when.0.is_some())
+            });
+            if owners.is_empty() || !known || self.borrowed(&place).is_some() {
+                self.lend(value, ty);
+                return Some(place);
+            }
+        }
+        self.consume_expr(value, ty, by);
+        None
+    }
+    /// Records that what's built at `span` is only a view of what it's built
+    /// around, if any of `values` was only borrowed, as `held` says, where
+    /// `hold` gave it. So it's part of all of that, though it's not somewhere
+    /// in it, and it can't be consumed. The others, of types `types`, which
+    /// compile to `lowered`, are its own, but it never drops them, so they're
+    /// kept in locals which do.
+    pub(super) fn view<'e>(
+        &mut self,
+        span: Span,
+        held: Vec<Option<Place>>,
+        values: impl Iterator<Item = &'e Expr>,
+        types: &[Option<Type>],
+        lowered: &mut [ir::Expr],
+    ) {
+        let mut place = None;
+        if held.iter().any(Option::is_some) {
+            let mut spots = vec![];
+            for (index, (held, value)) in held.into_iter().zip(values).enumerate() {
+                if let Some(held) = held {
+                    spots.extend(held.then(&Path::Held).spots);
+                } else if let Some(ty) = &types[index]
+                    && !self.is_copy(ty)
+                {
+                    let local = self.hidden_local(ty.clone());
+                    let value_expr = std::mem::replace(&mut lowered[index], ir::Expr::Error);
+                    lowered[index] = ir::Expr::Stash {
+                        local,
+                        value: Box::new(value_expr),
+                    };
+                    let name = shown(value);
+                    let own = Place::whole(Root::Local { local, name });
+                    spots.extend(own.then(&Path::Held).spots);
+                }
+            }
+            place = Some(Place { spots });
+        }
+        self.projections.insert((self.cx.file, span), place);
     }
     /// Checks `value`, the value matched with patterns, which consumes
     /// nothing itself, as `matched` says.
@@ -2007,43 +2487,424 @@ impl<'a> Checker<'a> {
         };
         (pattern, self.drop_locals(&bound, true))
     }
-    /// Checks `value`, of type `ty`, returned by a method that returns
-    /// `borrowing`, whose callers borrow it as part of what they called it
-    /// on. So it can be part of `self`, but not of anything else that's
-    /// borrowed, which could stop existing while they still have it. A
-    /// value of its own is consumed, as `return` usually does, and given
-    /// away like a new one. Records where in `self` it is, if that's known,
-    /// for `returned_place`.
-    pub(super) fn return_borrowed(&mut self, value: &Expr, ty: Option<&Type>) {
+    /// Checks `value`, of type `ty`, which the function being checked returns.
+    /// Part of what it borrows from its callers is still theirs, so they
+    /// borrow what it returns from that, which is recorded in
+    /// `FnContext::lends`, and anything else is given away, so it's consumed.
+    ///
+    /// Traits don't say what their functions lend, unless they return
+    /// `borrowing`, so what implements one can only return what it can give
+    /// away. A method that returns `borrowing` only returns part of `self`,
+    /// and what else it returns is given away as though it were.
+    ///
+    /// If it can return part of several things, or a value of its own, callers
+    /// need to know which it was, so this returns what works that out, once
+    /// `value` has been evaluated, along with the tag that says so.
+    pub(super) fn return_value(
+        &mut self,
+        value: &Expr,
+        ty: Option<&Type>,
+    ) -> (Vec<ir::Stmt>, ir::Expr) {
+        let returns_borrowed = self.function().returns_borrowed;
+        let own_tag = self.function().sources.own_tag();
         let Some(moved) = self.moved(value, ty) else {
-            self.function().returned.push(None);
-            return;
+            self.function().lends.give(returns_borrowed);
+            return (vec![], self.tag_value(own_tag));
         };
-        let name = match &moved.root {
-            Root::Local { local, name } => {
-                let (owner, path) = self.whole_of(*local, &moved.path);
-                let function = self.function();
-                if owner == SELF {
-                    let place = match path {
-                        Path::Known(steps) => Some(steps),
-                        Path::Unknown(_) => None,
-                    };
-                    function.returned.push(place);
-                    return;
-                }
-                function.returned.push(None);
-                if !function.borrowed.contains_key(local) {
-                    self.consume(moved, "`return`");
-                    return;
-                }
-                name.clone()
+        // A `var` that borrows doesn't have what it's part of to give away.
+        let borrows = self.borrowed(&moved.place).is_some();
+        let owners = self.owners(&moved.place);
+        let function = self.function();
+        let (lent, others): (Vec<_>, Vec<_>) = owners
+            .into_iter()
+            .partition(|owner| function.borrowed.contains_key(&owner.of));
+        let failed = (vec![], ir::Expr::Error);
+        if !lent.is_empty() && !function.can_lend {
+            self.error(moved.span, CheckError::ReturnedInTraitFn(moved.shown));
+            return failed;
+        }
+        if lent.is_empty() && !borrows {
+            // It never returns if it's part of nothing.
+            if !others.is_empty() {
+                self.consume(moved, "`return`");
+                self.function().lends.give(returns_borrowed);
             }
-            Root::Global(name) => {
-                self.function().returned.push(None);
-                name.clone()
+            return (vec![], self.tag_value(own_tag));
+        }
+        if returns_borrowed && let Some(other) = lent.iter().find(|owner| owner.of != SELF) {
+            let name = self.root_in(&moved.place, other.of);
+            self.error(moved.span, CheckError::ReturnedBorrowed(name));
+            return failed;
+        }
+        // It can be given away when it's one of these, as long as what called
+        // this can tell. Otherwise, it's dropped before they can use it.
+        let given_away = |owner: &Part| owner.path.steps().is_some() && owner.when.0.is_some();
+        if let Some(other) = others
+            .iter()
+            .find(|owner| returns_borrowed || lent.is_empty() || !given_away(owner))
+        {
+            let is_tagged = function.tagged.contains_key(&other.of);
+            let whole = (!is_tagged).then(|| other.whole.clone());
+            let name = moved.shown;
+            self.error(moved.span, CheckError::ReturnedPart { name, whole });
+            return failed;
+        }
+        let mut tags: Vec<(usize, When)> = vec![];
+        for owner in others {
+            tags.push((own_tag, owner.when.clone()));
+            self.function().lends.owned = true;
+            self.take(owner, true, &moved.shown, moved.span, "`return`");
+        }
+        // Wherever it isn't known to be is one source, since it can't be
+        // consumed whichever of them it is.
+        let mut unknown = Source::new();
+        let mut sources = vec![];
+        for owner in lent {
+            match owner.path {
+                Path::Known(steps) if owner.when.0.is_some() => {
+                    sources.push((Source::from([(owner.of, Some(steps))]), Some(owner.when)));
+                }
+                _ => {
+                    unknown.insert(owner.of, None);
+                }
             }
+        }
+        if !unknown.is_empty() {
+            sources.push((unknown, None));
+        }
+        let mut otherwise = None;
+        for (source, when) in sources {
+            let tag = self.function().sources.tag(&source);
+            let sources = BTreeSet::from([source]);
+            let lends = Lends {
+                sources,
+                owned: false,
+            };
+            self.function().lends.join(lends, returns_borrowed);
+            match when {
+                Some(when) => tags.push((tag, when)),
+                None => otherwise = Some(tag),
+            }
+        }
+        self.returned_tag(tags, otherwise)
+    }
+    /// The tag for a returned value, which is each of `tags` when that says,
+    /// or `otherwise` if it's given, along with what works it out.
+    fn returned_tag(
+        &mut self,
+        mut tags: Vec<(usize, When)>,
+        otherwise: Option<usize>,
+    ) -> (Vec<ir::Stmt>, ir::Expr) {
+        let otherwise = match otherwise.or_else(|| tags.pop().map(|(tag, _)| tag)) {
+            Some(tag) if self.function().returns_tagged.is_some() => tag,
+            _ => return (vec![], ir::Expr::Error),
         };
-        self.error(moved.span, CheckError::ReturnedBorrowed(name));
+        tags.retain(|(tag, _)| *tag != otherwise);
+        if tags.is_empty() {
+            return (vec![], self.tag_value(otherwise));
+        }
+        let local = self.push_local(Some(self.std_type(TAG_TYPE)));
+        let mut lowered = vec![ir::Stmt::Assign {
+            local,
+            value: self.tag_value(otherwise),
+        }];
+        for (tag, when) in tags {
+            let value = self.tag_value(tag);
+            let assign = ir::Stmt::Assign { local, value };
+            lowered.extend(self.when_tagged(&when.0.unwrap_or_default(), vec![assign]));
+        }
+        (lowered, ir::Expr::Local(local))
+    }
+    /// A tag of `tag`.
+    fn tag_value(&self, tag: usize) -> ir::Expr {
+        ir::Expr::Int {
+            value: tag as u64,
+            ty: self.std_type(TAG_TYPE).id,
+        }
+    }
+    /// What the local is called that made what's at `place` part of `owner`,
+    /// for messages.
+    fn root_in(&self, place: &Place, owner: usize) -> String {
+        let root = place.spots.iter().find_map(|spot| match &spot.root {
+            Root::Local { local, name } => self
+                .whole_of(*local, name, &spot.path)
+                .iter()
+                .any(|part| part.of == owner)
+                .then(|| name.clone()),
+            Root::Global(_) => None,
+        });
+        root.unwrap_or_default()
+    }
+    /// What the function at `index` in `functions` lends its callers, as its
+    /// body says. One without a body that returns `borrowing` doesn't say
+    /// where in `self` what it returns is.
+    pub(super) fn lends_of(&self, index: usize) -> Lends {
+        match self.lends.get(&index) {
+            Some(lends) => lends.clone(),
+            None if self.functions[index].returns_borrowed => Lends::part_of_self(),
+            None => Lends::nothing(),
+        }
+    }
+    /// Works out what each function in `pending` lends its callers, whose
+    /// bodies say, as `return_value` finds, since checking a call to one needs
+    /// to know. What one lends can depend on what others do, or on itself, so
+    /// they start out lending nothing, and never returning, and their bodies
+    /// are checked, forgetting the errors, until nothing more is found.
+    pub(super) fn infer_lends(&mut self, pending: &[(usize, Pending<'a>)]) {
+        let pending: Vec<_> = pending
+            .iter()
+            .filter_map(|(file, pending)| match pending {
+                Pending::Fn { index, .. } if self.might_lend(*index) => {
+                    Some((*index, *file, pending))
+                }
+                _ => None,
+            })
+            .collect();
+        for (index, ..) in &pending {
+            self.lends.insert(*index, Lends::default());
+        }
+        loop {
+            let mut changed = false;
+            for &(index, file, body) in &pending {
+                self.cx.file = file;
+                let (functions, callees) = (self.functions.len(), self.callees.len());
+                let (found, _) = self.trial(|checker| checker.pending_fn(body));
+                self.undeclare(functions, callees);
+                let returns_borrowed = self.functions[index].returns_borrowed;
+                let lends = self.lends.entry(index).or_default();
+                let before = lends.clone();
+                lends.join(found, returns_borrowed);
+                changed |= *lends != before;
+            }
+            if !changed {
+                break;
+            }
+        }
+        // One that never returns is like any other function without a body
+        // that says.
+        for (index, ..) in pending {
+            if self.lends.get(&index) == Some(&Lends::default()) {
+                self.lends.remove(&index);
+            }
+        }
+    }
+    /// Forgets the functions declared since there were `functions` of them, and
+    /// what's been called since there were `callees`, since what declares and
+    /// calls them will be checked again, which declares them again.
+    fn undeclare(&mut self, functions: usize, callees: usize) {
+        self.functions.truncate(functions);
+        self.lowered_functions.truncate(functions);
+        self.callees.truncate(callees);
+        self.callee_ids.retain(|_, callee| *callee < callees);
+        self.lends.retain(|index, _| *index < functions);
+    }
+    /// What's known now, for `restart`.
+    pub(super) fn checkpoint(&self) -> Checkpoint<'a> {
+        Checkpoint {
+            function: self.cx.current_fn.clone(),
+            functions: self.functions.len(),
+            callees: self.callees.len(),
+            evaluated_never: self.evaluated_never,
+        }
+    }
+    /// Goes back to what was known at `checkpoint`, but with what's consumed
+    /// as `flow` says, to check what's been checked since again. The locals
+    /// it declared still exist, since what drops some of what it dropped can
+    /// use them.
+    pub(super) fn restart(&mut self, checkpoint: Checkpoint<'a>, flow: Flow) {
+        self.undeclare(checkpoint.functions, checkpoint.callees);
+        self.evaluated_never = checkpoint.evaluated_never;
+        let locals = std::mem::take(&mut self.function().locals);
+        self.cx.current_fn = checkpoint.function.map(|function| FnContext {
+            locals,
+            flow,
+            ..function
+        });
+    }
+    /// Whether the function at `index` in `functions` borrows something that
+    /// what it returns could be part of, as far as its signature says.
+    fn might_lend(&self, index: usize) -> bool {
+        let signature = &self.functions[index];
+        signature.returns_borrowed
+            || self.can_lend(index)
+                && signature
+                    .returns
+                    .as_ref()
+                    .is_some_and(|returns| !self.is_copy(returns))
+    }
+    /// Whether the function at `index` in `functions` can return part of what
+    /// it borrows. One that implements a trait's can't, unless it returns
+    /// `borrowing`, since code that only knows of the trait couldn't tell.
+    pub(super) fn can_lend(&self, index: usize) -> bool {
+        self.functions[index].returns_borrowed
+            || !self
+                .implementations
+                .values()
+                .any(|implementation| implementation.functions.values().any(|f| *f == index))
+    }
+    /// The type that a function returns rather than `ty`, if what it returns
+    /// can be part of several things, or a value of its own, as well as part
+    /// of something: a tuple of the value and a tag saying which it was, so
+    /// whoever calls it can tell what to drop.
+    pub(super) fn tagged_type(&mut self, ty: Type) -> Type {
+        let element = |label: &str, ty| TupleElementType {
+            label: Some(label.to_string()),
+            ty,
+        };
+        let tag = self.std_type(TAG_TYPE);
+        self.tuple_type(vec![element("value", ty), element("tag", tag)], None)
+    }
+    /// Adds a local of type `ty` that nothing in the program sees, which is
+    /// dropped once the statement being checked has run, unless something's
+    /// still part of it, as `drop_temps` says.
+    fn hidden_local(&mut self, ty: Type) -> usize {
+        let local = self.push_local(Some(ty));
+        let function = self.function();
+        let scope = function.statement_scope;
+        function.drops[scope].push(local);
+        function.temps.push(local);
+        local
+    }
+    /// Reads the value, of type `ty`, that `call` gives along with a tag, as
+    /// `tagged_type` says, which is `own` if it's a value of its own. In a
+    /// function, what it gives is kept in a local, which is returned too, so
+    /// the tag can be read, and the value dropped if it's its own.
+    fn tagged(
+        &mut self,
+        call: ir::Expr,
+        ty: &Type,
+        own: Option<usize>,
+    ) -> (ir::Expr, Option<usize>) {
+        let tuple = self.tagged_type(ty.clone());
+        let read = |receiver| ir::Expr::Field {
+            receiver: Box::new(receiver),
+            group: tuple.id,
+            index: 0,
+        };
+        if self.cx.current_fn.is_none() || self.is_copy(ty) {
+            return (read(call), None);
+        }
+        let local = self.hidden_local(tuple.clone());
+        let value = Box::new(call);
+        let lowered = read(ir::Expr::Stash { local, value });
+        let tagged = Tagged { ty: tuple, own };
+        self.function().tagged.insert(local, tagged);
+        (lowered, Some(local))
+    }
+    /// What runs `body` when any of `tags` say, reading the tags in the locals
+    /// they name.
+    fn when_tagged(&self, tags: &[Tags], body: Vec<ir::Stmt>) -> Vec<ir::Stmt> {
+        if body.is_empty() {
+            return vec![];
+        }
+        let tag_ty = self.std_type(TAG_TYPE).id;
+        let function = self.cx.current_fn.as_ref();
+        let tagged = &function.expect("only functions have locals").tagged;
+        let mut lowered = vec![];
+        for tags in tags {
+            let mut body = body.clone();
+            for (local, tag) in tags {
+                let matching = ir::MatchArm {
+                    pattern: ir::Pattern::Int(*tag as u64),
+                    body,
+                };
+                let otherwise = ir::MatchArm {
+                    pattern: ir::Pattern::Any,
+                    body: vec![],
+                };
+                body = vec![ir::Stmt::Match {
+                    value: ir::Expr::Field {
+                        receiver: Box::new(ir::Expr::Local(*local)),
+                        group: tagged[local].ty.id,
+                        index: 1,
+                    },
+                    ty: tag_ty,
+                    arms: vec![matching, otherwise],
+                }];
+            }
+            lowered.extend(body);
+        }
+        lowered
+    }
+    /// What runs `body` unless any of `tags` say, like `when_tagged`.
+    fn unless_tagged(&mut self, tags: &[Tags], body: Vec<ir::Stmt>) -> Vec<ir::Stmt> {
+        if body.is_empty() {
+            return vec![];
+        }
+        let local = self.push_local(Some(self.std_type("Bool")));
+        let assign = |value| ir::Stmt::Assign {
+            local,
+            value: ir::Expr::Bool(value),
+        };
+        let mut lowered = vec![assign(false)];
+        lowered.extend(self.when_tagged(tags, vec![assign(true)]));
+        lowered.push(ir::Stmt::If {
+            cond: ir::Expr::Local(local),
+            then_block: vec![],
+            else_block: body,
+        });
+        lowered
+    }
+    /// Records what the call at `span`, to what's shown as `by`, gives, of
+    /// type `returns`, is part of, where the function called lends `lends`,
+    /// and was given values at the places `given`, starting with its receiver
+    /// if it's a method. A new value, or one that's `Copy`, has no place.
+    /// Returns what the call, which compiles to `call`, compiles to then.
+    pub(super) fn project(
+        &mut self,
+        (call, returns): (ir::Expr, Option<&Type>),
+        lends: Lends,
+        given: &[Option<Place>],
+        by: &str,
+        span: Span,
+    ) -> ir::Expr {
+        let Some(returns) = returns else {
+            return call;
+        };
+        let own = lends.owned.then(|| lends.own_tag());
+        let (call, tagged) = match lends.is_tagged() {
+            true => self.tagged(call, returns, own),
+            false => (call, None),
+        };
+        if self.is_copy(returns) || lends.sources.is_empty() && lends.owned {
+            return call;
+        }
+        let never_returns = lends.sources.is_empty();
+        let when = |tag| match tagged {
+            Some(local) => When(Some(vec![vec![(local, tag)]])),
+            None => When::always(),
+        };
+        let mut spots = vec![];
+        for (tag, source) in lends.sources.iter().enumerate() {
+            for (param, steps) in source {
+                let Some(Some(place)) = given.get(*param) else {
+                    continue;
+                };
+                let path = match steps {
+                    Some(steps) => Path::Known(steps.clone()),
+                    None => Path::Unknown(format!("`{by}`")),
+                };
+                for mut spot in place.clone().then(&path).spots {
+                    spot.when = spot.when.and(&when(tag));
+                    spots.push(spot);
+                }
+            }
+        }
+        if let Some(local) = tagged
+            && let Some(own) = own
+        {
+            let name = format!("{by}(...)");
+            spots.push(Spot {
+                root: Root::Local { local, name },
+                path: Path::Known(vec![TAGGED_VALUE]),
+                when: when(own),
+            });
+        }
+        if never_returns || !spots.is_empty() {
+            let place = Some(Place { spots });
+            self.projections.insert((self.cx.file, span), place);
+        }
+        call
     }
     /// Starts a scope, whose locals are dropped when `exit_scope` ends it.
     pub(super) fn enter_scope(&mut self) {
@@ -2133,22 +2994,48 @@ impl<'a> Checker<'a> {
     /// `taken` in it, which has been taken out of it. The `drop` of an
     /// `impl` of `Drop` drops what its `self` holds instead, since dropping
     /// `self` would run it again.
-    pub(super) fn drop_local(&mut self, local: usize, taken: &[Vec<Step>]) -> Vec<ir::Stmt> {
+    pub(super) fn drop_local(&mut self, local: usize, taken: &[Gone]) -> Vec<ir::Stmt> {
         let function = self.function();
         let ty = function.locals[local]
             .clone()
             .expect("only locals of known types are dropped");
         let value = ir::Expr::Local(local);
+        if function.tagged.contains_key(&local) {
+            return self.when_own(local, |checker| checker.drop_held(value, &ty, taken));
+        }
         match function.drops_self && local == SELF {
             true => self.drop_held(value, &ty, taken),
             false => self.drop_rest(value, &ty, taken),
         }
     }
+    /// What `drop` drops in `local`, which, if it holds a value that a call
+    /// gave with a tag, as `tagged` says, is only when that's its own.
+    fn when_own(
+        &mut self,
+        local: usize,
+        drop: impl FnOnce(&mut Self) -> Vec<ir::Stmt>,
+    ) -> Vec<ir::Stmt> {
+        match self.function().tagged.get(&local).map(|tagged| tagged.own) {
+            None => drop(self),
+            Some(None) => vec![],
+            Some(Some(own)) => {
+                let dropped = drop(self);
+                self.when_tagged(&[vec![(local, own)]], dropped)
+            }
+        }
+    }
     /// What drops `value`, of type `ty`, apart from what's at each of
     /// `taken` in it, which has been taken out of it.
-    fn drop_rest(&mut self, value: ir::Expr, ty: &Type, taken: &[Vec<Step>]) -> Vec<ir::Stmt> {
-        if self.is_copy(ty) || taken.iter().any(Vec::is_empty) {
+    fn drop_rest(&mut self, value: ir::Expr, ty: &Type, taken: &[Gone]) -> Vec<ir::Stmt> {
+        if self.is_copy(ty) || taken.iter().any(Gone::is_everything) {
             return vec![];
+        }
+        // All of it might have been taken, unless its tags say otherwise.
+        if let Some(at) = taken.iter().position(|gone| gone.path.is_empty()) {
+            let mut taken = taken.to_vec();
+            let only = taken.remove(at).only.unwrap_or_default();
+            let dropped = self.drop_rest(value, ty, &taken);
+            return self.unless_tagged(&only, dropped);
         }
         if taken.is_empty() {
             return vec![drop_stmt(value, ty.id)];
@@ -2161,10 +3048,14 @@ impl<'a> Checker<'a> {
     /// type's own `drop` would do: a group's fields, a tuple's elements, or
     /// the value of a choice's option, apart from what's at each of `taken`
     /// in it, which has been taken out of it.
-    fn drop_held(&mut self, value: ir::Expr, ty: &Type, taken: &[Vec<Step>]) -> Vec<ir::Stmt> {
-        let inside = |step: Step| -> Vec<Vec<Step>> {
-            let paths = taken.iter().filter(|path| path.first() == Some(&step));
-            paths.map(|path| path[1..].to_vec()).collect()
+    fn drop_held(&mut self, value: ir::Expr, ty: &Type, taken: &[Gone]) -> Vec<ir::Stmt> {
+        let inside = |step: Step| -> Vec<Gone> {
+            let inside = taken.iter().filter(|gone| gone.path.first() == Some(&step));
+            let inside = inside.map(|gone| Gone {
+                path: gone.path[1..].to_vec(),
+                only: gone.only.clone(),
+            });
+            inside.collect()
         };
         if let Some(count) = self.options(ty.id).map(<[_]>::len) {
             let mut arms = vec![];
@@ -2173,7 +3064,7 @@ impl<'a> Checker<'a> {
                 let value_ty = self.option_type(ty, index, Span::default());
                 let (pattern, body) = match value_ty {
                     Some(value_ty)
-                        if !self.is_copy(&value_ty) && !taken.iter().any(Vec::is_empty) =>
+                        if !self.is_copy(&value_ty) && !taken.iter().any(Gone::is_everything) =>
                     {
                         let local = self.push_local(Some(value_ty.clone()));
                         let body = self.drop_rest(ir::Expr::Local(local), &value_ty, &taken);
@@ -2214,6 +3105,14 @@ impl<'a> Checker<'a> {
         }
         dropped
     }
+    /// What drops what's at `path` in `local`, as `drop_at` says.
+    fn drop_in(&mut self, local: usize, path: &[Step], taken: &[Gone]) -> Vec<ir::Stmt> {
+        let ty = self.function().locals[local]
+            .clone()
+            .expect("only locals of known types hold values of their own");
+        let value = ir::Expr::Local(local);
+        self.when_own(local, |checker| checker.drop_at(value, &ty, path, taken))
+    }
     /// What drops what's at `path` in `value`, of type `ty`, apart from
     /// what's at each of `taken` in that, which has been taken out of it.
     /// What's in an option is only there if `value` is that option.
@@ -2222,7 +3121,7 @@ impl<'a> Checker<'a> {
         value: ir::Expr,
         ty: &Type,
         path: &[Step],
-        taken: &[Vec<Step>],
+        taken: &[Gone],
     ) -> Vec<ir::Stmt> {
         let Some((&step, path)) = path.split_first() else {
             return self.drop_rest(value, ty, taken);
@@ -2277,20 +3176,16 @@ impl<'a> Checker<'a> {
     /// only borrowed where it's written, so nothing else will drop it. It's
     /// dropped once the statement it's in has run, unless something's still
     /// part of it, as `drop_temps` says. What's part of it is part of that
-    /// local, as `root` says. Returns what `expr` compiles to then.
+    /// local, as `place` says. Returns what `expr` compiles to then.
     pub(super) fn stash(&mut self, expr: &Expr, ty: Option<&Type>, lowered: ir::Expr) -> ir::Expr {
         let Some(ty) = ty else {
             return lowered;
         };
-        if self.cx.current_fn.is_none() || self.is_copy(ty) || self.root(expr).is_some() {
+        if self.cx.current_fn.is_none() || self.is_copy(ty) || self.place(expr).is_some() {
             return lowered;
         }
-        let local = self.push_local(Some(ty.clone()));
-        let function = self.function();
-        let scope = function.statement_scope;
-        function.drops[scope].push(local);
-        function.temps.push(local);
-        function.stashed.insert(expr.span, local);
+        let local = self.hidden_local(ty.clone());
+        self.function().stashed.insert(expr.span, local);
         ir::Expr::Stash {
             local,
             value: Box::new(lowered),
@@ -2305,10 +3200,9 @@ impl<'a> Checker<'a> {
             .iter()
             .copied()
             .filter(|temp| {
-                !flow
-                    .parts
-                    .iter()
-                    .any(|(local, part)| part.of == *temp && !flow.consumed.contains_key(local))
+                !flow.parts.iter().any(|(local, parts)| {
+                    parts.iter().any(|part| part.of == *temp) && !flow.consumed.contains_key(local)
+                })
             })
             .collect();
         self.drop_locals(&unused, true)
@@ -2388,6 +3282,29 @@ impl<'a> Checker<'a> {
                     !dropped[at].contains(&local) && self.holds_own(local, &flows[finishing[at]])
                 })
                 .collect();
+            // What was only taken when its tags say is settled first, unless
+            // that's the same on each, so it's gone whatever they say.
+            for &at in &holding {
+                let path = finishing[at];
+                for gone in taken_paths(&flows[path], local) {
+                    let same = |&other: &usize| {
+                        let taken = taken_paths(&flows[finishing[other]], local);
+                        taken.contains(&gone)
+                    };
+                    if gone.only.is_none() || holding.iter().all(same) {
+                        continue;
+                    }
+                    let left = Gone {
+                        path: vec![],
+                        only: gone.only.clone(),
+                    };
+                    drops[at].extend(self.drop_in(local, &gone.path, &[left]));
+                    let taken = flows[path].taken.entry(local).or_default();
+                    for taken in taken.iter_mut().filter(|taken| taken.path == gone.path) {
+                        taken.only = None;
+                    }
+                }
+            }
             let mut all: Vec<Taken> = vec![];
             for &at in &holding {
                 for taken in flows[finishing[at]].taken.get(&local).into_iter().flatten() {
@@ -2400,13 +3317,17 @@ impl<'a> Checker<'a> {
                 for &at in &holding {
                     let flow = &mut flows[finishing[at]];
                     let own = taken_paths(flow, local);
-                    if own.iter().any(|own| taken.path.starts_with(own)) {
+                    if own.iter().any(|own| taken.path.starts_with(&own.path)) {
                         continue;
                     }
                     let inside: Vec<_> = own
                         .iter()
-                        .filter_map(|own| own.strip_prefix(&taken.path[..]))
-                        .map(<[_]>::to_vec)
+                        .filter_map(|own| {
+                            Some(Gone {
+                                path: own.path.strip_prefix(&taken.path[..])?.to_vec(),
+                                only: own.only.clone(),
+                            })
+                        })
                         .collect();
                     // It's only dropped because another path took it.
                     let sometimes = Taken {
@@ -2414,11 +3335,7 @@ impl<'a> Checker<'a> {
                         ..taken.clone()
                     };
                     flow.taken.entry(local).or_default().push(sometimes);
-                    let ty = self.function().locals[local]
-                        .clone()
-                        .expect("only locals of known types hold values of their own");
-                    let value = ir::Expr::Local(local);
-                    drops[at].extend(self.drop_at(value, &ty, &taken.path, &inside));
+                    drops[at].extend(self.drop_in(local, &taken.path, &inside));
                 }
             }
         }
@@ -2461,14 +3378,18 @@ impl<'a> Checker<'a> {
     /// value, is used after it's consumed. And a `break` before a local is
     /// given a new value might leave the loop after a run that consumed it.
     ///
-    /// Returns what must be dropped before each `break`, as `meeting_drops`
-    /// says, in the order they're written, for `drop_before_breaks`.
+    /// Its block is checked as though each run starts with what was consumed
+    /// before it, so if one ends with anything else, what must be dropped for
+    /// it to be the same is, as `meeting_drops` says, and it's checked again,
+    /// as `Looped` says. That isn't worth doing if there have been errors
+    /// since there were `errors`.
     pub(super) fn end_loop(
         &mut self,
         before: Flow,
         mut loop_: LoopContext<'a>,
         finishes: bool,
-    ) -> Vec<Vec<ir::Stmt>> {
+        errors: usize,
+    ) -> Looped {
         if finishes {
             loop_.repeats.push(self.flow());
         }
@@ -2492,10 +3413,10 @@ impl<'a> Checker<'a> {
         }
         retaken.sort_by_key(|(local, _)| *local);
         let mut repeated: HashMap<usize, Consumed> = HashMap::new();
-        for flow in loop_.repeats {
-            for (local, consumed) in flow.consumed {
+        for flow in &loop_.repeats {
+            for (&local, consumed) in &flow.consumed {
                 if local < loop_.first_local && !before.consumed.contains_key(&local) {
-                    repeated.entry(local).or_insert(consumed);
+                    repeated.entry(local).or_insert_with(|| consumed.clone());
                 }
             }
         }
@@ -2528,6 +3449,23 @@ impl<'a> Checker<'a> {
                 let error = taken.used(name.clone(), path, Consumption::EarlierRun);
                 self.error(*span, error);
                 reported.push(*span);
+            }
+        }
+        let candidates: Vec<_> = self.function().drops[..loop_.scope_depth]
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let mut repeats = vec![];
+        if self.errors.len() == errors && !loop_.repeats.is_empty() {
+            let mut flows = vec![before.clone()];
+            flows.append(&mut loop_.repeats);
+            let finishing: Vec<_> = (0..flows.len()).collect();
+            repeats = self.meeting_drops(&mut flows, &finishing, &candidates);
+            let drops = repeats.remove(0);
+            let entered = flows.remove(0);
+            if let Some(flow) = before.repeated(entered, flows, loop_.first_local) {
+                return Looped::Again { flow, drops };
             }
         }
         // So can a `break` or `continue` of a loop around it, which leaves it
@@ -2569,14 +3507,12 @@ impl<'a> Checker<'a> {
             })
             .collect();
         let finishing: Vec<_> = (0..breaks.len()).collect();
-        let candidates: Vec<_> = self.function().drops[..loop_.scope_depth]
-            .iter()
-            .flatten()
-            .copied()
-            .collect();
         let drops = self.meeting_drops(&mut breaks, &finishing, &candidates);
         let breaks = breaks.into_iter().map(|flow| (flow, false));
         self.join_paths(breaks.collect(), before);
-        drops
+        Looped::Done {
+            breaks: drops,
+            repeats,
+        }
     }
 }
