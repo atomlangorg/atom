@@ -16,10 +16,11 @@
 
 use std::{fmt, iter, ops::Range};
 
-use logos::{FilterResult, Lexer, Logos};
+use logos::{Filter, Lexer, Logos};
 
 /// Lexes `src` into tokens and their spans. Input the lexer doesn't recognise
-/// becomes `Token::Error`. The path after a `use` is a single `Token::Path`.
+/// becomes `Token::Error`, and a block comment that's never closed becomes
+/// `Token::UnclosedComment`. The path after a `use` is a single `Token::Path`.
 pub fn tokens(src: &str) -> impl Iterator<Item = (Token<'_>, Range<usize>)> {
     let mut lex = Token::lexer(src);
     let mut after_use = false;
@@ -31,7 +32,13 @@ pub fn tokens(src: &str) -> impl Iterator<Item = (Token<'_>, Range<usize>)> {
         }
         let tok = lex.next()?.unwrap_or(Token::Error);
         after_use = tok == Token::Use;
-        Some((tok, lex.span()))
+        let mut span = lex.span();
+        if tok == Token::UnclosedComment {
+            // The rest of the source is in the comment, so only its opening
+            // `/*` says where it is.
+            span.end = span.start + "/*".len();
+        }
+        Some((tok, span))
     })
 }
 
@@ -75,6 +82,10 @@ pub enum Token<'src> {
     /// Produced for any input the lexer does not recognise, so that
     /// parsing can continue and report errors with spans.
     Error,
+
+    /// A `/*` with no matching `*/`, produced by `block_comment`. The comment
+    /// hides the rest of the source, so this is always the last token.
+    UnclosedComment,
 
     /// Big enough for any integer type's largest value. Negative literals
     /// are a `-` before one of these.
@@ -232,17 +243,17 @@ pub enum Token<'src> {
 ///
 /// A comment spanning more than one line becomes a newline, so like a line
 /// comment, it never hides the end of a statement. A comment that is never
-/// closed is an error.
-fn block_comment<'src>(lex: &mut Lexer<'src, Token<'src>>) -> FilterResult<(), ()> {
+/// closed becomes a `Token::UnclosedComment`.
+fn block_comment<'src>(lex: &mut Lexer<'src, Token<'src>>) -> Filter<Token<'src>> {
     let Some(len) = block_comment_len(lex.remainder()) else {
         lex.bump(lex.remainder().len());
-        return FilterResult::Error(());
+        return Filter::Emit(Token::UnclosedComment);
     };
     lex.bump(len);
     if lex.slice().contains('\n') {
-        FilterResult::Emit(())
+        Filter::Emit(Token::Newline)
     } else {
-        FilterResult::Skip
+        Filter::Skip
     }
 }
 
@@ -276,6 +287,7 @@ impl fmt::Display for Token<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Error => write!(f, "<error>"),
+            Self::UnclosedComment => write!(f, "/*"),
             Self::Int(n) => write!(f, "{n}"),
             Self::Bool(b) => write!(f, "{b}"),
             Self::Let => write!(f, "let"),
@@ -885,7 +897,7 @@ mod tests {
             vec![Token::Int(1), Token::Int(2)]
         );
         // Each `/*` needs its own `*/`.
-        assert_eq!(lex("/* /* */ x"), vec![Token::Error]);
+        assert_eq!(lex("/* /* */ x"), vec![Token::UnclosedComment]);
     }
 
     #[test]
@@ -903,9 +915,13 @@ mod tests {
     }
 
     #[test]
-    fn unclosed_block_comments_are_errors() {
-        assert_eq!(lex("1 /* never closed"), vec![Token::Int(1), Token::Error]);
-        assert_eq!(lex("/*/"), vec![Token::Error]);
+    fn unclosed_block_comments_are_their_own_token() {
+        // Only the opening `/*` is in its span.
+        assert_eq!(
+            tokens("1 /* never\nclosed").collect::<Vec<_>>(),
+            vec![(Token::Int(1), 0..1), (Token::UnclosedComment, 2..4)]
+        );
+        assert_eq!(lex("/*/"), vec![Token::UnclosedComment]);
     }
 
     #[test]
@@ -968,7 +984,7 @@ mod tests {
         assert_eq!(lex("/* use ./a */"), vec![]);
         assert_eq!(
             lex("use ./a/*"),
-            vec![Token::Use, Token::Path("./a"), Token::Error]
+            vec![Token::Use, Token::Path("./a"), Token::UnclosedComment]
         );
     }
 }
