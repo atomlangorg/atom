@@ -911,7 +911,7 @@ impl fmt::Display for CheckError {
             Self::TypeConstraintNotTrait(constraint) => write!(
                 f,
                 "only an `impl`'s constraints can say exactly what a type is, so this must say \
-                 which trait it implements, as in `T == some Equal`, not `{constraint}`"
+                 which trait it implements, as in `T == some Equate`, not `{constraint}`"
             ),
             Self::TraitConstrainedNotAlias { trait_name, ty } => write!(
                 f,

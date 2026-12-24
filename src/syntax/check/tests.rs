@@ -472,10 +472,10 @@ fn rejects_comparing_different_types() {
 
 #[test]
 fn rejects_comparing_other_types() {
-    // `Unit` doesn't implement `Equal`.
+    // `Unit` doesn't implement `Equate`.
     let incomparable = |op| CheckError::NotImplemented {
         op,
-        trait_name: "Equal",
+        trait_name: "Equate",
         found: ty("Unit"),
     };
     assert_eq!(
@@ -485,7 +485,7 @@ fn rejects_comparing_other_types() {
     assert_eq!(check_body("let x = () != 1"), Err(vec![incomparable("!=")]));
     assert_eq!(
         messages("let x = () == ()"),
-        vec!["operator `==` expects a type that implements `Equal`, found `()`"]
+        vec!["operator `==` expects a type that implements `Equate`, found `()`"]
     );
 }
 
@@ -611,7 +611,7 @@ fn comparisons_with_unknown_operands_do_not_cascade() {
         Err(vec![
             CheckError::NotImplemented {
                 op: "==",
-                trait_name: "Equal",
+                trait_name: "Equate",
                 found: ty("Unit"),
             },
             CheckError::Undeclared("y".to_string()),
@@ -6069,7 +6069,7 @@ fn equality_operators_call_equal() {
             x: Int
         }
 
-        impl Point with Equal {
+        impl Point with Equate {
             fn isEqual(to rhs: Self) -> Bool {
                 return self.x == rhs.x
             }
@@ -6097,7 +6097,7 @@ fn equality_operators_call_equal() {
         [
             "`256` doesn't fit in `IntU8`, which holds `0` to `255`",
             "operator `==` expects `Int`, found `Bool`",
-            "operator `==` expects a type that implements `Equal`, found `Point`",
+            "operator `==` expects a type that implements `Equate`, found `Point`",
         ]
     );
 }
@@ -7603,7 +7603,7 @@ fn choices_are_not_comparable() {
             let a = Shape.empty.new(()) == Shape.empty.new(())
             "
         )),
-        ["operator `==` expects a type that implements `Equal`, found `Shape`"]
+        ["operator `==` expects a type that implements `Equate`, found `Shape`"]
     );
 }
 
@@ -8392,7 +8392,7 @@ fn call_inputs_must_implement_tuple() {
 fn trait_constraints_give_aliases_of_their_traits() {
     // `Odd` can only be compared with an `Int`, not with itself.
     let src = "
-        trait First where Item == some Equal<Rhs = Item> {
+        trait First where Item == some Equate<Rhs = Item> {
             alias Item
 
             fn first() -> Item
@@ -8406,7 +8406,7 @@ fn trait_constraints_give_aliases_of_their_traits() {
             }
         }
 
-        impl Odd with Equal {
+        impl Odd with Equate {
             fn isEqual(to rhs: Int) -> Bool {
                 return true
             }
@@ -8431,7 +8431,7 @@ fn trait_constraints_give_aliases_of_their_traits() {
     assert_eq!(
         messages_top(src),
         [
-            "`Odds` can only implement `First` where `Item == some Equal<Rhs = Item>`, but its \
+            "`Odds` can only implement `First` where `Item == some Equate<Rhs = Item>`, but its \
              `Item` is `Odd`"
         ]
     );
@@ -8564,15 +8564,15 @@ fn trait_constraints_are_on_their_aliases() {
     assert_eq!(
         messages_top(
             "
-            trait A where Self == some Equal {}
+            trait A where Self == some Equate {}
 
-            trait B where Missing == some Equal {}
+            trait B where Missing == some Equate {}
 
             trait C where Input == Int {
                 alias Input
             }
 
-            trait D where Input == some Equal<Missing = Int> {
+            trait D where Input == some Equate<Missing = Int> {
                 alias Input
             }
 
@@ -8585,8 +8585,8 @@ fn trait_constraints_are_on_their_aliases() {
             "only the aliases of `A` can be constrained, not `Self`",
             "unknown type `Missing`",
             "only an `impl`'s constraints can say exactly what a type is, so this must say \
-             which trait it implements, as in `T == some Equal`, not `Input == Int`",
-            "`Missing` is not declared by trait `Equal`",
+             which trait it implements, as in `T == some Equate`, not `Input == Int`",
+            "`Missing` is not declared by trait `Equate`",
             "unknown trait `Missing`",
         ]
     );
@@ -9192,7 +9192,7 @@ fn rejects_calls_whose_generic_arguments_cannot_be_inferred() {
             "argument `second` of `Pair<Int, Int>.same` expects `Int`, found `Bool`",
             "argument `value` of `Box<Bool>.of` expects `Bool`, found `Int`",
             "cannot assign `Box<Int>` to `l`, which has type `Int`",
-            "operator `==` expects a type that implements `Equal`, found `Box<Bool>`",
+            "operator `==` expects a type that implements `Equate`, found `Box<Bool>`",
             "`ChoiceTag<Int>` can only be used where `Base == some Choice`, but its `Base` is \
              `Int`",
             "the arguments of `Box` can't be inferred here, so they must be given, as in `Box<...>`",
@@ -9308,7 +9308,7 @@ fn generic_arguments_are_inferred_where_they_are_known() {
         messages_top(&src),
         // `Box.of(some == none())` is a `Box<Bool>`, inferred from the
         // return type, which `==` can't compare.
-        ["operator `==` expects a type that implements `Equal`, found `Optional<Int>`"]
+        ["operator `==` expects a type that implements `Equate`, found `Optional<Int>`"]
     );
     assert_eq!(
         messages_top(&format!(
@@ -9432,7 +9432,7 @@ fn rejects_members_without_a_type_that_cannot_be_inferred() {
             "`Option<Int>` has no option or static function `missing`",
             "argument `value` of `ChoiceOption<Option<Int>, Int>.new` expects `Int`, found `Bool`",
             "`256` doesn't fit in `IntU8`, which holds `0` to `255`",
-            "operator `==` expects a type that implements `Equal`, found `Box<Int>`",
+            "operator `==` expects a type that implements `Equate`, found `Box<Int>`",
             "the type of `.of` can't be inferred here, so it must be given, as in `Type.of`",
         ]
     );
@@ -9663,7 +9663,7 @@ fn generic_impls_can_implement_traits() {
     let src = format!(
         "
         {GENERICS}
-        impl Box with Equal {{
+        impl Box with Equate {{
             fn isEqual(to rhs: Self) -> Bool {{
                 return true
             }}
@@ -9690,13 +9690,13 @@ fn constrained_impls_are_only_for_arguments_that_meet_them() {
                 value: Int
             }}
 
-            impl Odd with Equal {{
+            impl Odd with Equate {{
                 fn isEqual(to rhs: Int) -> Bool {{
                     return self.value == rhs
                 }}
             }}
 
-            impl Box with Equal where Self.T == some Equal<Rhs = Self.T> {{
+            impl Box with Equate where Self.T == some Equate<Rhs = Self.T> {{
                 fn isEqual(to rhs: Self) -> Bool {{
                     return self.value == rhs.value
                 }}
@@ -9713,11 +9713,11 @@ fn constrained_impls_are_only_for_arguments_that_meet_them() {
             "
         )),
         [
-            "`Box<Plain>` only has `isEqual` where `Self.T == some Equal<Rhs = Self.T>`, but \
+            "`Box<Plain>` only has `isEqual` where `Self.T == some Equate<Rhs = Self.T>`, but \
              its `T` is `Plain`",
-            "`Box<Odd>` only has `isNotEqual` where `Self.T == some Equal<Rhs = Self.T>`, but \
+            "`Box<Odd>` only has `isNotEqual` where `Self.T == some Equate<Rhs = Self.T>`, but \
              its `T` is `Odd`",
-            "`Box<Plain>` only has `isEqual` where `Self.T == some Equal<Rhs = Self.T>`, but \
+            "`Box<Plain>` only has `isEqual` where `Self.T == some Equate<Rhs = Self.T>`, but \
              its `T` is `Plain`",
         ]
     );
@@ -9737,7 +9737,7 @@ fn constrained_parameters_implement_their_traits_only_in_their_impl() {
                 }}
             }}
 
-            impl Box where Self.T == some Equal {{
+            impl Box where Self.T == some Equate {{
                 fn matches(_ other: Self) -> Bool {{
                     return self.value == other.value
                 }}
@@ -9745,7 +9745,7 @@ fn constrained_parameters_implement_their_traits_only_in_their_impl() {
             "
         )),
         [
-            "operator `==` expects a type that implements `Equal`, found `T`",
+            "operator `==` expects a type that implements `Equate`, found `T`",
             "operator `==` expects `T.Rhs`, found `T`",
         ]
     );
@@ -9892,10 +9892,10 @@ fn generic_type_constraints_are_on_their_parameters() {
     assert_eq!(
         messages_top(
             "
-            group A<T> where Int == some Equal {}
+            group A<T> where Int == some Equate {}
             group B<T> where T == Int {}
             group C<T> where T == some Missing {}
-            choice D<T> where U == some Equal {
+            choice D<T> where U == some Equate {
                 only: T
             }
             "
@@ -9903,7 +9903,7 @@ fn generic_type_constraints_are_on_their_parameters() {
         [
             "only the generic parameters of `A` can be constrained, not `Int`",
             "only an `impl`'s constraints can say exactly what a type is, so this must say \
-             which trait it implements, as in `T == some Equal`, not `T == Int`",
+             which trait it implements, as in `T == some Equate`, not `T == Int`",
             "unknown trait `Missing`",
             "unknown type `U`",
         ]
@@ -9917,18 +9917,18 @@ fn constraints_must_be_on_generic_parameters() {
             "
             {GENERICS}
             group Point {{}}
-            impl Box where Int == some Equal {{}}
+            impl Box where Int == some Equate {{}}
             impl Box where Self.T == some Missing {{}}
-            impl Box where Self.T == some Equal<Output = Int, Rhs = Self.T, Rhs = Int> {{}}
-            impl Point where Self.T == some Equal {{}}
-            impl Box where Self.U == some Equal {{}}
+            impl Box where Self.T == some Equate<Output = Int, Rhs = Self.T, Rhs = Int> {{}}
+            impl Point where Self.T == some Equate {{}}
+            impl Box where Self.U == some Equate {{}}
             "
         )),
         [
             "only the generic parameters of the `impl`'s type, such as `Self.T`, can be \
              constrained, not `Int`",
             "unknown trait `Missing`",
-            "`Output` is not declared by trait `Equal`",
+            "`Output` is not declared by trait `Equate`",
             "`Rhs` is already declared",
             "`Self.T` can only be used in the `impl` of a generic type",
             "`Box<T>` has no generic parameter `U`",
@@ -10010,7 +10010,7 @@ fn type_constraints_must_be_on_generic_parameters_and_types() {
             {GENERICS}
             impl Box where Int == Bool {{}}
             impl Box where Self.T == Missing {{}}
-            impl Box where Self.T == Equal {{}}
+            impl Box where Self.T == Equate {{}}
             impl Box where Self.U == Int {{}}
             "
         )),
@@ -10018,7 +10018,7 @@ fn type_constraints_must_be_on_generic_parameters_and_types() {
             "only the generic parameters of the `impl`'s type, such as `Self.T`, can be \
              constrained, not `Int`",
             "unknown type `Missing`",
-            "`Equal` is not a type",
+            "`Equate` is not a type",
             "`Box<T>` has no generic parameter `U`",
         ]
     );
@@ -10197,7 +10197,7 @@ fn the_most_specialised_method_with_the_same_signature_is_chosen() {
         messages_top(&format!(
             "
             {GENERICS}
-            impl Box where Self.T == some Equal<Rhs = Self.T> {{
+            impl Box where Self.T == some Equate<Rhs = Self.T> {{
                 fn describe() -> Int {{
                     return 1
                 }}
@@ -10269,7 +10269,7 @@ fn operators_call_the_method_implementing_their_trait() {
                 value: Int
             }
 
-            impl Number with Equal {
+            impl Number with Equate {
                 fn isEqual(to rhs: Number) -> Bool {
                     return self.value == rhs.value
                 }
@@ -11952,7 +11952,7 @@ fn calls_cannot_consume_what_they_borrow() {
             }}
 
             // A type that isn't `Copy` can give a trait's alias its own type.
-            impl Token with Equal {{
+            impl Token with Equate {{
                 fn isEqual(to rhs: Token) -> Bool {{
                     return self.id == rhs.id
                 }}
@@ -12204,22 +12204,22 @@ fn only_copy_can_be_opted_out_of_and_not_implemented() {
 
         impl Coin with Copy {}
 
-        impl Coin with ~Equal {}
+        impl Coin with ~Equate {}
         ";
     assert_eq!(
         check_top(src),
         Err(vec![
             CheckError::ImplementedCopy,
-            CheckError::OptedOutOfTrait("Equal".to_string()),
+            CheckError::OptedOutOfTrait("Equate".to_string()),
         ])
     );
-    assert_eq!(pointed_at_top(src), ["Copy", "Equal"]);
+    assert_eq!(pointed_at_top(src), ["Copy", "Equate"]);
     assert_eq!(
         messages_top(src),
         [
             "`Copy` can't be implemented, since every type implements it unless it opts out, as \
              in `impl Name with ~Copy {}`",
-            "only `Copy` can be opted out of, not `Equal`",
+            "only `Copy` can be opted out of, not `Equate`",
         ]
     );
 }

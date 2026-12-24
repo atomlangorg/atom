@@ -540,7 +540,7 @@ struct TraitConstraint<'a> {
     alias: Type,
     trait_index: usize,
     /// The types the constraint gives the aliases of `trait_index`, as in
-    /// `some Equal<Rhs = Output>`, by name, which use the trait's
+    /// `some Equate<Rhs = Output>`, by name, which use the trait's
     /// stand-ins, and are `None` if they're unknown.
     given: Vec<(&'a str, Option<Type>)>,
 }
@@ -647,7 +647,7 @@ struct ConstraintInfo<'a> {
 /// What an alias of a constraint's trait is, for the type it constrains.
 #[derive(Debug, Clone)]
 enum ConstraintAlias {
-    /// Given by the constraint, as in `some Equal<Rhs = Self.T>`. `None` if
+    /// Given by the constraint, as in `some Equate<Rhs = Self.T>`. `None` if
     /// it's unknown.
     Given(Option<Type>),
     /// Not given, so it's whatever the implementation gives, which this

@@ -33,7 +33,7 @@ impl IntU16 {
     static primitive fn new(_ int: IntU) -> Option<Self>
 }
 
-impl IntU16 with Equal {
+impl IntU16 with Equate {
     primitive fn isEqual(to rhs: Self) -> Bool
     primitive fn isNotEqual(to rhs: Self) -> Bool
 }

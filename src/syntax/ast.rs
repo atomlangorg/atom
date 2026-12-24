@@ -306,8 +306,8 @@ impl BinOp {
             Self::Mul => ("Multiply", "multiply"),
             Self::Div => ("Divide", "divide"),
             Self::Rem => ("Remainder", "remainder"),
-            Self::Eq => ("Equal", "isEqual"),
-            Self::Ne => ("Equal", "isNotEqual"),
+            Self::Eq => ("Equate", "isEqual"),
+            Self::Ne => ("Equate", "isNotEqual"),
             Self::Lt => ("Compare", "isLess"),
             Self::Le => ("Compare", "isLessOrEqual"),
             Self::Gt => ("Compare", "isGreater"),
@@ -519,8 +519,8 @@ pub enum StmtKind {
     /// `impl Type with Trait { alias ... fn ... }` implements a trait's
     /// aliases and functions, and only those.
     ///
-    /// Either can have a `where`, as in `impl Optional with Equal where
-    /// Self.T == some Equal<Rhs = Self.T> { ... }` or `impl ChoiceOption
+    /// Either can have a `where`, as in `impl Optional with Equate where
+    /// Self.T == some Equate<Rhs = Self.T> { ... }` or `impl ChoiceOption
     /// where Self.Value == Unit { ... }`, so that it's only for the types
     /// made from a generic type whose arguments meet its constraints.
     ///
@@ -708,7 +708,7 @@ pub struct Alias {
     pub span: Span,
 }
 
-/// A constraint in an `impl`'s `where`, such as `Self.T == some Equal<Rhs =
+/// A constraint in an `impl`'s `where`, such as `Self.T == some Equate<Rhs =
 /// Self.T>` or `Self.T == Unit`, which the generic parameter `ty` must meet.
 /// A generic type's own `where` names its parameters without `Self.`, as in
 /// `Input == some Tuple`, and a trait's names its aliases, and they can only
@@ -723,7 +723,7 @@ pub struct Constraint {
 /// What a constraint's generic parameter must be, after its `==`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Bound {
-    /// `some Equal<Rhs = Self.T>`: a type that implements the trait, whose
+    /// `some Equate<Rhs = Self.T>`: a type that implements the trait, whose
     /// implementation gives the trait's `aliases` these types. The trait's
     /// other aliases can be any type.
     Trait {

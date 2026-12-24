@@ -33,7 +33,7 @@ impl IntS64 {
     static primitive fn new(_ int: IntU) -> Option<Self>
 }
 
-impl IntS64 with Equal {
+impl IntS64 with Equate {
     primitive fn isEqual(to rhs: Self) -> Bool
     primitive fn isNotEqual(to rhs: Self) -> Bool
 }

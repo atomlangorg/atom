@@ -46,7 +46,7 @@ trait Not {
 // Types that `==` and `!=` can be used on, which call `isEqual` and
 // `isNotEqual`, as in `a == b`, where `b` is an `Rhs`. `isNotEqual` is the
 // opposite of `isEqual` unless it's implemented too.
-trait Equal {
+trait Equate {
     alias Rhs
 
     fn isEqual(to rhs: Rhs) -> Bool
@@ -92,7 +92,7 @@ choice Comparison {
 
 // `Comparison`s are equal if they're the same option, since none of them hold
 // a value.
-impl Comparison with Equal {
+impl Comparison with Equate {
     fn isEqual(to rhs: Self) -> Bool {
         return ChoiceTag.new(self) == ChoiceTag.new(rhs)
     }

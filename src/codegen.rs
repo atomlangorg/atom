@@ -2538,13 +2538,13 @@ mod tests {
             }
 
             // Building `Option`s copies the values.
-            impl Box with Equal where Self.T == some Equal<Rhs = Self.T>, Self.T == some Copy {
+            impl Box with Equate where Self.T == some Equate<Rhs = Self.T>, Self.T == some Copy {
                 fn isEqual(to rhs: Self) -> Bool {
                     return Option.some.new(self.value) == Option.some.new(rhs.value)
                 }
             }
 
-            impl Box where Self.T == some Add<Rhs = Self.T>, Self.T == some Equal<Rhs = Self.T> {
+            impl Box where Self.T == some Add<Rhs = Self.T>, Self.T == some Equate<Rhs = Self.T> {
                 fn total(with rhs: Self) -> Int {
                     let sum = self.value + rhs.value
                     let boxed = Box.of(sum)
@@ -4560,7 +4560,7 @@ mod tests {
                 x: Int
             }
 
-            impl Point with Equal {
+            impl Point with Equate {
                 fn isEqual(to rhs: Self) -> Bool {
                     return self.x == rhs.x
                 }
@@ -4576,7 +4576,7 @@ mod tests {
                 x: Int
             }
 
-            impl Loose with Equal {
+            impl Loose with Equate {
                 fn isEqual(to rhs: Self) -> Bool {
                     return self.x == rhs.x
                 }
