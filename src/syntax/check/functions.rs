@@ -27,7 +27,7 @@ impl<'a> Checker<'a> {
         params: &'a [TupleElement],
         ret: &TypeName,
     ) -> usize {
-        let index = self.signature(params, ret, self.full_name(name), (false, false, None));
+        let index = self.signature(params, ret, self.full_name(name), (false, None, None));
         self.declare(name, span, Binding::Function(index));
         index
     }
@@ -46,12 +46,11 @@ impl<'a> Checker<'a> {
             name,
             params,
             ret,
-            returns_borrowed,
             span,
             ..
         } = function;
         let (is_static, span) = (*is_static, *span);
-        let ownership = (*is_consuming, *returns_borrowed, function.keeps());
+        let ownership = (*is_consuming, function.borrows(), function.keeps());
         let index = self.signature(params, ret, full_name, ownership);
         let Some(owner) = owner else {
             return index;
@@ -107,14 +106,14 @@ impl<'a> Checker<'a> {
     }
     /// Resolves the parameter and return types of the function called
     /// `full_name`, which is a `consuming fn` if `consuming`, returns
-    /// `borrowing` if `returns_borrowed`, and keeps what it consumes as
-    /// `keeps` says, returning its index into `functions`.
+    /// `borrowing` as `borrows` says, and keeps what it consumes as `keeps`
+    /// says, returning its index into `functions`.
     pub(super) fn signature(
         &mut self,
         params: &'a [TupleElement],
         ret: &TypeName,
         full_name: String,
-        (consuming, returns_borrowed, keeps): (bool, bool, Option<Keeps>),
+        (consuming, borrows, keeps): (bool, Option<Borrows>, Option<Keeps>),
     ) -> usize {
         let params = params
             .iter()
@@ -130,7 +129,7 @@ impl<'a> Checker<'a> {
             template,
             constraints: self.cx.constraints,
             consuming,
-            returns_borrowed,
+            borrows,
             keeps,
         });
         self.lowered_functions.push(None);
@@ -155,7 +154,7 @@ impl<'a> Checker<'a> {
             params,
             returns,
             consuming,
-            returns_borrowed,
+            borrows,
             ..
         } = self.functions[index].clone();
 
@@ -176,7 +175,7 @@ impl<'a> Checker<'a> {
             is_static: matches!(kind, FnKind::Static(_)),
             // Parsing only lets a method that borrows `self` return
             // `borrowing`, whose `self` is what it returns part of.
-            returns_borrowed: returns_borrowed && matches!(kind, FnKind::Method(_)) && !consuming,
+            borrows: borrows.filter(|_| matches!(kind, FnKind::Method(_)) && !consuming),
             can_lend: self.can_lend(index),
             returns_tagged: returns_tagged.clone(),
             sources,
@@ -193,7 +192,7 @@ impl<'a> Checker<'a> {
             statement_scope: 0,
             temps: vec![],
             stashed: HashMap::new(),
-            tagged: HashMap::new(),
+            mixed: HashMap::new(),
             drops_self: self.drop_fns.contains(&index),
         });
         self.enter_scope();

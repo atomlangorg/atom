@@ -6571,6 +6571,163 @@ mod tests {
     }
 
     #[test]
+    fn what_is_returned_can_be_partly_borrowed_and_partly_new() {
+        // Callers drop the new parts, unless they give them away, and nothing
+        // else, whichever parts those are.
+        let src = "
+            group Pair {
+                left: List<List<Int>>
+                right: List<List<Int>>
+            }
+
+            impl Pair {
+                static fn half(_ lists: List<List<Int>>) -> Self {
+                    return Self { left: lists, right: sized(2) }
+                }
+
+                // Swaps them, or replaces the first.
+                fn changed(swap: Bool) -> Self {
+                    if swap {
+                        return Self { left: self.right, right: self.left }
+                    }
+                    return Self { left: sized(7), right: self.right }
+                }
+            }
+
+            fn either(
+                _ lists: List<List<Int>>,
+                first: Bool,
+            ) -> (a: List<List<Int>>, b: List<List<Int>>) {
+                if first {
+                    return (a: lists, b: sized(4))
+                }
+                return (a: sized(5), b: lists)
+            }
+
+            fn nested(
+                _ lists: List<List<Int>>,
+                first: Bool,
+            ) -> Option<(both: (a: List<List<Int>>, b: List<List<Int>>), pair: Pair)> {
+                if look(at: lists) == 9 {
+                    return .none.new()
+                }
+                let both = either(lists, first: first)
+                return .some.new((both: both, pair: Pair.half(lists).changed(swap: first)))
+            }
+
+            fn takeBoth(_ both: consuming (a: List<List<Int>>, b: List<List<Int>>)) -> Int {
+                return look(at: both.a) * 10 + look(at: both.b)
+            }
+
+            fn counted(first: Bool) -> Int {
+                let lists = sized(1)
+                let both = either(lists, first: first)
+                var total = look(at: both.a) + look(at: both.b) * 10
+                let half = Pair.half(lists)
+                if first {
+                    // Only the new one, which is dropped on the other path.
+                    total = total + take(half.right) * 100
+                }
+                match nested(lists, first: first) {
+                    .some.new((both: let inner, pair: let pair)) => {
+                        total = total + look(at: inner.a) * 1000 + look(at: pair.left) * 10000
+                        let right = pair.right
+                        total = total + look(at: right) * 100000
+                    }
+                    .none.new(_) => {}
+                }
+                // Taking all of it takes what it borrows too.
+                return total + takeBoth(either(lists, first: first)) * 1000000
+            }
+
+            fn looped() -> Int {
+                var lists = sized(1)
+                var total = 0
+                var runs = 0
+                loop {
+                    if runs == 4 {
+                        break
+                    }
+                    let both = either(lists, first: runs == 1)
+                    runs = runs + 1
+                    if runs == 3 {
+                        continue
+                    }
+                    total = total * 10 + look(at: both.a)
+                    lists = both.a
+                }
+                return total * 10 + look(at: lists)
+            }
+
+            fn main() -> Int {
+                return counted(first: true) + counted(first: false) - looped()
+            }
+            ";
+        let first = 1 + 40 + 200 + 1_000 + 20_000 + 100_000 + 14_000_000;
+        let second = 5 + 10 + 5_000 + 70_000 + 200_000 + 51_000_000;
+        assert_eq!(
+            run(&format!("{src}{LISTS}{LENDING}")),
+            first + second - 5_555
+        );
+    }
+
+    #[test]
+    fn elements_can_be_borrowing_through_a_trait() {
+        // Code that only knows of the trait drops what it says is new, like
+        // code that calls the function itself.
+        let src = "
+            trait Split {
+                fn split() -> (first: borrowing List<Int>, rest: List<List<Int>>)
+            }
+
+            group Shelf {
+                lists: List<List<Int>>
+            }
+
+            impl Shelf with Split {
+                fn split() -> (first: borrowing List<Int>, rest: List<List<Int>>) {
+                    return (first: self.lists.first().unwrap(), rest: sized(3))
+                }
+            }
+
+            impl Shelf {
+                static fn new() -> Self {
+                    return Self { lists: sized(2) }
+                }
+            }
+
+            group Holder<T> where T == some Split {
+                value: T
+            }
+
+            impl Holder {
+                static fn of(_ value: consuming Self.T) -> Self {
+                    return Self { value: value }
+                }
+
+                fn rest() -> List<List<Int>> {
+                    return self.value.split().rest
+                }
+
+                fn size() -> IntU {
+                    let split = self.value.split()
+                    return split.first.count + split.rest.count * 10
+                }
+            }
+
+            fn main() -> Int {
+                let shelf = Shelf.new()
+                let split = shelf.split()
+                let taken = take(split.rest)
+                let first = split.first.count
+                let holder = Holder.of(shelf)
+                return take(holder.rest()) * 100 + IntS.new(holder.size() + first).unwrap() + taken * 1000
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LISTS}{LENDING}")), 3_000 + 300 + 32);
+    }
+
+    #[test]
     fn vars_can_borrow_different_values() {
         let src = "
             fn longest(in lists: List<List<Int>>, or other: List<Int>) -> List<Int> {

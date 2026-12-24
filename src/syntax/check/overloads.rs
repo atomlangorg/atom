@@ -332,15 +332,16 @@ fn signature_text(name: &str, signature: &Signature, unit: &Type) -> String {
                 ty: TypeName::new(ty),
                 is_consuming: param.consuming,
                 is_keeping: false,
+                is_borrowing: false,
                 span: Span::default(),
             };
             element.to_string()
         })
         .collect();
-    let borrowing = match (signature.returns_borrowed, &signature.keeps) {
-        (true, _) => "borrowing ",
-        (false, Some(Keeps::Whole)) => "keeping ",
-        (false, _) => "",
+    let borrowing = match (&signature.borrows, &signature.keeps) {
+        (Some(Borrows::Whole), _) => "borrowing ",
+        (_, Some(Keeps::Whole)) => "keeping ",
+        _ => "",
     };
     let returns = match &signature.returns {
         Some(returns) if returns != unit || !borrowing.is_empty() => {

@@ -245,7 +245,13 @@ impl<'a> Checker<'a> {
                 });
                 let local = self.declare_local(name, stmt.span, *mutability, ty);
                 match bound {
-                    Some(Bound::Part(place)) => self.bind_part(Some(place), local),
+                    Some(Bound::Part(place)) => {
+                        // It's only part of something if that's borrowed.
+                        if *mutability == Mutability::Var {
+                            self.only_borrows(local);
+                        }
+                        self.bind_part(Some(place), local);
+                    }
                     Some(Bound::Kept(kept)) => self.keep_parts(kept, local, name),
                     None => {}
                 }

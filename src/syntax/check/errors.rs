@@ -436,6 +436,9 @@ pub enum CheckError {
     /// A value shown as `name` was consumed, but it's built around part of
     /// the local `whole`, which it only borrows.
     ConsumedHolder { name: String, whole: String },
+    /// A value shown as `name` was consumed, but more than one part of it is
+    /// part of the local `whole`, which would be consumed twice.
+    ConsumedTwice { name: String, whole: String },
     /// Part of a value of `ty`, which implements `Drop` itself, was
     /// consumed outside the file declaring `ty`, which would stop the value
     /// being dropped as `ty` says.
@@ -452,6 +455,13 @@ pub enum CheckError {
     /// A function implementing a trait's, which doesn't return `borrowing`,
     /// returned a value shown as `name`, which it borrows from its callers.
     ReturnedInTraitFn(String),
+    /// A method that returns `borrowing` only some of the tuple it returns
+    /// returned a value shown as `name`, which borrows something in another
+    /// element of it.
+    ReturnedUndeclared(String),
+    /// A returned value, shown as `name`, is built from calls that can each
+    /// give several things, in too many combinations to tell apart.
+    TooManyShapes(String),
     /// A function whose parameters, which are `input`, aren't all `Copy` was
     /// used as a value, whose `Fn` would borrow its arguments, which the
     /// function could consume.
@@ -1170,6 +1180,10 @@ impl fmt::Display for CheckError {
                 f,
                 "cannot consume `{name}` because it only borrows what it holds from `{whole}`"
             ),
+            Self::ConsumedTwice { name, whole } => write!(
+                f,
+                "cannot consume `{name}` because it holds the same part of `{whole}` more than once"
+            ),
             Self::TakenApart { name, ty } => write!(
                 f,
                 "cannot consume `{name}` because it's part of a `{ty}`, which implements \
@@ -1195,6 +1209,16 @@ impl fmt::Display for CheckError {
                 f,
                 "cannot return `{name}` because it's borrowed, and the trait this function \
                  implements doesn't say that what it returns is"
+            ),
+            Self::ReturnedUndeclared(name) => write!(
+                f,
+                "cannot return `{name}` because it's borrowed in an element that the return type \
+                 doesn't say is `borrowing`"
+            ),
+            Self::TooManyShapes(name) => write!(
+                f,
+                "cannot return `{name}` because what it's built from could be borrowed or new in \
+                 too many different ways"
             ),
             Self::NotCopyFnInput(input) => write!(
                 f,

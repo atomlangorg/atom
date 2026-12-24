@@ -57,9 +57,9 @@ use std::{
 
 use super::{
     ast::{
-        self as ast, Arg, BinOp, ChoiceOption, Condition, Expr, ExprKind, Field, FieldValue,
-        Function, Import, ImportPath, Keeps, MatchArm, Mutability, Name, Pattern, PatternKind,
-        Program, Span, Stmt, StmtKind, TupleElement, TypeName, UnOp,
+        self as ast, Arg, BinOp, Borrows, ChoiceOption, Condition, Expr, ExprKind, Field,
+        FieldValue, Function, Import, ImportPath, Keeps, MatchArm, Mutability, Name, Pattern,
+        PatternKind, Program, Span, Stmt, StmtKind, TupleElement, TypeName, UnOp,
     },
     parser::parse,
 };
@@ -85,8 +85,8 @@ pub use errors::{Borrowed, CheckError, Consumption, MemberKind, Overlap};
 use exprs::{Member, Receiver, Typed, call, split};
 use overloads::OverloadCall;
 use ownership::{
-    Flow, Kept, Lends, Looped, Matched, Path, Place, Tagged, drop_before, field_path_base,
-    is_whole, taken_paths,
+    Flow, Kept, Lends, Looped, Matched, Mixed, Part, Path, Place, Step, drop_before,
+    field_path_base, is_whole, taken_paths,
 };
 use patterns::{Space, bindings};
 use types::int_range;
@@ -285,9 +285,9 @@ struct Signature<'a> {
     /// Whether it's a `consuming fn`, which consumes the value it's called
     /// on rather than borrowing it.
     consuming: bool,
-    /// Whether it returns `borrowing`, so what it returns is part of the
+    /// Which of what it returns is `borrowing`, if any is, so it's part of the
     /// value it's called on, which callers borrow like a field of it.
-    returns_borrowed: bool,
+    borrows: Option<Borrows>,
     /// What holds everything it consumes, if it's a `consuming fn` that
     /// returns `keeping`, or that `Checker::infer_keeping` finds keeps it.
     keeps: Option<Keeps>,
@@ -738,9 +738,10 @@ struct FnContext<'a> {
     /// outermost. Functions nested in it have their own, so `break` and
     /// `continue` can't leave a function.
     loops: Vec<LoopContext<'a>>,
-    /// Whether it's a method that returns `borrowing`, so it can only return
-    /// part of `self`, not of anything else it borrows.
-    returns_borrowed: bool,
+    /// Which of what it returns it says is `borrowing`, if it's a method that
+    /// does, which can only be part of `self`, not of anything else it
+    /// borrows.
+    borrows: Option<Borrows>,
     /// Whether it can return part of what it borrows, as `Checker::can_lend`
     /// says.
     can_lend: bool,
@@ -785,9 +786,9 @@ struct FnContext<'a> {
     /// The local each value that's been stashed is in, by where the value
     /// is written, which is what it's part of.
     stashed: HashMap<Span, usize>,
-    /// The locals holding what calls gave along with tags, as
-    /// `Checker::tagged` says.
-    tagged: HashMap<usize, Tagged>,
+    /// The locals holding what calls gave that's only partly its own, or that
+    /// came with a tag, as `Checker::mixed` says.
+    mixed: HashMap<usize, Mixed>,
     /// Whether it's the `drop` of an `impl` of `Drop`, so its `self` isn't
     /// dropped, which would run it again, but its fields are, as
     /// `Checker::drop_local` says.
@@ -818,7 +819,7 @@ struct LoopContext<'a> {
     /// Like `exposed`, each place its block uses part of a local declared
     /// outside it that isn't part of another, with where in it, in the order
     /// they're written, in case it takes part of the local out later.
-    used: Vec<(usize, Path, String, Span)>,
+    used: Vec<(Part, String, Span)>,
     /// Which locals are consumed at the end of each run of its block, and at
     /// each `continue`, which start it again.
     repeats: Vec<Flow>,

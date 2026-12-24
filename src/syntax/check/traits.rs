@@ -814,7 +814,7 @@ impl<'a> Checker<'a> {
             // types.
             let same = function.is_static == declared.is_static
                 && function.is_consuming == declared.is_consuming
-                && function.returns_borrowed == declared.returns_borrowed
+                && function.borrows() == declared.borrows()
                 && function.keeps() == declared.keeps()
                 && signature.params.len() == params.len()
                 && signature

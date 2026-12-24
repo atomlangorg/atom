@@ -125,12 +125,15 @@ fn unit_type(span: Span) -> TypeName {
 }
 
 /// What's wrong with `element`'s modifier, where it can only be `consuming`
-/// if `consuming`, and `keeping` if `keeping`, if anything.
-fn modifier_error(element: &TupleElement, consuming: bool, keeping: bool) -> Option<&'static str> {
+/// if `consuming`, and `keeping` or `borrowing` if `returned`, if anything.
+fn modifier_error(element: &TupleElement, consuming: bool, returned: bool) -> Option<&'static str> {
     if element.is_consuming && !consuming {
         return Some("only a function's parameters can be `consuming`");
     }
-    if element.is_keeping && !keeping {
+    if element.is_borrowing && !returned {
+        return Some("only an element of the tuple a method returns can be `borrowing`");
+    }
+    if element.is_keeping && !returned {
         return Some("only an element of the tuple a function returns can be `keeping`");
     }
     None
@@ -181,14 +184,17 @@ impl Place {
             }
             // What it returns is borrowed from `self`, which callers keep
             // borrowing from what they called it on.
-            Self::Stmt if function.returns_borrowed => Some(
+            Self::Stmt if function.borrows().is_some() => Some(
                 "only a method can return `borrowing`, since what it returns is borrowed from `self`",
             ),
-            _ if function.is_static && function.returns_borrowed => Some(
+            _ if function.is_static && function.borrows().is_some() => Some(
                 "a `static fn` can't return `borrowing`, since it has no `self` to borrow from",
             ),
-            _ if function.is_consuming && function.returns_borrowed => Some(
+            _ if function.is_consuming && function.borrows().is_some() => Some(
                 "a `consuming fn` can't return `borrowing`, since it consumes `self` rather than borrowing it",
+            ),
+            _ if function.borrows_more_than_once() => Some(
+                "a return type that's `borrowing` can't have elements that are, since it already says that of all of them",
             ),
             // What it returns holds what it consumes, and only a `consuming
             // fn` consumes `self`.
@@ -418,9 +424,11 @@ where
     // Only a function's parameter can be `consuming`, which is written before
     // its type, as in `_ list: consuming List<Int>`, so it takes its argument
     // rather than borrowing it. Only an element of the tuple a function
-    // returns can be `keeping`, written the same way.
+    // returns can be `keeping` or `borrowing`, written the same way.
     let label_or_blank = ident.map(Some).or(just(Token::Underscore).to(None));
-    let modifier = just(Token::Consuming).or(just(Token::Keeping));
+    let modifier = just(Token::Consuming)
+        .or(just(Token::Keeping))
+        .or(just(Token::Borrowing));
     let any_element = label_or_blank
         .clone()
         .then(label_or_blank.or_not())
@@ -439,17 +447,18 @@ where
                     ty,
                     is_consuming: modifier == Some(Token::Consuming),
                     is_keeping: modifier == Some(Token::Keeping),
+                    is_borrowing: modifier == Some(Token::Borrowing),
                     span: Span::from(span),
                 }),
             },
         )
         .boxed();
     // Each place an element can be allows only some modifiers.
-    let allowing = |consuming: bool, keeping: bool| {
+    let allowing = |consuming: bool, returned: bool| {
         any_element
             .clone()
             .validate(move |element, e, emitter| {
-                if let Some(message) = modifier_error(&element, consuming, keeping) {
+                if let Some(message) = modifier_error(&element, consuming, returned) {
                     emitter.emit(Rich::custom(e.span(), message));
                 }
                 element
@@ -903,7 +912,7 @@ where
     // `fn name(params) -> Type`, or `fn name(params)`, which returns `Unit`.
     // A return type can be `borrowing` or `keeping`, written before it, as in
     // `-> borrowing Option<Int>`, and an element of a tuple it returns can be
-    // `keeping` instead, as in `-> (list: keeping Self, inserted: Bool)`.
+    // instead, as in `-> (list: keeping Self, inserted: Bool)`.
     let returned_tuple = comma_list(returned_element, Token::LParen, Token::RParen);
     let returns = just(Token::Arrow)
         .ignore_then(just(Token::Borrowing).or(just(Token::Keeping)).or_not())
@@ -1297,7 +1306,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::syntax::ast::Keeps;
+    use crate::syntax::ast::{Borrows, Keeps};
 
     /// Parses `src` with every span empty, like the ASTs these tests expect,
     /// so that they're compared by what they say rather than where it's
@@ -1812,6 +1821,7 @@ mod tests {
             ty,
             is_consuming: false,
             is_keeping: false,
+            is_borrowing: false,
             span: Span::default(),
         };
         assert_eq!(
@@ -1895,6 +1905,7 @@ mod tests {
                             ty: TypeName::new("Int"),
                             is_consuming: false,
                             is_keeping: false,
+                            is_borrowing: false,
                             span: Span::default(),
                         }])],
                     ),
@@ -3174,6 +3185,7 @@ mod tests {
             ty: TypeName::new(ty),
             is_consuming: false,
             is_keeping: false,
+            is_borrowing: false,
             span: Span::default(),
         }
     }
@@ -3662,6 +3674,7 @@ mod tests {
                                 ty: TypeName::new("Int"),
                                 is_consuming: false,
                                 is_keeping: false,
+                                is_borrowing: false,
                                 span: Span::default(),
                             },
                             TupleElement {
@@ -3670,6 +3683,7 @@ mod tests {
                                 ty: TypeName::new("Int"),
                                 is_consuming: false,
                                 is_keeping: false,
+                                is_borrowing: false,
                                 span: Span::default(),
                             },
                         ]),
@@ -3739,6 +3753,7 @@ mod tests {
                                 ty: TypeName::new("Int"),
                                 is_consuming: false,
                                 is_keeping: false,
+                                is_borrowing: false,
                                 span: Span::default(),
                             },
                             TupleElement {
@@ -3747,6 +3762,7 @@ mod tests {
                                 ty: TypeName::new("Int"),
                                 is_consuming: false,
                                 is_keeping: false,
+                                is_borrowing: false,
                                 span: Span::default(),
                             },
                         ]),
@@ -5319,6 +5335,7 @@ mod tests {
                         ty: TypeName::new("Self"),
                         is_consuming: false,
                         is_keeping: false,
+                        is_borrowing: false,
                         span: Span::default()
                     }],
                     ret: TypeName::new("Bool"),
@@ -5467,6 +5484,7 @@ mod tests {
                             params: vec![TupleElement {
                                 is_consuming: true,
                                 is_keeping: false,
+                                is_borrowing: false,
                                 ty: TypeName::SelfParam("Element".to_string(), Span::default()),
                                 ..param(None, Some("element"), "Unit")
                             }],
@@ -5496,6 +5514,7 @@ mod tests {
                     params: vec![TupleElement {
                         is_consuming: true,
                         is_keeping: false,
+                        is_borrowing: false,
                         ..param(Some("list"), Some("list"), "List")
                     }],
                     ret: TypeName::new("Unit"),
@@ -5581,12 +5600,36 @@ mod tests {
                 }],
             })])
         );
-        // `borrowing` only comes before a return type.
+        // Some elements of a tuple can be, instead of all of it.
+        let program = parse(
+            "
+            impl List {
+                fn split() -> (first: borrowing Self, count: Int, rest: borrowing Self) {}
+            }
+            ",
+        );
+        let Ok(program) = program else {
+            panic!("should parse: {program:?}");
+        };
+        let StmtKind::Impl { functions, .. } = &program[0].kind else {
+            panic!("expected an impl");
+        };
+        assert_eq!(functions[0].borrows(), Some(Borrows::Elements(vec![0, 2])));
+        assert_eq!(
+            functions[0].ret.to_string(),
+            "(first: borrowing Self, count: Int, rest: borrowing Self)"
+        );
+        // `borrowing` only comes before a return type or its elements.
         for src in [
             "impl Int {\nborrowing fn f() -> Int {}\n}",
             "impl Int {\nfn f(x: borrowing Int) {}\n}",
             "impl Int {\nfn f() borrowing -> Int {}\n}",
             "impl Int {\nfn f() -> borrowing {}\n}",
+            "impl Int {\nfn f() -> borrowing (a: borrowing Int) {}\n}",
+            "impl Int {\nfn f() -> (a: (b: borrowing Int)) {}\n}",
+            "impl Int {\nconsuming fn f() -> (a: borrowing Int) {}\n}",
+            "impl Int {\nstatic fn f() -> (a: borrowing Int) {}\n}",
+            "fn f() -> (a: borrowing Int) {}",
             "let borrowing = 1",
         ] {
             assert!(parse(src).is_err(), "{src:?} should not parse");
