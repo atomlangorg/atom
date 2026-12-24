@@ -47,7 +47,7 @@
 //! function is made for each set of arguments it's used with.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, btree_map, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     fmt,
     hash::{Hash, Hasher},
     iter,
@@ -85,7 +85,7 @@ pub use errors::{Borrowed, CheckError, Consumption, MemberKind, Overlap};
 use exprs::{Member, Receiver, Typed, call, split};
 use overloads::OverloadCall;
 use ownership::{
-    Flow, Kept, Lends, Matched, Path, Place, Projection, drop_before_breaks, field_path_base,
+    Flow, Kept, Lends, Looped, Matched, Path, Place, Tagged, drop_before, field_path_base,
     is_whole, taken_paths,
 };
 use patterns::{Space, bindings};
@@ -293,6 +293,16 @@ struct Signature<'a> {
     keeps: Option<Keeps>,
 }
 
+impl Signature<'_> {
+    /// Whether it's the `new` of the standard library's `ChoiceOption`, which
+    /// builds a choice holding what it's given.
+    fn builds_choice(&self) -> bool {
+        self.name.starts_with("stdlib/choices::ChoiceOption<")
+            && self.name.ends_with(">.new")
+            && self.params.len() == 1
+    }
+}
+
 /// A function, which a call or a function used as a value refers to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FnRef {
@@ -367,8 +377,8 @@ enum Callee {
     Method {
         function: FnRef,
         receiver: ir::Expr,
-        /// The type of `receiver`.
-        ty: Type,
+        /// Where `receiver` is, if it isn't `Copy` or a new value.
+        place: Option<Place>,
     },
     /// `value`, whose `call` takes a tuple `input`, which the arguments
     /// build. `call` and `returns` are `None` if they're unknown.
@@ -734,13 +744,12 @@ struct FnContext<'a> {
     /// Whether it can return part of what it borrows, as `Checker::can_lend`
     /// says.
     can_lend: bool,
-    /// What it returns, if it can be either part of what it borrows or a
-    /// value of its own, as `Checker::either_type` says.
-    returns_either: Option<Type>,
-    /// Where the value being returned is written, while it's checked, if the
-    /// function returns `borrowing`. A group built there with `Self { ... }`
-    /// can be built from part of `self`, as `Checker::construct` says.
-    returning: Option<Span>,
+    /// What it returns, if that's along with a tag, as `Checker::tagged_type`
+    /// says.
+    returns_tagged: Option<Type>,
+    /// What it lends its callers, as `Checker::infer_lends` found, which says
+    /// what each tag means.
+    sources: Lends,
     /// Where the value being matched with patterns is written, while it's
     /// checked. A tuple written there isn't built, as `Checker::matched`
     /// says.
@@ -776,9 +785,9 @@ struct FnContext<'a> {
     /// The local each value that's been stashed is in, by where the value
     /// is written, which is what it's part of.
     stashed: HashMap<Span, usize>,
-    /// The locals holding what calls gave that might be values of their own,
-    /// as `Checker::either` says, and their types.
-    either: HashMap<usize, Type>,
+    /// The locals holding what calls gave along with tags, as
+    /// `Checker::tagged` says.
+    tagged: HashMap<usize, Tagged>,
     /// Whether it's the `drop` of an `impl` of `Drop`, so its `self` isn't
     /// dropped, which would run it again, but its fields are, as
     /// `Checker::drop_local` says.
@@ -980,10 +989,13 @@ struct Checker<'a> {
     /// The functions in `functions` that stand for a constraint's trait's
     /// methods, by their indexes.
     fn_stand_ins: HashMap<usize, FnStandIn<'a>>,
-    /// The calls that were last checked as calling a function that lends
-    /// what it returns, as `lends` says, by their files and where they're
-    /// written, whose values are part of what they're given, like fields.
-    projections: HashMap<(usize, Span), Projection>,
+    /// Where what each call gives is, by its file and where it's written, if
+    /// it was last checked as calling a function that lends what it returns,
+    /// as `lends` says, so it's part of what it was given, like a field. Also
+    /// where each value that's built is, if it was last checked as only
+    /// borrowing what it holds, as `Checker::view` says, or `None` if it's a
+    /// new value.
+    projections: HashMap<(usize, Span), Option<Place>>,
     /// What each function that borrows something returns part of, by its
     /// index in `functions`, once `infer_lends` has worked it out, or what's
     /// been found so far while it does.

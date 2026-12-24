@@ -429,14 +429,13 @@ pub enum CheckError {
         whole: String,
         by: String,
     },
-    /// A value shown as `name`, which might be part of any of `wholes`, or a
-    /// value of its own if `own`, was consumed, so which of them would still
-    /// need dropping isn't known.
-    ConsumedEither {
-        name: String,
-        wholes: Vec<String>,
-        own: bool,
-    },
+    /// A value shown as `name`, which might be part of any of `wholes`,
+    /// depending on which path ran, was consumed, so which of them would
+    /// still need dropping isn't known.
+    ConsumedEither { name: String, wholes: Vec<String> },
+    /// A value shown as `name` was consumed, but it's built around part of
+    /// the local `whole`, which it only borrows.
+    ConsumedHolder { name: String, whole: String },
     /// Part of a value of `ty`, which implements `Drop` itself, was
     /// consumed outside the file declaring `ty`, which would stop the value
     /// being dropped as `ty` says.
@@ -1154,29 +1153,23 @@ impl fmt::Display for CheckError {
             },
             Self::ConsumedWhileLent(name) => write!(
                 f,
-                "cannot consume `{name}` because the call it's in also borrows it"
+                "cannot consume `{name}` because the call or tuple it's in also borrows it"
             ),
             Self::ConsumedUnplaced { name, whole, by } => write!(
                 f,
                 "cannot consume `{name}` because {by} doesn't say where in `{whole}` it is, \
                  so what's left of `{whole}` couldn't be dropped"
             ),
-            Self::ConsumedEither { name, wholes, own } => {
-                let wholes = quoted_list(wholes, "or");
-                if *own {
-                    write!(
-                        f,
-                        "cannot consume `{name}` because it might be part of {wholes} rather than \
-                         a value of its own"
-                    )
-                } else {
-                    write!(
-                        f,
-                        "cannot consume `{name}` because it could be part of {wholes}, so which \
-                         of them would still need dropping isn't known"
-                    )
-                }
-            }
+            Self::ConsumedEither { name, wholes } => write!(
+                f,
+                "cannot consume `{name}` because it could be part of {}, so which of them would \
+                 still need dropping isn't known",
+                quoted_list(wholes, "or")
+            ),
+            Self::ConsumedHolder { name, whole } => write!(
+                f,
+                "cannot consume `{name}` because it only borrows what it holds from `{whole}`"
+            ),
             Self::TakenApart { name, ty } => write!(
                 f,
                 "cannot consume `{name}` because it's part of a `{ty}`, which implements \
@@ -1189,12 +1182,12 @@ impl fmt::Display for CheckError {
             ),
             Self::ReturnedPart { name, whole } => {
                 let what = match whole {
-                    Some(whole) => format!("part of `{whole}`"),
-                    None => "a value of its own".to_string(),
+                    Some(whole) => format!("borrow from `{whole}`"),
+                    None => "be a value of its own".to_string(),
                 };
                 write!(
                     f,
-                    "cannot return `{name}` because it might be {what}, which is dropped when the \
+                    "cannot return `{name}` because it might {what}, which is dropped when the \
                      function returns"
                 )
             }

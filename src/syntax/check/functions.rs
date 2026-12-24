@@ -159,10 +159,11 @@ impl<'a> Checker<'a> {
             ..
         } = self.functions[index].clone();
 
-        let returns_either = returns
+        let sources = self.lends_of(index);
+        let returns_tagged = returns
             .clone()
-            .filter(|_| self.lends_of(index).gives_either())
-            .map(|returns| self.either_type(returns));
+            .filter(|_| sources.is_tagged())
+            .map(|returns| self.tagged_type(returns));
 
         // The body starts a new function scope holding the parameters. It can
         // see the functions and types declared outside it, but not values.
@@ -177,8 +178,8 @@ impl<'a> Checker<'a> {
             // `borrowing`, whose `self` is what it returns part of.
             returns_borrowed: returns_borrowed && matches!(kind, FnKind::Method(_)) && !consuming,
             can_lend: self.can_lend(index),
-            returns_either: returns_either.clone(),
-            returning: None,
+            returns_tagged: returns_tagged.clone(),
+            sources,
             matching: None,
             locals: vec![],
             loops: vec![],
@@ -192,7 +193,7 @@ impl<'a> Checker<'a> {
             statement_scope: 0,
             temps: vec![],
             stashed: HashMap::new(),
-            either: HashMap::new(),
+            tagged: HashMap::new(),
             drops_self: self.drop_fns.contains(&index),
         });
         self.enter_scope();
@@ -265,7 +266,7 @@ impl<'a> Checker<'a> {
             .into_iter()
             .map(|ty| ty.map(|ty| ty.id))
             .collect::<Option<_>>()
-            .zip(returns_either.or(returns))
+            .zip(returns_tagged.or(returns))
             .map(|(locals, returns)| ir::Function {
                 name: full_name,
                 locals,

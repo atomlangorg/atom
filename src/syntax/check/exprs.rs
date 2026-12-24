@@ -190,19 +190,22 @@ impl<'a> Checker<'a> {
                 self.calling(|checker| checker.call(callee, args, span))
             }
             ExprKind::Construct(fields) => self.construct(span, fields),
-            ExprKind::Paren(value) => match expected.and_then(|ty| self.elements(ty.id)) {
-                // A tuple with one unlabelled element is built from a value in
-                // brackets, as in `(1)`.
-                Some([element]) if element.label.is_none() => {
-                    let arg = Arg {
-                        label: None,
-                        value: (**value).clone(),
-                        span,
-                    };
-                    self.tuple(&[arg], expected, true)
+            ExprKind::Paren(value) => {
+                self.projections.remove(&(self.cx.file, span));
+                match expected.and_then(|ty| self.elements(ty.id)) {
+                    // A tuple with one unlabelled element is built from a value in
+                    // brackets, as in `(1)`.
+                    Some([element]) if element.label.is_none() => {
+                        let arg = Arg {
+                            label: None,
+                            value: (**value).clone(),
+                            span,
+                        };
+                        self.tuple(&[arg], expected, Some(span))
+                    }
+                    _ => self.expr_as(value, expected),
                 }
-                _ => self.expr_as(value, expected),
-            },
+            }
             ExprKind::Tuple(values) => {
                 // One that's matched isn't built, as `matched` says.
                 let built = self
@@ -210,7 +213,7 @@ impl<'a> Checker<'a> {
                     .current_fn
                     .as_ref()
                     .is_none_or(|function| function.matching != Some(span));
-                self.tuple(values, expected, built)
+                self.tuple(values, expected, built.then_some(span))
             }
             ExprKind::MethodCall {
                 receiver,
@@ -460,9 +463,16 @@ impl<'a> Checker<'a> {
     /// from its elements, and it's that type if they're the same. Otherwise,
     /// its elements are named after their labels, so `(x: 1)` is `(x: Int)`,
     /// and the elements without labels can't be read.
-    /// Checks a tuple built from `values`, which consumes them if it's
-    /// `built`, rather than only matched, as `matched` says.
-    pub(super) fn tuple(&mut self, values: &[Arg], expected: Option<&Type>, built: bool) -> Typed {
+    ///
+    /// If it's `built`, at the place given, rather than only matched, as
+    /// `matched` says, it consumes its values, or only borrows them, as
+    /// `hold` says.
+    pub(super) fn tuple(
+        &mut self,
+        values: &[Arg],
+        expected: Option<&Type>,
+        built: Option<Span>,
+    ) -> Typed {
         let expected_elements = expected
             .and_then(|ty| self.elements(ty.id))
             .filter(|elements| {
@@ -473,7 +483,8 @@ impl<'a> Checker<'a> {
                         .all(|(element, value)| element.label == value.label)
             })
             .map(<[_]>::to_vec);
-        // A tuple holds what it's built from, so it consumes it.
+        let mut held = vec![];
+        let lent = self.lent_count();
         let typed: Vec<_> = values
             .iter()
             .enumerate()
@@ -482,13 +493,22 @@ impl<'a> Checker<'a> {
                     .as_ref()
                     .map(|elements| &elements[index].ty);
                 let typed = self.expr_as(&value.value, element);
-                if built {
-                    self.consume_expr(&value.value, typed.ty.as_ref(), "building a tuple");
+                if built.is_some() {
+                    held.push(self.hold(&value.value, typed.ty.as_ref(), "building a tuple"));
+                } else {
+                    // What it's matched with borrows it, so the others can't
+                    // consume it.
+                    self.lend(&value.value, typed.ty.as_ref());
                 }
                 typed
             })
             .collect();
-        let (found, lowered) = split(typed);
+        let (found, mut lowered) = split(typed);
+        self.forget_lent(lent);
+        if let Some(span) = built {
+            let values = values.iter().map(|value| &value.value);
+            self.view(span, held, values, &found, &mut lowered);
+        }
 
         // An element whose type is unknown has already been reported.
         let is_expected = expected_elements.is_some_and(|elements| {
@@ -928,7 +948,8 @@ impl<'a> Checker<'a> {
         };
         // The values are still checked if the type is unknown, so their
         // errors are found. Otherwise, they take their types from its fields.
-        // It holds them, so it consumes them.
+        // It holds them, so it consumes them, or only borrows them, as `hold`
+        // says.
         let fields = match &ty {
             Some(ty) => self.fields(ty.id).to_vec(),
             None => vec![],
@@ -937,28 +958,21 @@ impl<'a> Checker<'a> {
             Some(ty) => format!("constructing `{ty}`"),
             None => "constructing a group".to_string(),
         };
-        // What a method that returns `borrowing` returns is part of `self`,
-        // so if it's built here, it can be built from part of `self` without
-        // consuming it. Only one part, since parts of `self` can overlap.
-        let mut from_self = self
-            .cx
-            .current_fn
-            .as_ref()
-            .is_some_and(|function| function.returning == Some(span));
+        let mut held = vec![];
+        let lent = self.lent_count();
         let typed = values.iter().enumerate().map(|(index, value)| {
             let expected = fields
                 .get(index)
                 .filter(|field| field.name == value.name)
                 .and_then(|field| field.ty.as_ref());
             let typed = self.expr_as(&value.value, expected);
-            if from_self && self.part_of_self(&value.value, typed.ty.as_ref()) {
-                from_self = false;
-            } else {
-                self.consume_expr(&value.value, typed.ty.as_ref(), &by);
-            }
+            held.push(self.hold(&value.value, typed.ty.as_ref(), &by));
             typed
         });
-        let (found, lowered) = split(typed.collect());
+        let (found, mut lowered) = split(typed.collect());
+        self.forget_lent(lent);
+        let held_values = values.iter().map(|value| &value.value);
+        self.view(span, held, held_values, &found, &mut lowered);
         let Some(ty) = ty else {
             return Typed::UNKNOWN;
         };
