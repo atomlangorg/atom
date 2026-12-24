@@ -27,7 +27,7 @@ use super::{
         FieldValue, Function, Import, ImportPath, MatchArm, Mutability, Name, Pattern, PatternKind,
         Program, Span, Stmt, StmtKind, TupleElement, TuplePattern, TypeName, UnOp,
     },
-    lexer::{self, Token},
+    lexer::{self, LexError, Token},
 };
 
 pub type ParseError<'src> = Rich<'src, Token<'src>>;
@@ -55,16 +55,30 @@ fn parse_tokens<'src>(
     end: usize,
 ) -> Result<Program, Vec<ParseError<'src>>> {
     let tokens: Vec<_> = tokens.collect();
-    // The comment hides the rest of the source, so any other error is likely
-    // to be caused by it.
-    if let Some(&(Token::UnclosedComment, span)) = tokens.last() {
-        return Err(vec![Rich::custom(
-            span,
-            "this comment is never closed with `*/`",
-        )]);
+    // What was meant by input that isn't a token is unknown, so any error from
+    // parsing the tokens around it is likely to be caused by it.
+    let errors = lex_errors(&tokens);
+    if !errors.is_empty() {
+        return Err(errors);
     }
     let stream = Stream::from_iter(tokens).map((end..end).into(), |(t, s)| (t, s));
     program_parser().parse(stream).into_result()
+}
+
+/// The errors in `tokens` from lexing. Unknown characters next to each other,
+/// such as those of a word in another alphabet, are one error at the first.
+fn lex_errors<'src>(tokens: &[(Token<'src>, SimpleSpan)]) -> Vec<ParseError<'src>> {
+    let mut errors = vec![];
+    let mut unknown_end = None;
+    for (tok, span) in tokens {
+        let Token::Error(error) = tok else { continue };
+        if *error == LexError::UnknownCharacter && unknown_end.replace(span.end) == Some(span.start)
+        {
+            continue;
+        }
+        errors.push(Rich::custom(*span, error.to_string()));
+    }
+    errors
 }
 
 /// Combines the operands of a binary operator into an expression.
@@ -3122,9 +3136,34 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_token() {
-        let errs = super::parse("let x = 1 $ 2").unwrap_err();
-        assert_eq!(errs[0].span().into_range(), 10..11);
+    fn rejects_input_that_is_not_a_token() {
+        let unknown = "unknown character";
+        let too_big = "this integer is too big for any integer type";
+        let unclosed = "this comment is never closed with `*/`";
+        for (src, expected) in [
+            ("let x = 1 $ 2", vec![(10..11, unknown)]),
+            ("let x = 18446744073709551616", vec![(8..28, too_big)]),
+            ("let x = -18446744073709551616", vec![(9..29, too_big)]),
+            // Only the first of the characters next to each other.
+            ("let 日本 = 1", vec![(4..7, unknown)]),
+            ("# #", vec![(0..1, unknown), (2..3, unknown)]),
+            // Every one is reported, but not the errors they might cause.
+            (
+                "let x = )\nlet y = $\nlet z = 99999999999999999999 /*",
+                vec![(18..19, unknown), (28..48, too_big), (49..51, unclosed)],
+            ),
+        ] {
+            let errs: Vec<_> = super::parse(src)
+                .unwrap_err()
+                .iter()
+                .map(|err| (err.span().into_range(), err.to_string()))
+                .collect();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(span, message)| (span, message.to_string()))
+                .collect();
+            assert_eq!(errs, expected, "{src:?}");
+        }
     }
 
     /// A parameter with `label` and `name`, which are `None` for `_`.
