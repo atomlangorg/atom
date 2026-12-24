@@ -383,7 +383,7 @@ impl<'a> Checker<'a> {
                 template: Some(template),
                 constraints: Some(index),
                 consuming: declared.is_consuming,
-                returns_borrowed: declared.returns_borrowed,
+                borrows: declared.borrows(),
                 keeps: declared.keeps(),
             });
             self.lowered_functions.push(None);

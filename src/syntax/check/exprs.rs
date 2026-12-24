@@ -506,7 +506,8 @@ impl<'a> Checker<'a> {
         let (found, mut lowered) = split(typed);
         self.forget_lent(lent);
         if let Some(span) = built {
-            let values = values.iter().map(|value| &value.value);
+            let values = values.iter().enumerate();
+            let values = values.map(|(index, value)| (Some(Step::Field(index)), &value.value));
             self.view(span, held, values, &found, &mut lowered);
         }
 
@@ -971,7 +972,9 @@ impl<'a> Checker<'a> {
         });
         let (found, mut lowered) = split(typed.collect());
         self.forget_lent(lent);
-        let held_values = values.iter().map(|value| &value.value);
+        let held_values = values.iter().enumerate();
+        let held_values =
+            held_values.map(|(index, value)| (Some(Step::Field(index)), &value.value));
         self.view(span, held, held_values, &found, &mut lowered);
         let Some(ty) = ty else {
             return Typed::UNKNOWN;

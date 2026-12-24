@@ -93,7 +93,7 @@ impl<'a> Checker<'a> {
                 template: None,
                 constraints: None,
                 consuming: false,
-                returns_borrowed: false,
+                borrows: None,
                 keeps: None,
             },
         }
@@ -170,7 +170,14 @@ impl<'a> Checker<'a> {
         (found, mut lowered): (Vec<Option<Type>>, Vec<ir::Expr>),
         span: Span,
     ) -> Typed {
-        let values = iter::once(&arg.value);
+        let option = match &callee {
+            Callee::Method {
+                receiver: ir::Expr::Tag { index, .. },
+                ..
+            } => Some(Step::Option(*index)),
+            _ => None,
+        };
+        let values = iter::once((option, &arg.value));
         self.view(span, vec![held], values, &found, &mut lowered);
         let args = std::slice::from_ref(arg);
         self.checked_call(callee, name, signature, args, (found, lowered), span)

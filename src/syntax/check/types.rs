@@ -82,6 +82,7 @@ impl<'a> Checker<'a> {
                         ty: TypeName::new(&element.ty.name),
                         is_consuming: false,
                         is_keeping: false,
+                        is_borrowing: false,
                         span: Span::default(),
                     };
                     element.to_string()

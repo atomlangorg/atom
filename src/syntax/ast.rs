@@ -206,15 +206,26 @@ pub struct TupleElement {
     /// fn` returns, so it holds everything the function consumed, as
     /// `Function::returns_kept` says of a whole return type.
     pub is_keeping: bool,
+    /// Whether it's written `list: borrowing Type`, in the tuple a method
+    /// returns, so it's part of `self`, as `Function::returns_borrowed` says
+    /// of a whole return type.
+    pub is_borrowing: bool,
     pub span: Span,
 }
 
 impl fmt::Display for TupleElement {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let modifier = match (self.is_consuming, self.is_keeping) {
-            (true, _) => "consuming ",
-            (false, true) => "keeping ",
-            (false, false) => "",
+        let modifier = match self {
+            Self {
+                is_consuming: true, ..
+            } => "consuming ",
+            Self {
+                is_keeping: true, ..
+            } => "keeping ",
+            Self {
+                is_borrowing: true, ..
+            } => "borrowing ",
+            _ => "",
         };
         let ty = format!("{modifier}{}", self.ty);
         match (&self.label, &self.name) {
@@ -634,7 +645,9 @@ pub struct Function {
     /// Whether the return type is written `-> borrowing Type`, so what it
     /// returns is part of `self`, which callers borrow from the value they
     /// called it on, like a field, rather than a value of its own. Only a
-    /// method that borrows `self` can.
+    /// method that borrows `self` can, or elements of a tuple it returns can
+    /// be `borrowing` instead, as `borrows` says. It only needs to say so
+    /// where its body doesn't show it, or it's in a `trait`.
     pub returns_borrowed: bool,
     /// Whether the return type is written `-> keeping Type`, so what it
     /// returns holds everything that was part of `self`, which it consumes,
@@ -657,6 +670,32 @@ pub struct Function {
 }
 
 impl Function {
+    /// Which of what it returns is part of `self`, if it returns
+    /// `borrowing`: all of it, or some elements of the tuple it returns.
+    pub fn borrows(&self) -> Option<Borrows> {
+        if self.returns_borrowed {
+            return Some(Borrows::Whole);
+        }
+        let TypeName::Tuple(elements) = &self.ret else {
+            return None;
+        };
+        let borrowing = elements.iter().enumerate();
+        let borrowing: Vec<_> = borrowing
+            .filter(|(_, element)| element.is_borrowing)
+            .map(|(index, _)| index)
+            .collect();
+        (!borrowing.is_empty()).then_some(Borrows::Elements(borrowing))
+    }
+
+    /// Whether it says all of what it returns is `borrowing`, and that some
+    /// of its elements are, which says it twice.
+    pub fn borrows_more_than_once(&self) -> bool {
+        let TypeName::Tuple(elements) = &self.ret else {
+            return false;
+        };
+        self.returns_borrowed && elements.iter().any(|element| element.is_borrowing)
+    }
+
     /// What holds everything it consumes, if it returns `keeping`: all of
     /// what it returns, or the element at an index of the tuple it returns.
     pub fn keeps(&self) -> Option<Keeps> {
@@ -682,6 +721,16 @@ impl Function {
         let kept = elements.iter().filter(|element| element.is_keeping).count();
         kept + usize::from(self.returns_kept) > 1
     }
+}
+
+/// Which of what a method that returns `borrowing` returns is part of `self`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Borrows {
+    /// All of what it returns.
+    Whole,
+    /// The elements at these indexes of the tuple it returns. The others are
+    /// given away, as they are by any other function.
+    Elements(Vec<usize>),
 }
 
 /// What holds everything a `consuming fn` that returns `keeping` consumes.

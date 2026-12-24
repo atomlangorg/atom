@@ -13061,20 +13061,12 @@ fn functions_cannot_return_part_of_what_they_drop() {
     ] {
         assert_eq!(returning(value), [""; 0], "{value}");
     }
-    // But it can't return something that only borrows part of them.
+    // Nor what's only somewhere in one of them, or, if it says what it
+    // returns is `borrowing`, something new.
     let src = "
-        fn pair(borrowed: Token, ready: Bool) -> (a: Token, b: Token) {
-            let own = Token.new()
-            if ready {
-                return (a: borrowed, b: borrowed)
-            }
-            return (a: borrowed, b: own)
-        }
-
-        fn option(borrowed: Token) -> Option<Token> {
-            let own = Token.new()
-            let either = pick(borrowed, own, first: true)
-            return .some.new((either, borrowed).first)
+        fn pair(borrowed: Token) -> (a: Token, b: Token) {
+            let own = List<Token>.new()
+            return (a: borrowed, b: own.first().unwrap())
         }
 
         impl Pair {
@@ -13083,17 +13075,11 @@ fn functions_cannot_return_part_of_what_they_drop() {
             }
         }
         ";
-    let src = src.replace(
-        "(either, borrowed).first",
-        "(first: either, second: borrowed).first",
-    );
     assert_eq!(
         messages_top(&format!("{TOKENS}{LENDING}{src}")),
         [
             "cannot return `(...)` because it might borrow from `own`, which is dropped when the \
              function returns",
-            "cannot return `.some.new(...)` because it might borrow from `own`, which is dropped \
-             when the function returns",
             "cannot return `orNew(...)` because it might be a value of its own, which is dropped \
              when the function returns",
         ]
@@ -13150,9 +13136,10 @@ fn values_built_around_what_is_borrowed_only_borrow_it() {
     let body = "
         let token = Token.new()
         let wrapped = wrap(token)
-        let tuple = (first: borrowed, second: wrapped, third: Token.new())
+        let tuple = (first: borrowed, second: wrap(borrowed), third: Token.new())
         look(at: tuple.second.unwrap())
         look(at: tuple.third)
+        look(at: wrapped.unwrap())
         look(at: both(token, borrowed).b)
         look(at: Pair.of(borrowed).swapped().left)
         match Option.some.new(borrowed) {
@@ -13171,16 +13158,18 @@ fn values_built_around_what_is_borrowed_only_borrow_it() {
         let pair = both(token, borrowed)
         take(token)
         look(at: wrapped.unwrap())
+        look(at: pair.a)
         look(at: pair.b)
         ";
     assert_eq!(
         messages(body),
         [
-            "cannot use `wrapped` because it's part of `token`, which was consumed by `take`",
-            "cannot use `pair` because it's part of `token`, which was consumed by `take`",
+            "cannot use `wrapped` because `token`, which is part of it, was consumed by `take`",
+            "cannot use `pair.a` because it's part of `token`, which was consumed by `take`",
         ]
     );
-    // And they can't be given away, since what they hold isn't theirs.
+    // And what they hold can only be given away if it isn't borrowed, and
+    // where it is is known.
     let body = "
         let lists = List<Token>.new()
         let first = lists.first().unwrap()
@@ -13194,8 +13183,6 @@ fn values_built_around_what_is_borrowed_only_borrow_it() {
         [
             "cannot consume `tuple` because `List<Token>.first` doesn't say where in `lists` it \
              is, so what's left of `lists` couldn't be dropped",
-            "cannot consume `wrap(...).unwrap()` because `wrap` doesn't say where in \
-             `Token.new()` it is, so what's left of `Token.new()` couldn't be dropped",
             "cannot consume `borrowed` because it's a parameter, which is borrowed unless it's \
              declared `consuming`",
         ]
@@ -13221,6 +13208,228 @@ fn values_built_around_what_is_borrowed_only_borrow_it() {
     );
 }
 
+/// Atom source declaring functions that return some of what they borrow along
+/// with something new, for using after `TOKENS` and `LENDING`.
+const HALVES: &str = "
+    fn half(_ token: Token) -> (old: Token, new: Token) {
+        return (old: token, new: Token.new())
+    }
+
+    fn either(_ token: Token, first: Bool) -> (old: Token, new: Token) {
+        if first {
+            return half(token)
+        }
+        return (old: Token.new(), new: token)
+    }
+
+    fn both(_ a: Token, _ b: Token) -> (old: Token, new: Token) {
+        return (old: a, new: b)
+    }
+
+    impl Pair {
+        fn renewed() -> Self {
+            return Self { left: self.left, right: Token.new() }
+        }
+    }
+
+    fn takeBoth(_ both: consuming (old: Token, new: Token)) {}
+";
+
+/// The messages of the errors from checking `src` as the body of a function,
+/// like `messages_lending`, after `HALVES` too.
+fn messages_halves(src: &str) -> Vec<String> {
+    messages_top(&format!(
+        "{TOKENS}{LENDING}{HALVES}\nfn body(borrowed: Token, ready: Bool) {{\n{src}\n}}"
+    ))
+}
+
+#[test]
+fn functions_can_return_what_they_borrow_along_with_something_new() {
+    // Each part is only part of what it's from, so the new one is theirs to
+    // give away, and can still be used once the other is gone.
+    let src = "
+        let token = Token.new()
+        let halves = half(token)
+        take(halves.new)
+        look(at: halves.old)
+        look(at: token)
+        let more = half(token)
+        take(token)
+        look(at: more.new)
+        take(more.new)
+        (old: let old, new: var new) = half(borrowed)
+        look(at: old)
+        new = Token.new()
+        let pair = Pair.new()
+        let renewed = pair.renewed()
+        take(pair.right)
+        look(at: renewed.left)
+        take(renewed.right)
+        let wrapped = Option.some.new((half(borrowed), 1))
+        ";
+    assert_eq!(messages_halves(src), [""; 0]);
+    // All of it can be too, if everything it's part of can.
+    let src = "
+        let token = Token.new()
+        takeBoth(half(token))
+        look(at: token)
+        let other = Token.new()
+        takeBoth(either(other, first: ready))
+        look(at: other)
+        takeBoth(half(borrowed))
+        let same = Token.new()
+        takeBoth(both(same, same))
+        ";
+    assert_eq!(
+        messages_halves(src),
+        [
+            "cannot use `token` because it's part of `half(...)`, which was consumed by `takeBoth`",
+            "cannot use `other` because it's part of `either(...)`, which might have been \
+             consumed by `takeBoth`",
+            "cannot consume `borrowed` because it's a parameter, which is borrowed unless it's \
+             declared `consuming`",
+            "cannot consume `both(...)` because it holds the same part of `same` more than once",
+        ]
+    );
+    // What's borrowed ends with what it's from, and so does what holds it.
+    let src = "
+        let token = Token.new()
+        let halves = half(token)
+        let mixed = either(token, first: ready)
+        take(token)
+        look(at: halves.old)
+        takeBoth(halves)
+        look(at: mixed.new)
+        let more = half(borrowed)
+        take(more.new)
+        let gone = more.new.id
+        takeBoth(more)
+        ";
+    assert_eq!(
+        messages_halves(src),
+        [
+            "cannot use `halves.old` because it's part of `token`, which was consumed by `take`",
+            "cannot use `halves` because `token`, which is part of it, was consumed by `take`",
+            "cannot use `mixed.new` because it's part of `token`, which was consumed by `take`",
+            "cannot use `more` because `more.new`, which is part of it, was consumed by `take`",
+            "cannot consume `more` because it's part of a borrowed value",
+        ]
+    );
+}
+
+#[test]
+fn elements_of_what_methods_return_can_be_borrowing() {
+    // A trait can say which parts of what its functions return are.
+    let src = "
+        trait Split {
+            fn split() -> (first: borrowing Token, rest: Token)
+        }
+
+        impl Pair with Split {
+            fn split() -> (first: borrowing Token, rest: Token) {
+                return (first: self.left, rest: Token.new())
+            }
+        }
+
+        impl Token with Split {
+            fn split() -> (first: Token, rest: Token) {
+                return (first: Token.new(), rest: Token.new())
+            }
+        }
+
+        group Holder<T> where T == some Split {
+            value: T
+        }
+
+        impl Holder {
+            fn rest() -> Token {
+                return self.value.split().rest
+            }
+
+            fn first() -> Token {
+                return self.value.split().first
+            }
+
+            consuming fn taken() -> Token {
+                return self.value.split().first
+            }
+        }
+        ";
+    assert_eq!(
+        messages_top(&format!("{TOKENS}{LENDING}{src}")),
+        [
+            "trait `Split` declares this function as `fn split() -> (first: borrowing Token, \
+             rest: Token)`",
+            "cannot consume `self.value.split().first` because `T.split` doesn't say where in \
+             `self` it is, so what's left of `self` couldn't be dropped",
+        ]
+    );
+    // Those are the only parts that can be borrowed, and only from `self`.
+    let src = "
+        impl Pair {
+            fn swapped() -> (a: Token, b: borrowing Token) {
+                return (a: self.right, b: self.left)
+            }
+
+            fn other(_ token: Token) -> (a: Token, b: borrowing Token) {
+                return (a: Token.new(), b: token)
+            }
+
+            fn read(_ lists: List<Token>) -> (a: Token, b: borrowing Token) {
+                return (a: Token.new(), b: Token.new())
+            }
+
+            fn sometimes(new: Bool) -> (a: Token, b: borrowing Token) {
+                return (a: Token.new(), b: orNew(self.left, new: new))
+            }
+
+            fn taken() -> (a: Token, b: borrowing Token) {
+                let pair = Pair.new()
+                return (a: pick(pair.left, pair.right, first: true), b: self.left)
+            }
+        }
+        ";
+    assert_eq!(
+        messages_top(&format!("{TOKENS}{LENDING}{src}")),
+        [
+            "cannot return `(...)` because it's borrowed in an element that the return type \
+             doesn't say is `borrowing`",
+            "a method that returns `borrowing` can only return part of `self`, which its callers \
+             borrow it from, but `token` is borrowed from somewhere else",
+            "cannot return `(...)` because it might be a value of its own, which is dropped when \
+             the function returns",
+        ]
+    );
+}
+
+#[test]
+fn what_is_returned_cannot_be_from_too_many_things() {
+    let elements = |count: usize, show: &dyn Fn(usize) -> String| {
+        let shown: Vec<_> = (0..count).map(show).collect();
+        shown.join(", ")
+    };
+    let src = |count| {
+        let types = elements(count, &|index| format!("e{index}: Token"));
+        let values = elements(count, &|index| {
+            format!("e{index}: orNew(token, new: ready)")
+        });
+        format!(
+            "{TOKENS}{LENDING}
+            fn many(_ token: Token, ready: Bool) -> ({types}) {{
+                return ({values})
+            }}"
+        )
+    };
+    assert_eq!(messages_top(&src(6)), [""; 0]);
+    assert_eq!(
+        messages_top(&src(9)),
+        [
+            "cannot return `(...)` because what it's built from could be borrowed or new in too \
+             many different ways"
+        ]
+    );
+}
+
 #[test]
 fn vars_given_what_is_borrowed_only_borrow() {
     let src = "
@@ -13241,6 +13450,45 @@ fn vars_given_what_is_borrowed_only_borrow() {
         return longest
         ";
     assert_eq!(messages_lending(src), [""; 0]);
+    // Each run of a loop can give it something from inside the loop, which
+    // is gone by the next.
+    let src = "
+        var current = borrowed
+        var halves = half(borrowed)
+        loop {
+            look(at: borrowed)
+            current = Token.new()
+            look(at: current)
+            let inner = Token.new()
+            halves = half(inner)
+            look(at: halves.old)
+        }
+        ";
+    assert_eq!(messages_halves(src), [""; 0]);
+    let messages = |value: &str, made: &str| {
+        messages_halves(&format!(
+            "var current = {value}
+            loop {{
+                look(at: current{made})
+                current = {}
+            }}",
+            value.replace("borrowed", "Token.new()")
+        ))
+    };
+    assert_eq!(
+        messages("same(borrowed)", ""),
+        [
+            "cannot use `current` because it's part of `Token.new()`, which was dropped in an \
+             earlier run of the loop"
+        ]
+    );
+    assert_eq!(
+        messages("half(borrowed)", ".old"),
+        [
+            "cannot use `current.old` because it's part of `Token.new()`, which was dropped in \
+             an earlier run of the loop"
+        ]
+    );
     let src = "
         var longest = borrowed
         if ready {
@@ -13365,7 +13613,7 @@ fn borrowing_methods_can_build_what_they_return_from_part_of_self() {
                 return Self {{ token: self.token, spare: Token.new() }}
             }}
 
-            fn copied() -> Self {{
+            fn renewed() -> Self {{
                 return Self {{ token: self.token, spare: Token.new() }}
             }}
 
@@ -13375,14 +13623,13 @@ fn borrowing_methods_can_build_what_they_return_from_part_of_self() {
         }}
         "
     );
-    // What's returned can only borrow from `self`, and a new token would be
-    // dropped when the method returns.
+    // All of what's `borrowing` is part of `self`, so callers wouldn't drop a
+    // new token, but they can tell when it doesn't say that.
     assert_eq!(
         messages_top(src),
-        vec![
+        [
             "cannot return `Self { ... }` because it might borrow from `Token.new()`, which is \
-             dropped when the function returns";
-            2
+             dropped when the function returns"
         ]
     );
 }
