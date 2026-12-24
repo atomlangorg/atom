@@ -54,6 +54,15 @@ fn parse_tokens<'src>(
     tokens: impl Iterator<Item = (Token<'src>, SimpleSpan)> + 'src,
     end: usize,
 ) -> Result<Program, Vec<ParseError<'src>>> {
+    let tokens: Vec<_> = tokens.collect();
+    // The comment hides the rest of the source, so any other error is likely
+    // to be caused by it.
+    if let Some(&(Token::UnclosedComment, span)) = tokens.last() {
+        return Err(vec![Rich::custom(
+            span,
+            "this comment is never closed with `*/`",
+        )]);
+    }
     let stream = Stream::from_iter(tokens).map((end..end).into(), |(t, s)| (t, s));
     program_parser().parse(stream).into_result()
 }
@@ -2999,8 +3008,21 @@ mod tests {
 
     #[test]
     fn rejects_unbalanced_block_comments() {
-        let errs = super::parse("let x = 1 /* /* */").unwrap_err();
-        assert_eq!(errs[0].span().into_range(), 10..18);
+        for (src, span) in [
+            ("/*fn main() -> Int", 0..2),
+            ("let x = 1 /* /* */", 10..12),
+            // The function's missing `}` is in the comment.
+            ("fn f() {\n/* }\n", 9..11),
+            ("use ./a/*", 7..9),
+        ] {
+            let errs = super::parse(src).unwrap_err();
+            assert_eq!(errs.len(), 1, "{src:?}");
+            assert_eq!(errs[0].span().into_range(), span, "{src:?}");
+            assert_eq!(
+                errs[0].to_string(),
+                "this comment is never closed with `*/`"
+            );
+        }
         assert!(parse("let x = 1 /* */ */").is_err());
     }
 
