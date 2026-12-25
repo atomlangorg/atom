@@ -8610,17 +8610,17 @@ mod tests {
                     1 => { 2 }
                     _ => {
                         let double = n * 2
-                        double + 1
+                        return double + 1
                     }
                 }
             }
             fn main() -> Int {
                 let x = if true { 1 } else { 2 }
                 let y = match x {
-            1 => { 7 }
-            _ => { 0 }
-            } * 2
-                x + y + pick(true) + pick(false) + classify(2) + classify(0) * 0 + (if false { 1 } else { 5 })
+                    1 => { 7 }
+                    _ => { 0 }
+                } * 2
+                return x + y + pick(true) + pick(false) + classify(2) + classify(0) * 0 + (if false { 1 } else { 5 })
             }
             ";
         assert_eq!(run(src), 55);
@@ -8640,25 +8640,25 @@ mod tests {
             fn f(_ c: Bool) -> IntU {
                 let t = Team.make()
                 let l = if c { t.members } else { t.takeMembers().append(4) }
-                l.count
+                return l.count
             }
             fn g(_ c: Bool) -> IntU {
                 let t = Team.make()
                 let l = if c { t.members } else { t.others }
                 let n = l.count + t.members.count
                 let k = l.append(7)
-                n + k.count
+                return n + k.count
             }
             fn h(_ c: Bool) -> IntU {
                 let t = Team.make()
                 let l = if c { t.members } else { List.new([1, 2, 3, 4]) }
-                l.count + t.members.count
+                return l.count + t.members.count
             }
             fn main() -> Int {
                 let a = f(true) + f(false)
                 let b = g(true) + g(false)
                 let c = h(true) + h(false)
-                if a == 5 & b == 12 & c == 10 { 6 } else { 0 }
+                return if a == 5 & b == 12 & c == 10 { 6 } else { 0 }
             }
             ";
         assert_eq!(run(src), 6);
@@ -8673,23 +8673,21 @@ mod tests {
                 let x = if n == 0 {
                     a
                 } else if n == 1 {
-                    let c = b.clone()
-                    if n > 5 { c } else { b }
+                    if n > 5 { b.clone() } else { b }
                 } else {
                     match n {
                         2 => {
                             a.append(1)
                         }
                         3 => {
-                            let y = if a.count == 2 { a } else { b }
-                            y
+                            if a.count == 2 { a } else { b }
                         }
                         _ => {
                             return b
                         }
                     }
                 }
-                x
+                return x
             }
             fn main() -> Int {
                 if f(0).count + f(1).count + f(2).count + f(3).count + f(4).count == 9 { 11 } else { 0 }
@@ -8719,7 +8717,7 @@ mod tests {
                     list = if y.count > 5 { List.new([2]) } else { y }
                     if i > 7 { break }
                 }
-                if seen == 6 & list.count == 1 { 4 } else { 0 }
+                return if seen == 6 & list.count == 1 { 4 } else { 0 }
             }
             ";
         assert_eq!(run(src), 4);
@@ -8737,11 +8735,11 @@ mod tests {
                 fn pick(_ c: Bool) -> List<Int> { if c { self.a } else { self.b } }
                 fn pick2(_ c: Bool) -> List<Int> {
                     let r = if c { self.a } else { self.b }
-                    r
+                    return r
                 }
                 consuming fn grow(_ c: Bool) -> Self {
                     if c { return self }
-                    self
+                    return self
                 }
             }
             fn main() -> Int {
@@ -8752,7 +8750,7 @@ mod tests {
                 let z = x.count + y.count + q.a.count
                 let taken = q.pick(false)
                 let more = taken.append(1)
-                if z + more.count == 7 { 5 } else { 0 }
+                return if z + more.count == 7 { 5 } else { 0 }
             }
             ";
         assert_eq!(run(src), 5);
@@ -8763,29 +8761,29 @@ mod tests {
         let src = "
             fn f(_ o: consuming Option<List<Int>>) -> IntU {
                 let l = match o {
-            .some.new(let l) => { l }
-            .none.new(_) => { return 0 }
-            }
-                l.count
+                    .some.new(let l) => { l }
+                    .none.new(_) => { return 0 }
+                }
+                return l.count
             }
             fn g(_ o: consuming Option<List<Int>>) -> List<Int> {
                 match o {
-            .some.new(let l) => { l }
-            .none.new(_) => { List.new([9]) }
-            }
+                    .some.new(let l) => { l }
+                    .none.new(_) => { List.new([9]) }
+                }
             }
             fn h(_ o: consuming Option<List<Int>>) -> List<Int> {
                 let l = match o {
-            .some.new(let l) => { l }
-            .none.new(_) => { List.new([9]) }
-            }
-                l.append(1)
+                    .some.new(let l) => { l }
+                    .none.new(_) => { List.new([9]) }
+                }
+                return l.append(1)
             }
             fn main() -> Int {
                 let s = f(.none.new()) + f(.some.new(List.new([1, 2])))
                 let t = g(.none.new()).count + g(.some.new(List.new([1, 2]))).count
                 let u = h(.none.new()).count + h(.some.new(List.new([1, 2]))).count
-                if s + t + u == 10 { 5 } else { 0 }
+                return if s + t + u == 10 { 5 } else { 0 }
             }
             ";
         assert_eq!(run(src), 5);
@@ -8806,7 +8804,7 @@ mod tests {
                         total = total + two(base, if total > 100 { continue outer } else { break outer })
                     }
                 }
-                if total == 2 { 5 } else { 0 }
+                return if total == 2 { 5 } else { 0 }
             }
             ";
         assert_eq!(run(src), 5);
@@ -8815,22 +8813,20 @@ mod tests {
     #[test]
     fn functions_can_be_declared_in_blocks_of_operands() {
         let src = "
-            fn main() -> Int {
-                let x = if true {
-                    fn double(_ n: Int) -> Int { n * 2 }
-                    double(4)
-                } else { 0 }
-                let l = List<Int>.new().append(match x {
-                    8 => {
-                        fn one() -> Int { 1 }
-                        one()
+            fn f(_ n: Int) -> Int {
+                let list = List<Int>.new().append(match n {
+                    8 => { 1 }
+                    _ => {
+                        fn double(_ n: Int) -> Int { n * 2 }
+                        return double(n)
                     }
-                    _ => { return 0 }
                 })
-                x * l.element(at: 0)!!
+                return n * 10 + list.element(at: 0)!!
             }
+
+            fn main() -> Int { f(8) + f(3) }
             ";
-        assert_eq!(run(src), 8);
+        assert_eq!(run(src), 87);
     }
 
     #[test]
@@ -8842,20 +8838,13 @@ mod tests {
             let start = 4
             let total = match limit {
                 0 => { 0 }
-                let last => {
-                    var i = 0
-                    var total = 0
-                    loop {
-                        i = i + 1
-                        total = total + i
-                        if i == last {
-                            break
-                        }
-                    }
-                    total
-                }
+                let last => { sum(to: last) }
             }
             let checked = if total == 15 { total } else { exit() }
+
+            fn sum(to last: Int) -> Int {
+                if last == 0 { 0 } else { last + sum(to: last - 1) }
+            }
 
             fn main() -> Int { 3 }
             ";
@@ -8875,13 +8864,13 @@ mod tests {
 
             fn moved(_ c: Bool) -> IntU {
                 let list = List.new([1])
-                both(list, if c { return 1 } else { 0 })
+                return both(list, if c { return 1 } else { 0 })
             }
 
             fn receiver(_ c: Bool) -> IntU {
                 let list = List.new([1])
                 let longer = List.new([1]).append(if c { return 1 } else { 5 })
-                list.append(if c { return 1 } else { 5 }).count + longer.count
+                return list.append(if c { return 1 } else { 5 }).count + longer.count
             }
 
             fn borrowed(_ c: Bool) -> IntU {
@@ -8893,7 +8882,7 @@ mod tests {
                     a: List.new([1]),
                     b: if c { return 1 } else { List.new([2]) },
                 )
-                pair.a.count + [pair.b, if c { return 1 } else { List.new([1]) }].count
+                return pair.a.count + [pair.b, if c { return 1 } else { List.new([1]) }].count
             }
 
             fn main() -> Int {
@@ -8902,7 +8891,7 @@ mod tests {
                 let c = receiver(true) + receiver(false) * 10
                 let d = borrowed(true) + borrowed(false) * 10
                 let e = tuple(true) + tuple(false) * 10
-                IntS.new(a + b + c + d + e)!!
+                return IntS.new(a + b + c + d + e)!!
             }
             ";
         assert_eq!(run(src), 5 + 10 * (5 + 1 + 4 + 6 + 3));
@@ -8913,26 +8902,17 @@ mod tests {
         let src = "
             fn join(_ a: Int, _ b: Int, _ c: Int) -> Int { a * 100 + b * 10 + c }
 
+            fn one(_ done: Unit) -> Int { 1 }
+
+            fn zero(_ done: Unit) -> IntU { 0 }
+
             fn main() -> Int {
                 var x = 3
-                let joined = join(
-                    x,
-                    if true {
-                        x = 2
-                        x
-                    } else { 0 },
-                    x,
-                )
-                let sum = x * 10 + if true {
-                    x = 1
-                    x
-                } else { 0 }
+                let joined = join(x, one(x = 2) + 1, x)
+                let sum = x * 10 + one(x = 1)
                 var array = [1, 2, 3]
-                let element = array.element(at: if true {
-                    array = [7, 8, 9]
-                    0
-                } else { 1 })!!
-                joined * 1000 + sum * 10 + element
+                let element = array.element(at: zero(array = [7, 8, 9]))!!
+                return joined * 1000 + sum * 10 + element
             }
             ";
         assert_eq!(run(src), 322_211);

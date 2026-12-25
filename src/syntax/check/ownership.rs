@@ -1212,11 +1212,11 @@ fn option_places(returned: &[Returned], count: usize) -> Vec<Option<Keeps>> {
 }
 
 /// Adds the values that `stmts` return with only conditions before them to
-/// `early`, returning how running `stmts` can go. If `is_tail`, they end a
-/// function's body, so the value they end with is returned too.
+/// `early`, returning how running `stmts` can go. If `is_tail`, the function
+/// they're in returns their value, which they have if they're one expression.
 fn early_returns<'b>(stmts: &'b [Stmt], is_tail: bool, early: &mut Vec<&'b Expr>) -> Leading {
-    for (index, stmt) in stmts.iter().enumerate() {
-        let is_tail = is_tail && index + 1 == stmts.len();
+    for stmt in stmts {
+        let is_tail = is_tail && stmts.len() == 1;
         match &stmt.kind {
             StmtKind::Expr(expr) => match early_return(expr, is_tail, early) {
                 Leading::Clean => {}
@@ -1278,13 +1278,13 @@ fn early_return<'b>(expr: &'b Expr, is_tail: bool, early: &mut Vec<&'b Expr>) ->
 }
 
 /// Adds the values of everything `stmts` return to `all`, or `None` for a
-/// `return` without a value. If `is_tail`, they end a function's body, so the
-/// value they end with is returned too. Functions declared in them return from
-/// themselves.
+/// `return` without a value. If `is_tail`, the function they're in returns their
+/// value, which they have if they're one expression. Functions declared in them
+/// return from themselves.
 fn all_returns<'b>(stmts: &'b [Stmt], is_tail: bool, all: &mut Vec<Option<&'b Expr>>) {
-    for (index, stmt) in stmts.iter().enumerate() {
+    for stmt in stmts {
         match &stmt.kind {
-            StmtKind::Expr(expr) if is_tail && index + 1 == stmts.len() => tail_returns(expr, all),
+            StmtKind::Expr(expr) if is_tail && stmts.len() == 1 => tail_returns(expr, all),
             StmtKind::Expr(value)
             | StmtKind::Decl { value, .. }
             | StmtKind::Destructure { value, .. } => returns_in(value, all),
@@ -2073,7 +2073,7 @@ impl<'a> Checker<'a> {
         owner: &Type,
         returns: Option<&Type>,
     ) -> Vec<Returned> {
-        // What a function that returns `Unit` ends with isn't used.
+        // The value of a body that returns `Unit` isn't used.
         let has_tail = returns != Some(&self.std_type("Unit"));
         let mut early = vec![];
         early_returns(body, has_tail, &mut early);

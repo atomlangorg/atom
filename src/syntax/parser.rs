@@ -820,9 +820,10 @@ where
         .map(ExprKind::Construct);
 
     // The `.` of a member can start a new line, so that a chain of calls can
-    // have one per line. So a line starting with `.member` always continues
-    // the expression before it, unless that's an `if`, `match` or `loop` on
-    // its own line, which ends with its `}`.
+    // have one per line. Nothing else is meant by a line that starts with
+    // `.member`, unless it's the only one in its block, since only a block
+    // that's a single expression gives its value, so nothing would say what
+    // type it's a member of.
     let line_breaks = just(Token::Newline).repeated();
 
     // `Optional<Int>` before a `.`, as in `Optional<Int>.none`. In `a < b`,

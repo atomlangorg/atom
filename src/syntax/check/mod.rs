@@ -1148,8 +1148,8 @@ struct Checker<'a> {
     /// Whether a `Never` has been evaluated since `evaluating` started
     /// checking some expressions.
     evaluated_never: bool,
-    /// The expressions that end functions' bodies but never finish, so the
-    /// functions don't return them, by their files and where they're written.
+    /// The expressions whose values functions would return without a `return`,
+    /// but never finish, so they don't, by their files and where they're written.
     never_tails: HashSet<(usize, Span)>,
     /// How many `functions` and `callees` there were when the last top-level
     /// value was checked, since what its initialiser declares and calls isn't

@@ -737,8 +737,8 @@ pub enum StmtKind {
     /// declaring the values it binds as `let` constants or `var` variables,
     /// as it says. The pattern must match every value it could be given.
     Destructure { pattern: Pattern, value: Expr },
-    /// An expression on its own line. If it's the last in its block, it's the
-    /// value of the block, as `Block` says. Otherwise, its value isn't used,
+    /// An expression on its own line. If it's all there is in its block, it's
+    /// the value of the block, as `Block` says. Otherwise, its value isn't used,
     /// so the checker makes sure that it does something.
     Expr(Expr),
 }
@@ -1083,9 +1083,10 @@ pub struct TuplePattern {
     pub pattern: Pattern,
 }
 
-/// A sequence of statements with its own scope, written `{ ... }`. If the last
-/// is an expression, the block's value is its value, and it's `Unit` otherwise.
-/// A function's body gives the value it returns the same way.
+/// A sequence of statements with its own scope, written `{ ... }`. If it's a
+/// single expression, the block's value is its value, and it's `Unit` otherwise.
+/// A function's body gives the value it returns the same way, so with anything
+/// else in it, it needs a `return`.
 pub type Block = Vec<Stmt>;
 
 /// The statements in a file. Only declarations are allowed at the top level.

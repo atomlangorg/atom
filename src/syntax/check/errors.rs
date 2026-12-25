@@ -186,6 +186,10 @@ pub enum CheckError {
     /// The value of an expression on its own line isn't used, so the line does
     /// nothing.
     UnusedValue,
+    /// The last line of a block looks like it's meant to be the block's value,
+    /// or what its function returns if `returned`, but only a block that's a
+    /// single expression gives its value.
+    LastLineNotValue { returned: bool },
     /// The blocks of an `if` or `match`, whose keyword it holds, give values of
     /// different types.
     BranchTypeMismatch {
@@ -852,6 +856,16 @@ impl fmt::Display for CheckError {
             Self::UnusedValue => write!(
                 f,
                 "this value isn't used, so it does nothing, and only a call's can be left unused"
+            ),
+            Self::LastLineNotValue { returned: true } => write!(
+                f,
+                "this needs a `return`, since a value is only returned without one if it's all \
+                 there is in the function or block"
+            ),
+            Self::LastLineNotValue { returned: false } => write!(
+                f,
+                "this isn't the block's value, since only a block that's a single expression \
+                 gives one"
             ),
             Self::BranchTypeMismatch {
                 keyword,

@@ -17,8 +17,9 @@
 //! Checking control flow and assignments, which are expressions, and the
 //! values of the blocks in them.
 //!
-//! A block's value is that of the expression it ends with, or `Unit` if it
-//! doesn't end with one. An `if` or `match` gives the value of whichever of
+//! A block that's a single expression gives its value. Any other block only
+//! gives `Unit`, so a function with more in its body needs a `return` to return
+//! anything else. An `if` or `match` gives the value of whichever of
 //! its blocks runs, so they must all have the same type, apart from those that
 //! never finish. Something that never finishes is a `Never`, such as a `return`
 //! or a `loop` without a `break`, which can be used as any type, since whatever
@@ -31,7 +32,7 @@
 
 use super::*;
 
-/// What the value of an expression that ends a block, or of control flow, is
+/// What the value of a block that's a single expression, or of control flow, is
 /// used for.
 #[derive(Clone, Copy)]
 pub(super) enum Used<'t> {
@@ -72,16 +73,28 @@ pub(super) struct Given {
     pub(super) ty: Option<Type>,
     pub(super) expr: ir::Expr,
     span: Span,
+    /// Whether it's only `Unit` because it isn't the block's only expression,
+    /// but the last of several statements.
+    is_last: bool,
     /// Where it is, if it's part of something declared outside the block, so
     /// it isn't a value of its own.
     pub(super) lent: Option<Move>,
 }
 
-/// What a block ends with.
+/// The only expression in `block`, which gives its value, if that's all there is
+/// in it.
+pub(super) fn only_expr(block: &[Stmt]) -> Option<&Expr> {
+    match block {
+        [stmt] if let StmtKind::Expr(value) = &stmt.kind => Some(value),
+        _ => None,
+    }
+}
+
+/// What a block gives, as far as how it's written says.
 enum End<'e> {
-    /// An expression, which is its value.
+    /// The value of its only expression.
     Value(&'e Expr),
-    /// A `return`, `break` or `continue`.
+    /// Nothing, since it ends with a `return`, `break` or `continue`.
     Jump,
     /// Anything else, so its value is `Unit`.
     Unit,
@@ -89,12 +102,14 @@ enum End<'e> {
 
 impl<'e> End<'e> {
     fn of(block: &'e Block) -> Self {
-        match block.last().map(|stmt| &stmt.kind) {
-            Some(StmtKind::Expr(value)) => match value.kind {
-                ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue(_) => Self::Jump,
-                _ => Self::Value(value),
-            },
-            _ => Self::Unit,
+        if let Some(StmtKind::Expr(last)) = block.last().map(|stmt| &stmt.kind)
+            && let ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue(_) = last.kind
+        {
+            return Self::Jump;
+        }
+        match only_expr(block) {
+            Some(value) => Self::Value(value),
+            None => Self::Unit,
         }
     }
 }
@@ -236,8 +251,8 @@ impl<'a> Checker<'a> {
         };
         (vec![ir::Stmt::Expr(lowered)], never)
     }
-    /// Checks `value`, which ends the body of the function being checked, so
-    /// it's what the function returns, returning what it compiles to and
+    /// Checks `value`, the only expression in the body of the function being
+    /// checked, so it's what the function returns, returning what it compiles to and
     /// whether it never finishes, which it doesn't if it returns. If it's a
     /// `Unit`, and the function doesn't return that, it's only run, so the
     /// function can finish without returning anything.
@@ -783,43 +798,90 @@ impl<'a> Checker<'a> {
     /// compiles to and whether it never finishes. Its value is `used`, which
     /// isn't as a value of its own.
     pub(super) fn body(&mut self, block: &'a [Stmt], used: Used) -> (Vec<ir::Stmt>, bool) {
-        let (Used::Returned, Some((stmt, first))) = (used, block.split_last()) else {
+        let Used::Returned = used else {
             return self.stmts(block);
         };
-        let StmtKind::Expr(value) = &stmt.kind else {
-            return self.stmts(block);
+        let Some(value) = only_expr(block) else {
+            let returns = self.function().returns.clone();
+            let (stmts, never, is_reported) = self.several(block, returns.as_ref(), true);
+            // It's been reported that it doesn't return anything.
+            return (stmts, never || is_reported);
+        };
+        let (mut stmts, dropped, never) = self.in_statement(|checker| checker.tail(value));
+        stmts.extend(dropped);
+        (stmts, never)
+    }
+    /// Checks `block`, which isn't a single expression, so it doesn't give a
+    /// value, where one of type `expected` is needed, which a function returns if
+    /// `returned`. Returns what it compiles to, whether it never finishes, and
+    /// whether it was reported that its last line looks like it was meant to be
+    /// its value, instead of any errors that not using it causes.
+    fn several(
+        &mut self,
+        block: &'a [Stmt],
+        expected: Option<&Type>,
+        returned: bool,
+    ) -> (Vec<ir::Stmt>, bool, bool) {
+        let Some((last, first)) = block.split_last() else {
+            return (vec![], false, false);
         };
         let (mut stmts, never) = self.stmts(first);
-        let (tail, dropped, tail_never) = self.in_statement(|checker| checker.tail(value));
-        stmts.extend(tail);
-        stmts.extend(dropped);
-        (stmts, never || tail_never)
+        let before = self.flow();
+        let errors = self.errors.len();
+        let (lowered, last_never) = self.stmts(std::slice::from_ref(last));
+        stmts.extend(lowered);
+        let never = never || last_never;
+        let unit = self.std_type("Unit");
+        let expected = expected.filter(|ty| !self.has_hole(ty));
+        let is_wrong = self.errors.len() > errors || expected.is_some_and(|ty| *ty != unit);
+        let StmtKind::Expr(value) = &last.kind else {
+            return (stmts, never, false);
+        };
+        if never || !is_wrong {
+            return (stmts, never, false);
+        }
+        // There's a mistake, so it's only checked again to explain it.
+        let after = self.set_flow(before);
+        let (ty, failed) = self.trial(|checker| checker.expr_as(value, expected).ty);
+        self.set_flow(after);
+        let is_meant = ty.is_some_and(|ty| match expected {
+            Some(expected) => ty == *expected,
+            None => ty != unit && ty != self.std_type("Never"),
+        });
+        if failed || !is_meant {
+            return (stmts, never, false);
+        }
+        self.errors.truncate(errors);
+        self.error(value.span, CheckError::LastLineNotValue { returned });
+        (stmts, never, true)
     }
     /// Checks `block`, one of those of the `if` or `match` at `span`, that
     /// `by` says is giving its value, whose value is `used`, in the current
     /// scope, which it ends.
     fn branch(&mut self, block: &'a [Stmt], used: Used, by: Giver, span: Span) -> Branch {
-        let (first, last) = match block.split_last() {
-            Some((stmt, first)) if let StmtKind::Expr(value) = &stmt.kind => (first, Some(value)),
-            _ => (block, None),
-        };
         let mut given = None;
         let mut dropped = vec![];
-        let (stmts, never) = match (used, last) {
+        let (stmts, never) = match (used, only_expr(block)) {
             (Used::Unused | Used::Returned, _) => self.body(block, used),
-            (Used::As(_), None) => {
+            (Used::As(expected), None) => {
+                let (stmts, never, is_reported) = self.several(block, expected, false);
+                let last = block.last();
+                let span = last.map_or(span, |stmt| stmt.span);
                 let Typed { ty, expr } = self.unit_value();
-                given = Some(Given {
-                    ty,
-                    expr,
-                    span: block.last().map_or(span, |stmt| stmt.span),
-                    lent: None,
+                given = Some(match is_reported {
+                    true => Given::unknown(span),
+                    false => Given {
+                        ty,
+                        expr,
+                        span,
+                        is_last: last.is_some_and(|stmt| matches!(stmt.kind, StmtKind::Expr(_))),
+                        lent: None,
+                    },
                 });
-                self.stmts(block)
+                (stmts, never)
             }
             (Used::As(expected), Some(value)) => {
-                let (stmts, never) = self.stmts(first);
-                let (found, after, tail_never) = self.in_statement(|checker| {
+                let (found, after, never) = self.in_statement(|checker| {
                     let (Typed { ty, expr }, never) =
                         checker.evaluating(|checker| checker.expr_as(value, expected));
                     let lent = match never {
@@ -832,6 +894,7 @@ impl<'a> Checker<'a> {
                             ty,
                             expr,
                             span,
+                            is_last: false,
                             lent,
                         },
                         never,
@@ -839,7 +902,7 @@ impl<'a> Checker<'a> {
                 });
                 given = Some(found);
                 dropped = after;
-                (stmts, never || tail_never)
+                (vec![], never)
             }
         };
         dropped.extend(self.exit_scope(never));
@@ -899,22 +962,28 @@ impl<'a> Checker<'a> {
             .iter()
             .filter(|branch| !branch.never)
             .filter_map(|branch| branch.given.as_ref())
-            .map(|given| (given.span, given.ty.as_ref()))
+            .map(|given| (given.span, given.ty.as_ref(), given.is_last))
             .collect();
         if given.is_empty() {
             return Some(self.std_type("Never"));
         }
-        let mut known = given.iter().filter_map(|(_, ty)| *ty);
+        // A block that might have been meant to give something else says the
+        // least about it.
+        let (last, only): (Vec<_>, Vec<_>) = given.iter().partition(|(.., is_last)| *is_last);
+        let mut known = only.into_iter().chain(last).filter_map(|(_, ty, _)| ty);
         let is_expected = |ty: &&Type| known.clone().any(|known| known == *ty);
         let ty = expected.filter(is_expected).or_else(|| known.next())?;
-        for (span, found) in &given {
+        for (span, found, is_last) in &given {
             if let Some(found) = found
                 && *found != ty
             {
-                let error = CheckError::BranchTypeMismatch {
-                    keyword: by.keyword,
-                    expected: ty.clone(),
-                    found: (*found).clone(),
+                let error = match is_last {
+                    true => CheckError::LastLineNotValue { returned: false },
+                    false => CheckError::BranchTypeMismatch {
+                        keyword: by.keyword,
+                        expected: ty.clone(),
+                        found: (*found).clone(),
+                    },
                 };
                 self.error(*span, error);
             }
@@ -934,6 +1003,7 @@ impl Given {
             ty,
             expr,
             span,
+            is_last: false,
             lent: None,
         }
     }

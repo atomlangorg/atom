@@ -15491,9 +15491,10 @@ fn control_flow_gives_values() {
             fn name(_ n: Int) -> Bool {
                 match n {
                     0 => { false }
+                    1 => { true }
                     _ => {
-                        let isOne = n == 1
-                        isOne
+                        let isTwo = n == 2
+                        return isTwo
                     }
                 }
             }
@@ -15504,7 +15505,7 @@ fn control_flow_gives_values() {
                 let looped: Unit = loop { break }
                 let empty: Unit = if x == 1 {}
                 let y = if name(x) { pick(true) } else if x == 2 { 3 } else { 4 } * 2
-                x + y
+                return x + y
             }
             "
         ),
@@ -15555,6 +15556,91 @@ fn control_flow_gives_values() {
 }
 
 #[test]
+fn only_single_expressions_give_their_values() {
+    let returned = "this needs a `return`, since a value is only returned without one if it's all \
+                    there is in the function or block";
+    let given = "this isn't the block's value, since only a block that's a single expression \
+                 gives one";
+    for (src, pointed, message) in [
+        ("fn f() -> Int {\nlet a = 1\na\n}", "a", returned),
+        ("fn f() -> Int {\nf()\nf()\n}", "f()", returned),
+        // It's enough to return the whole of an `if`.
+        (
+            "fn f(_ c: Bool) -> Int {\nlet a = 1\nif c { a } else { 2 }\n}",
+            "if c",
+            returned,
+        ),
+        (
+            "fn f(_ c: Bool) -> Int {\nif c {\nlet a = 1\na\n} else { 2 }\n}",
+            "a",
+            returned,
+        ),
+        (
+            "fn f(_ c: Bool) -> Option<Int> {\nif c { return .some.new(1) }\n.none.new()\n}",
+            ".none.new()",
+            returned,
+        ),
+        (
+            "fn f(_ c: Bool) {\nlet b = if c {\nlet a = 1\na\n} else { 2 }\n}",
+            "a",
+            given,
+        ),
+        (
+            "fn g() -> Int { 1 }\nfn f(_ c: Bool) {\nlet b = if c {\nf(c)\ng()\n} else { 2 }\n}",
+            "g()",
+            given,
+        ),
+        (
+            "fn f(_ n: Int) {\nlet b: Int = match n {\n_ => {\nlet a = 1\na\n}\n}\n}",
+            "a",
+            given,
+        ),
+    ] {
+        assert_eq!(messages_top(src), [message], "{src}");
+        assert_eq!(pointed_at_top(src), [pointed], "{src}");
+    }
+    // Anything else is wrong for its own reasons.
+    assert_eq!(
+        check_top("fn g() {}\nfn f() -> Int {\ng()\ng()\n}"),
+        Err(vec![CheckError::MissingReturn {
+            function: "f".to_string(),
+            expected: ty("Int"),
+        }])
+    );
+    // A block with more in it can still never finish, or give `Unit`.
+    assert_eq!(
+        check_top(
+            "
+            fn f(_ option: Option<Int>) -> Int {
+                let value = match option {
+                    .some.new(let value) => { value }
+                    .none.new(_) => {
+                        let other = 1
+                        return other
+                    }
+                }
+                let done: Unit = if value == 1 {
+                    f(option)
+                    f(option)
+                } else {}
+                if value == 2 {
+                    return 1
+                } else {
+                    f(option)
+                    exit()
+                }
+            }
+
+            fn g(_ c: Bool) -> Option<Int> {
+                if c { .some.new(1) } else { .none.new() }
+            }
+            "
+        ),
+        Ok(())
+    );
+}
+
+#[test]
 fn blocks_take_their_types_from_each_other() {
     assert_eq!(
         check_top(
@@ -15570,7 +15656,7 @@ fn blocks_take_their_types_from_each_other() {
                 let c = if a == b { .none.new() } else { Option.some.new(byte) }
                 let d = if a == b { 1 } else { 2 } + byte
                 let e: Option<IntU8> = if a == b { .none.new() } else { .some.new(1) }
-                d
+                return d
             }
             "
         ),
@@ -15596,7 +15682,7 @@ fn what_never_finishes_can_be_any_type() {
                 loop {
                     take(break, continue)
                 }
-                if return 2 { 1 } else { value }
+                return if return 2 { 1 } else { value }
             }
             "
         ),
@@ -15672,10 +15758,7 @@ fn top_level_values_can_have_control_flow() {
     );
     let src = "
         let a = 1
-        let b = if true {
-            a = 2
-            1
-        } else { 2 }
+        let b = if true { a = 2 } else {}
         ";
     assert_eq!(
         check_top(src),
@@ -15705,22 +15788,17 @@ fn values_of_blocks_are_part_of_what_they_give() {
     assert_eq!(check_tokens(src).map_err(|errs| errs.len()), Err(1));
     // It's consumed if another block consumes it.
     let src = "
-        let a = Token.new()
-        let b = if true {
-            a
-        } else {
-            a.spend()
-            Token.new()
-        }
-        let id = b.id
+        let a = List.new([1])
+        let b = if true { a } else { a.append(1) }
+        let count = b.count
         ";
-    assert_eq!(check_tokens(src), Ok(()));
+    assert_eq!(check_body(src), Ok(()));
     // What's borrowed can only be given if nothing has to consume it.
     let src = "
         fn f(_ list: List<Int>, _ first: Bool) -> IntU {
             let a = if first { list } else { List.new([1]) }
             let b = if first { list } else { list.append(1) }
-            a.count + b.count
+            return a.count + b.count
         }
         ";
     assert_eq!(
@@ -15736,16 +15814,12 @@ fn vars_in_use_can_not_be_given_new_values() {
     let src = "
         fn count(_ list: List<Int>, _ n: Int) -> IntU { list.count }
 
+        fn one(_ done: Unit) -> Int { 1 }
+
         fn f() {
             var a = List.new([1])
-            count(a, if true {
-                a = List.new([2])
-                1
-            } else { 2 })
-            a.append(if true {
-                a = List.new([2])
-                1
-            } else { 2 })
+            count(a, one(a = List.new([2])))
+            a.append(one(a = List.new([2])))
         }
         ";
     let message = "cannot assign to `a` because the call or tuple it's in uses the value it \
@@ -15780,15 +15854,15 @@ fn values_returned_anywhere_can_stop_a_function_keeping_self() {
     };
     for body in [
         "self",
-        "if c { return self }\nself",
+        "if c { return self }\nreturn self",
         "if c { self } else { exit() }",
     ] {
         assert_eq!(check_top(&src(body)), Ok(()), "{body}");
     }
     let empty = "Self { lists: self.lists.removeAll() }";
     for body in [
-        format!("let n = if c {{ return {empty} }} else {{ 1 }}\nself"),
-        format!("if if c {{ return {empty} }} else {{ true }} {{ return self }}\nself"),
+        format!("let n = if c {{ return {empty} }} else {{ 1 }}\nreturn self"),
+        format!("if if c {{ return {empty} }} else {{ true }} {{ return self }}\nreturn self"),
         format!("if c {{ self }} else {{ {empty} }}"),
     ] {
         assert_eq!(

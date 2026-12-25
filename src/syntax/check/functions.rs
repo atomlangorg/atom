@@ -250,8 +250,8 @@ impl<'a> Checker<'a> {
         }
         self.cx.current_fn.as_mut().expect("set above").borrowed = borrowed;
         let param_count = self.cx.current_fn.as_ref().expect("set above").locals.len();
-        // It returns the value it ends with, unless it returns `Unit`, which
-        // can be any other value that isn't used.
+        // If it's a single expression, it returns its value, unless it returns
+        // `Unit`, when that isn't used, so it can be any type.
         let used = match &returns {
             Some(returns) if *returns == self.std_type("Unit") => Used::Unused,
             _ => Used::Returned,
