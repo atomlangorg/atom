@@ -152,7 +152,9 @@
 //! `lists = lists.insert(list, at: 0)!!`. A trait's `keeping` still has to be written in its `impl`s. A part
 //! that's part of different locals on paths that meet might be part of either
 //! after that. Where a call that keeps them puts them isn't known, so they
-//! can't be consumed then.
+//! can't be consumed then. Only what holds them is, so taking that out of a
+//! local takes them with it, as in `lists = inserted!!`, where `inserted` is
+//! what `insert` gave.
 //!
 //! A `consuming fn` only consumes the value it's called on once its arguments
 //! have been evaluated, when it's called, so they can still use it, as in
@@ -315,6 +317,11 @@ pub(super) struct Part {
     /// parts are from different things, so the others still can be.
     /// Otherwise, that's in `Flow::consumed`.
     ended: Option<Consumed>,
+    /// Where in `of` a call that keeps what it consumed put it, if one did,
+    /// along with the type of `of`. That's not exactly where it is, which
+    /// isn't known, only what holds it, as in the value of `changed` for
+    /// `insert`, so it goes with that if that's taken out of `of`.
+    kept_in: Option<(Keeps, Option<Type>)>,
 }
 
 impl Part {
@@ -933,6 +940,12 @@ impl Flow {
                 }),
             };
         }
+        for ours in &mut *ours {
+            let mut theirs = theirs.iter().filter(|theirs| ours.is_same(theirs));
+            if theirs.any(|theirs| theirs.kept_in != ours.kept_in) {
+                ours.kept_in = None;
+            }
+        }
         if is_same {
             return;
         }
@@ -1008,7 +1021,11 @@ impl Flow {
                 let entered = &entered.parts[local];
                 let ended =
                     |parts: &[Part]| parts.iter().filter(|part| part.ended.is_some()).count();
-                same_parts(parts, entered) && ended(parts) == ended(entered)
+                let kept_in =
+                    |parts: &[Part]| parts.iter().filter(|part| part.kept_in.is_some()).count();
+                same_parts(parts, entered)
+                    && ended(parts) == ended(entered)
+                    && kept_in(parts) == kept_in(entered)
             });
         (!same).then_some(entered)
     }
@@ -1079,6 +1096,9 @@ fn add_part(parts: &mut Vec<Part>, part: Part) {
         Some(other) => {
             other.when = other.when.clone().or(part.when);
             other.ended = other.ended.take().or(part.ended);
+            if other.kept_in != part.kept_in {
+                other.kept_in = None;
+            }
         }
         None => parts.push(part),
     }
@@ -1496,6 +1516,7 @@ impl<'a> Checker<'a> {
                 when: When::always(),
                 at: vec![],
                 ended: None,
+                kept_in: None,
             }],
         }
     }
@@ -1615,8 +1636,9 @@ impl<'a> Checker<'a> {
     }
     /// Consumes `moved` with what's shown as `by`, such as
     /// `` `List<Int>.append` ``, which must own it. Returns the parts of it
-    /// that consuming it ended, if it's a whole local, along with the local,
-    /// for whatever keeps them, as `keep_parts` says.
+    /// that consuming it ended, along with the local, for whatever keeps
+    /// them, as `keep_parts` says. If it's only part of a local, they're
+    /// those known to be in it, as `taken_with` says.
     pub(super) fn consume(&mut self, moved: Move, by: &str) -> Vec<(usize, usize)> {
         if let Some((name, borrowed)) = self.borrowed(&moved.place) {
             self.error(moved.span, CheckError::ConsumedBorrowed { name, borrowed });
@@ -1687,9 +1709,13 @@ impl<'a> Checker<'a> {
         if several || !all {
             // If it might be part of any of several, each is only consumed
             // when it's that one it's part of, and still has it otherwise.
+            let mut ended = vec![];
             for mut owner in owners {
                 if !several {
                     owner.when = When::always();
+                    if owner.at.is_empty() {
+                        ended = self.taken_with(&owner);
+                    }
                 }
                 self.take(owner, &moved.shown, moved.span, by);
             }
@@ -1700,7 +1726,7 @@ impl<'a> Checker<'a> {
                 let flow = &mut self.function().flow;
                 flow.consumed.insert(local, consumed.clone());
             }
-            return vec![];
+            return ended;
         }
         let Some(owner) = owners.pop() else {
             return vec![];
@@ -1724,6 +1750,44 @@ impl<'a> Checker<'a> {
             true => ended,
             false => vec![],
         }
+    }
+    /// The parts of the local that `taken` is part of that go with it when
+    /// it's taken out of that, along with the local, for whatever keeps them:
+    /// those that can still be used, which a call that kept them put where
+    /// `taken` is, as in `lists = inserted!!`, where `inserted` is what
+    /// `insert` gave. Where they are in it isn't known.
+    fn taken_with(&mut self, taken: &Part) -> Vec<(usize, usize)> {
+        let Some(steps) = taken.path.steps() else {
+            return vec![];
+        };
+        let Some(function) = &self.cx.current_fn else {
+            return vec![];
+        };
+        let flow = &function.flow;
+        let mut found = vec![];
+        for (&local, parts) in &flow.parts {
+            let mut of = parts.iter().filter(|part| part.of == taken.of).peekable();
+            let goes = of.peek().is_some()
+                && of.all(|part| {
+                    let kept_in = part.kept_in.as_ref();
+                    part.ended.is_none()
+                        && part.at.is_empty()
+                        && kept_in
+                            .is_some_and(|(keeps, ty)| self.holds_at(keeps, ty.as_ref(), steps))
+                });
+            if goes && !flow.consumed.contains_key(&local) {
+                found.push((local, taken.of));
+            }
+        }
+        // They're in whatever holds it now, but not where they were kept.
+        let flow = &mut self.function().flow;
+        for (local, of) in &found {
+            let parts = flow.parts.get_mut(local).into_iter().flatten();
+            for part in parts.filter(|part| part.of == *of) {
+                part.kept_in = None;
+            }
+        }
+        found
     }
     /// Records that what's part of `owner`, which is shown as `shown`, written
     /// at `span`, was consumed by what `by` shows, leaving the rest of that
@@ -1839,6 +1903,7 @@ impl<'a> Checker<'a> {
                     part.whole = name.to_string();
                     if !kept.moved {
                         part.path = Path::Unknown(kept.by.clone());
+                        part.kept_in = Some((kept.keeps.clone(), kept.ty.clone()));
                     }
                 }
                 add_part(parts, part);
@@ -2277,7 +2342,7 @@ impl<'a> Checker<'a> {
         if let Ok(Binding::Value { local, .. }) = self.lookup(&binding)
             && !self.function().flow.parts.contains_key(&local)
         {
-            self.keep_parts(kept, local, name);
+            self.keep_parts(kept.called(Keeps::Whole, None), local, name);
         }
     }
     /// What `expr`, which has just been checked, keeps, if it's a call to a
@@ -2322,7 +2387,9 @@ impl<'a> Checker<'a> {
         let parts = self.consume(moved, by);
         match is_whole(expr) {
             true => Some(Kept::new(parts, by.to_string())),
-            false => self.kept(expr),
+            false => self
+                .kept(expr)
+                .or_else(|| (!parts.is_empty()).then(|| Kept::new(parts, by.to_string()))),
         }
     }
     /// Records that the call whose operands are being checked borrows

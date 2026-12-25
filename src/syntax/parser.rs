@@ -1112,16 +1112,17 @@ where
                 span: Span::from(e.span()),
             });
 
-        // Only calls are useful on their own, since any other expression's
-        // value would be thrown away.
+        // Only calls are useful on their own, including with `!!`, as in
+        // `save()!!`, since any other expression's value would be thrown
+        // away.
         let call = expr.clone().try_map(|expr, span| match expr.kind {
-            ExprKind::Call { .. } | ExprKind::MethodCall { .. } => Ok(Stmt {
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Assume(_) => Ok(Stmt {
                 span: expr.span,
                 kind: StmtKind::Expr(expr),
             }),
             _ => Err(Rich::custom(
                 span,
-                "only function calls can be used as statements",
+                "only function calls and `!!` can be used as statements",
             )),
         });
 
@@ -3504,6 +3505,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_assume_statements() {
+        for src in ["save()!!", "a.save()!!", "option!!"] {
+            let value = parse_expr(src);
+            assert!(matches!(value.kind, ExprKind::Assume(_)));
+            assert_eq!(parse_body(src), Ok(vec![stmt_node(StmtKind::Expr(value))]));
+        }
+        assert!(parse_body("save()!! + 1").is_err());
+        assert!(parse_body("!!save()").is_err());
+    }
+
+    #[test]
     fn rejects_non_call_expression_statements() {
         for src in ["x", "1 + 2", "-f()", "!f() & g()"] {
             assert!(parse_body(src).is_err(), "{src:?} should not parse");
@@ -3511,7 +3523,7 @@ mod tests {
         let errs = parse_body("1 + 2").unwrap_err();
         assert_eq!(
             errs[0].to_string(),
-            "only function calls can be used as statements"
+            "only function calls and `!!` can be used as statements"
         );
     }
 

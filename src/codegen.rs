@@ -5733,6 +5733,8 @@ mod tests {
                     all = all.insert(List<Int>.new().append(index), at: 0)!!.prepend(List<Int>.new())
                     index = index + 1
                 }
+                let inserted = all.insert(List<Int>.new(), at: 14)
+                all = inserted!!
                 let kept = inner.first()!!
                 let count = all.insert(List<Int>.new(), at: 14)!!.count
                 let still = inner.first()!!
@@ -5745,7 +5747,31 @@ mod tests {
                 return IntS.new(count)!! * 100000 + kept * 10000 + still * 1000 + first * 100 + taken * 10 + five + left
             }
             ";
-        assert_eq!(run(&format!("{src}{LISTS}")), 1_522_226);
+        assert_eq!(run(&format!("{src}{LISTS}")), 1_622_226);
+    }
+
+    #[test]
+    fn assuming_as_a_statement_drops_the_value() {
+        let src = "
+            fn made(_ ok: Bool) -> Option<List<Int>> {
+                if ok {
+                    return .some.new(List<Int>.new().append(1))
+                }
+                return .none.new()
+            }
+
+            fn main() -> Int {
+                made(true)!!
+                let option = made(true)
+                option!!
+                let count = IntS.new(option!!.count)!!
+                CHECK
+                return count + 2
+            }
+            ";
+        assert_eq!(run(&src.replace("CHECK", "")), 3);
+        let failing = src.replace("CHECK", "made(false)!!");
+        assert_eq!(run_executable("assume_statement", &failing).code(), Some(1));
     }
 
     #[test]

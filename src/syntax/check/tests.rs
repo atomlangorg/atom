@@ -13988,6 +13988,51 @@ fn list_changes_assumed_to_happen_only_keep_parts_if_the_change_does() {
              `List<List<Int>>.drop`"
         ]
     );
+    // Taking the list out of a local holding what `insert` gives keeps them
+    // too, however it's taken, unless it might not be what holds them.
+    let body = "
+        let inserted = lists.insert(List<Int>.new(), at: 0)
+        lists = inserted!!
+        let first = inner.first()
+        let another = lists.insert(List<Int>.new(), at: 0)
+        let longer = another!!.append(List<Int>.new())
+        let second = inner.first()
+        let more = longer.insert(List<Int>.new(), at: 0)
+        match more {
+            .same.new((list: let same, inserting: _)) => {
+                lists = same
+            }
+            .changed.new(let changed) => {
+                lists = changed
+            }
+        }
+        let third = inner.first()
+        let removed = lists.remove(at: 0)
+        lists = removed!!
+        let gone = inner.first()
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        [
+            "cannot use `inner` because it's part of `lists`, which was consumed by \
+             `List<List<Int>>.remove`"
+        ]
+    );
+    let body = "
+        let inserted = lists.insert(List<Int>.new(), at: 0)
+        let longer = inserted!!
+        let before = inner.first()
+        longer.drop()
+        lists = List<List<Int>>.new()
+        let gone = inner.first()
+        ";
+    assert_eq!(
+        messages_top(&src(body)),
+        [
+            "cannot use `inner` because it might overlap `longer`, which was consumed by \
+             `List<List<Int>>.drop`"
+        ]
+    );
     // What `remove` and `replace` give is a list that gave an element away,
     // which could have been anything that was part of it.
     for (change, name) in [

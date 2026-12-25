@@ -631,7 +631,8 @@ pub enum StmtKind {
     Destructure { pattern: Pattern, value: Expr },
     /// `return` or `return value`
     Return(Option<Expr>),
-    /// An expression on its own line. Only function calls are allowed.
+    /// An expression on its own line. Only function calls and `!!`
+    /// are allowed.
     Expr(Expr),
 }
 
