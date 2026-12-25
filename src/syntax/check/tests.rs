@@ -9614,7 +9614,7 @@ fn generic_types_cannot_contain_themselves() {
     assert!(
         messages[1].contains("Grow<(_: (_: ")
             && messages[1].ends_with(
-                "nests generic types too deeply, which usually means a generic type uses itself with different arguments"
+                "nests generic types too deeply, which usually means something generic uses itself with different arguments"
             ),
         "{messages:?}"
     );
@@ -12654,6 +12654,461 @@ fn integer_generic_parameters_are_not_types() {
             "`Array` needs an integer for `count`, not `Int`",
             "`Array` needs a type for `Element`, not `3`",
             "`List` needs a type for `Element`, not `3`",
+        ]
+    );
+}
+
+#[test]
+fn lists_can_be_made_from_arrays() {
+    let src = "
+        let numbers: List<Int> = List.new([1, 2, 3])
+        let bytes: List<IntU8> = List.new([1, 255])
+        let more = List<IntU8>.new([1, 255])
+        let same: List<IntU8> = more
+        let nested: List<List<IntU8>> = List.new([List.new([1]), List.new([2, 3])])
+        let options = List<Option<Int>>.new([.none.new(), .some.new(1)])
+        let grid: List<Array<IntU8, 2>> = List.new([[1, 2], [3, 4]])
+        let empty: List<Bool> = List.new([])
+        // Without an array, there are none.
+        let none: List<Int> = List.new()
+        let make = List<Int>.new
+        let made: List<Int> = make()
+        let from: Fn<(_: Array<Int, 2>), List<Int>> = List<Int>.new
+        ";
+    assert_eq!(check_body(src), Ok(()));
+    let src = "
+        let list = List<Int>.new()
+        let lists = List.new([list])
+        let count = list.count
+        let array = [List<Int>.new()]
+        let moved = List.new(array)
+        let more = array.count
+        let wrong: List<Int> = List.new([true])
+        let big = List<IntU8>.new([256])
+        let unknown = List.new([])
+        let single = List.new(3)
+        ";
+    assert_eq!(
+        messages(src),
+        [
+            "cannot use `list` because it was consumed by building an array",
+            "cannot use `array` because it was consumed by `List.new`",
+            "argument `array` of `List<Int>.new` expects `Array<Int, 1>`, found `Array<Bool, 1>`",
+            "`256` doesn't fit in `IntU8`, which holds `0` to `255`",
+            "the type of the elements of `[]` can't be inferred here, so it must be given, as in \
+             `let name: Array<Int, 0> = []`",
+            "the arguments of `List` can't be inferred here, so they must be given, as in \
+             `List<...>`",
+        ]
+    );
+}
+
+#[test]
+fn generic_parameters_of_functions_are_inferred_from_calls() {
+    let src = "
+        fn id<T>(_ value: consuming T) -> T {
+            return value
+        }
+
+        fn swap<A, B>(_ pair: consuming (_: A, _: B)) -> (_: B, _: A) {
+            (let a, let b) = pair
+            return (b, a)
+        }
+
+        fn none<T>() -> Option<T> {
+            return .none.new()
+        }
+
+        fn length<T, let count: IntU>(of array: Array<T, count>) -> IntU {
+            return count
+        }
+
+        fn apply<T, U>(_ function: Fn<(_: T), U>, to value: T) -> U {
+            return function(value)
+        }
+
+        fn isBig(_ value: IntU8) -> Bool {
+            return value > 100
+        }
+
+        fn f() {
+            let int: Int = id(1)
+            let byte: IntU8 = id(id(1))
+            let swapped: (_: Bool, _: Int) = swap((1, true))
+            let missing: Option<Bool> = none()
+            let count: IntU = length(of: [1, 2])
+            let big: Bool = apply(isBig, to: 200)
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    let src = "
+        fn same<T>(_ a: T, _ b: T) {}
+        fn none<T>() -> Option<T> {
+            return .none.new()
+        }
+        fn unused<T, let count: IntU>(_ value: Int) {}
+
+        fn f() {
+            same(1, true)
+            same(1)
+            let missing = none()
+            unused(1)
+            unused(missingName)
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "argument `b` of `same` expects `Int`, found `Bool`",
+            "`same` takes 2 arguments, found 1",
+            "`T` of `none` can't be inferred here, from what it's given or what it's used as",
+            "`T` and `count` of `unused` can't be inferred here, from what it's given or what \
+             it's used as",
+            "`missingName` is not declared",
+        ]
+    );
+}
+
+#[test]
+fn generic_functions_are_checked_for_any_arguments() {
+    let src = "
+        fn add<T>(_ a: T, _ b: T) -> T {
+            return a + b
+        }
+
+        fn take<T>(_ value: consuming T) {}
+
+        fn twice<T>(_ value: consuming T) {
+            take(value)
+            take(value)
+        }
+
+        fn borrows<T>(_ value: T) {
+            take(value)
+        }
+
+        fn wrong<T>(_ value: T) -> T {
+            return 1
+        }
+
+        fn repeated<T, T>(_ value: T) {}
+
+        fn signed<let count: Int>() {}
+
+        fn sized<let count: IntU>(_ value: count) {}
+
+        fn changes<let count: IntU>(_ value: Array<Int, count>) {
+            let copy: IntU = count
+            let count = 3
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "operator `+` expects a type that implements `Add`, found `T`",
+            "cannot use `value` because it was consumed by `take`",
+            "cannot consume `value` because it's a parameter, which is borrowed unless it's \
+             declared `consuming`",
+            "`wrong` must return `T`, found `Int`",
+            "`T` is already declared",
+            "generic parameters that are integers can only be `IntU`, so `count` can't be `Int`",
+            "`count` is an integer rather than a type, so it can only be given to a generic \
+             type, as in `Array<Int, count>`",
+            "`count` is already declared",
+        ]
+    );
+}
+
+#[test]
+fn generic_functions_lend_what_they_return() {
+    // Whether what it returns is part of what it's given is worked out like
+    // for any other function.
+    let src = "
+        fn pick<T>(_ a: T, _ b: T, first: Bool) -> T {
+            if first {
+                return a
+            }
+            return b
+        }
+
+        fn take<T>(_ value: consuming T) {}
+
+        fn f() {
+            let a = List.new([1])
+            let b = List.new([2])
+            let picked = pick(a, b, first: true)
+            let count = a.count + b.count
+            take(picked)
+            let after = a.count
+            // `Copy` values are copied out.
+            let number = pick(1, 2, first: true)
+            take(number)
+            let same = number
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "cannot use `a.count` because it's part of `picked`, which might have been consumed \
+             by `take`"
+        ]
+    );
+}
+
+#[test]
+fn generic_functions_can_call_themselves_with_other_arguments() {
+    let src = "
+        fn depth<T>(_ value: consuming T, left: Int) -> Int {
+            if left == 0 {
+                return 0
+            }
+            let wrapped: Int = depth(true, left: left - 1)
+            return depth(value, left: left - 1)
+        }
+
+        // Its own parameters stand for each other in the call.
+        fn last<A, B>(a: consuming A, b: consuming B, turns: Int) -> Int {
+            if turns == 0 {
+                return 0
+            }
+            return last(a: b, b: a, turns: turns - 1)
+        }
+
+        fn f() {
+            let count = depth(1, left: 2) + last(a: 1, b: true, turns: 3)
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    // Arguments that are ever larger would never end.
+    let src = "
+        fn grow<T>(_ value: consuming T) {
+            grow((value: value))
+        }
+
+        fn f() {
+            grow(1)
+        }
+        ";
+    let messages = messages_top(src);
+    assert_eq!(messages.len(), 1);
+    assert!(
+        messages[0].contains("nests generic types too deeply"),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn functions_in_generic_functions_can_use_their_parameters() {
+    let src = "
+        fn outer<T, let count: IntU>(_ values: Array<T, count>) -> IntU {
+            alias Value = Option<T>
+            fn inner<U>(_ value: Value, _ other: U) -> IntU {
+                return count
+            }
+            fn plain(_ value: Value) {}
+            plain(.none.new())
+            return inner(values.first(), 1) + inner(.none.new(), true)
+        }
+
+        fn f() -> IntU {
+            return outer([1, 2])
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    // A type is only one type, so it can't use them.
+    let src = "
+        fn f<T, let count: IntU>(_ values: Array<T, count>) {
+            group Pair {
+                value: Option<T>
+            }
+            choice Values {
+                none
+                some: Array<Int, count>
+            }
+            group Fine {
+                value: Int
+            }
+        }
+
+        group Box<T> {}
+
+        impl Box {
+            fn f() {
+                choice Inner {
+                    value: Self.T
+                }
+            }
+        }
+        ";
+    let error = |ty: &str, param: &str| {
+        format!(
+            "`{ty}` can't use the generic parameter `{param}`, since it's declared inside a \
+             function, and only types at the top level can be generic"
+        )
+    };
+    assert_eq!(
+        messages_top(src),
+        [
+            error("Pair", "T"),
+            error("Values", "count"),
+            error("Inner", "T")
+        ]
+    );
+}
+
+#[test]
+fn generic_functions_can_share_a_name() {
+    let src = "
+        group Shape {}
+
+        impl Shape {
+            static fn of<T>(_ value: T) -> Int {
+                return 1
+            }
+
+            static fn of<T>(value: T) -> Int {
+                return 2
+            }
+
+            static fn of(_ value: List<Int>, twice: Bool) -> Int {
+                return 3
+            }
+
+            static fn of<T>(_ value: Option<T>, twice: Bool) -> Int {
+                return 4
+            }
+        }
+
+        fn f() {
+            let a = Shape.of(1) + Shape.of(value: 1)
+            let b = Shape.of(List<Int>.new(), twice: true)
+            let c = Shape.of(Option.some.new(1), twice: true)
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    let src = "
+        group Shape {}
+
+        impl Shape {
+            static fn of<T>(_ value: T) {}
+
+            static fn of<U>(_ value: U) {}
+
+            static fn new<T>(_ value: T) {}
+
+            static fn new<T>(_ value: Option<T>) {}
+        }
+
+        fn f() {
+            Shape.new(1)
+            Shape.new(Option.some.new(1))
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "`Shape` already has a static function `of`",
+            "`Shape.new` is ambiguous here, since it could be `fn new<T>(_ value: T)` or `fn \
+             new<T>(_ value: Option<T>)`",
+        ]
+    );
+}
+
+#[test]
+fn generic_functions_as_values_take_their_arguments_from_their_type() {
+    let src = "
+        fn id<T>(_ value: T) -> T {
+            return value
+        }
+
+        fn f() {
+            let int: Fn<(_: Int), Int> = id
+            let bool: Fn<(_: Bool), Bool> = id
+            let unknown = id
+            let wrong: Fn<(_: Int), Bool> = id
+            let list: Fn<(_: List<Int>), List<Int>> = id
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "`T` of `id` can't be inferred here, from what it's given or what it's used as",
+            "cannot assign `Fn<(_: Int), Int>` to `wrong`, which has type `Fn<(_: Int), Bool>`",
+            "a function used as a value can only have `Copy` parameters, since an `Fn`'s `call` \
+             borrows its arguments, but its parameters are `(_: List<Int>)`",
+        ]
+    );
+}
+
+#[test]
+fn traits_can_have_generic_functions() {
+    let src = "
+        trait Visit {
+            alias Item
+
+            fn visit<T, let count: IntU>(_ values: Array<T, count>, with item: Item) -> T
+
+            fn wrap<T>(_ value: consuming T) -> Option<T> {
+                return .some.new(value)
+            }
+        }
+
+        impl Int with Visit {
+            fn visit<U, let size: IntU>(_ values: Array<U, size>, with item: Bool) -> U {
+                exit()
+            }
+        }
+
+        group Holder<V> where V == some Visit {
+            visitor: V
+        }
+
+        impl Holder where Self.V == some Visit<Item = Bool> {
+            fn go() -> Int {
+                let wrapped: Option<Bool> = self.visitor.wrap(true)
+                return self.visitor.visit([1, 2], with: true)
+            }
+        }
+
+        fn f() {
+            let wrapped: Option<Bool> = 1.wrap(true)
+            let visited: IntU8 = 1.visit([1], with: true)
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    let src = "
+        trait Visit {
+            fn visit<T>(_ value: T)
+
+            fn size<let count: IntU>(_ values: Array<Int, count>)
+        }
+
+        impl Int with Visit {
+            fn visit(_ value: Int) {}
+
+            fn size<T>(_ values: Array<Int, 3>) {}
+        }
+
+        trait Give {
+            alias Given
+
+            fn give<T>(_ value: T) -> Given
+        }
+
+        impl Int with Give {
+            fn give<T>(_ value: T) -> Option<T> {
+                return .none.new()
+            }
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "trait `Visit` declares this function as `fn visit<T>(_ value: T)`",
+            "trait `Visit` declares this function as `fn size<let count: IntU>(_ values: \
+             Array<Int, count>)`",
+            "`impl Int with Give` must give `alias Given`, since it can't be inferred from the \
+             `impl`'s functions",
         ]
     );
 }

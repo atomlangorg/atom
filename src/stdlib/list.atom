@@ -15,9 +15,9 @@
  */
 
 // An ordered list of `Element`s, which grows as they're added, as in
-// `List<Int>.new()`. Its elements are next to each other in memory allocated
-// with `MutablePointer`, which is reallocated with more room whenever it's
-// full.
+// `List<Int>.new()`, or `List.new([1, 2, 3])` for one that starts with some. Its
+// elements are next to each other in memory allocated with `MutablePointer`,
+// which is reallocated with more room whenever it's full.
 //
 // It isn't `Copy`, since it holds a `MutablePointer`, whose copies would
 // share its elements, so there's only ever one of a list: anything that takes
@@ -63,6 +63,18 @@ impl List {
             elements: MutablePointer<Self.Element>.allocate(count: 0),
             count: 0,
             capacity: 0,
+        }
+    }
+
+    // A list with the elements of `array`, in the same order, which it takes
+    // out of it, as in `List.new([1, 2, 3])`.
+    static fn new<let count: IntU>(
+        _ array: consuming Array<Self.Element, count>,
+    ) -> Self {
+        return Self {
+            elements: MutablePointer<Self.Element>.allocate(holding: array),
+            count: count,
+            capacity: count,
         }
     }
 

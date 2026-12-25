@@ -361,7 +361,7 @@ impl<'a> Checker<'a> {
             }
         }
         let methods = trait_.functions.iter().zip(&trait_.signatures);
-        for (declared, (param_types, returns)) in methods.filter(|(f, _)| !f.is_static) {
+        for (declared, signature) in methods.filter(|(f, _)| !f.is_static) {
             let mut resolve = |ty: &Option<Type>| {
                 let ty = ty.as_ref()?;
                 if unknown.iter().any(|alias| self.mentions(ty, alias)) {
@@ -372,15 +372,21 @@ impl<'a> Checker<'a> {
             let params = declared
                 .params
                 .iter()
-                .zip(param_types)
+                .zip(&signature.params)
                 .map(|(element, ty)| ParamSignature::declared(element, resolve(ty)))
                 .collect();
-            let returns = resolve(returns);
+            let returns = resolve(&signature.returns);
+            let generics = Generics {
+                params: &declared.generics,
+                stand_ins: signature.generics.clone(),
+                outer: vec![],
+            };
             self.functions.push(Signature {
                 name: format!("{param}.{}", declared.name),
                 params,
                 returns,
                 template: Some(template),
+                generics,
                 constraints: Some(index),
                 consuming: declared.is_consuming,
                 borrows: declared.borrows(),
@@ -452,7 +458,7 @@ impl<'a> Checker<'a> {
             Some((template, *constraint.functions.get(name)?))
         })?;
         let args = self.templates[template].stand_ins.clone();
-        Some(FnRef { index, args })
+        Some(self.fn_ref(index, args))
     }
     /// The function of `ty` that implements the function called `name` of
     /// the trait at `trait_index` in `traits`, if it has an implementation of
@@ -463,12 +469,12 @@ impl<'a> Checker<'a> {
         if let Some((template, constraint)) = self.constraint_on(ty, trait_index) {
             let index = *constraint.functions.get(name)?;
             let args = self.templates[template].stand_ins.clone();
-            return Some(FnRef { index, args });
+            return Some(self.fn_ref(index, args));
         }
         let (owner, args) = self.owner(ty);
         let implementation = self.implementations.get(&(owner, trait_index))?;
         let index = *implementation.functions.get(name)?;
-        Some(FnRef { index, args })
+        Some(self.fn_ref(index, args))
     }
     /// Whether `function`'s arguments meet the constraints of the `impl` that
     /// declares it.
@@ -650,9 +656,10 @@ impl<'a> Checker<'a> {
     /// The function that `function` calls, which is itself unless it stands
     /// for a function of a constraint's trait, when it's the function of the
     /// type its parameter stands for in `function`'s arguments, which is
-    /// made for the code at `span`. An implied constraint's parameter can be
-    /// an alias, which is found from those arguments. Returns `None` if that
-    /// makes a generic type nested too deeply, which has been reported.
+    /// made for the code at `span`, with the same arguments for its own generic
+    /// parameters. An implied constraint's parameter can be an alias, which is
+    /// found from those arguments. Returns `None` if that makes a generic type
+    /// nested too deeply, which has been reported.
     pub(super) fn constrained_callee(&mut self, function: FnRef, span: Span) -> Option<FnRef> {
         let Some(&FnStandIn {
             ref param,
@@ -666,18 +673,24 @@ impl<'a> Checker<'a> {
         let Signature {
             template,
             constraints,
+            ref generics,
             ..
         } = self.functions[function.index];
+        let own = function.args.len() - generics.stand_ins.len();
         let template = template.expect("only generic types have constraints");
         let mut params = self.params(template, &function.args);
         if !params.contains_key(&param.id) {
             let constraints = constraints.expect("only constraints have stand-ins");
             self.add_alias_params(constraints, &mut params, span)?;
         }
-        // The constraint was met where the function was used.
-        Some(
-            self.trait_fn(&params[&param.id], trait_index, name)
-                .expect(NO_ERRORS),
-        )
+        // The constraint was met where the function was used, and an
+        // implementation has the same generic parameters as the trait.
+        let mut found = self
+            .trait_fn(&params[&param.id], trait_index, name)
+            .expect(NO_ERRORS);
+        let given = &function.args[own..];
+        found.args.truncate(found.args.len() - given.len());
+        found.args.extend(given.iter().cloned());
+        Some(found)
     }
 }

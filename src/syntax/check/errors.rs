@@ -366,6 +366,15 @@ pub enum CheckError {
     GenericTooDeep(String),
     /// A generic type was declared inside a function.
     GenericInFunction(String),
+    /// The type `ty`, declared inside a function, uses the generic parameter
+    /// `param`, from outside it.
+    GenericParamInLocalType { ty: String, param: String },
+    /// What the generic parameters `params` of `function` stand for can't be
+    /// inferred where it's called or used as a value.
+    CannotInferGenericFn {
+        function: String,
+        params: Vec<String>,
+    },
     /// An alias that's inferred from an `impl`'s signatures was used in them,
     /// or in another of its aliases, without being given.
     InferredAliasUsed(String),
@@ -1057,11 +1066,22 @@ impl fmt::Display for CheckError {
             ),
             Self::GenericTooDeep(ty) => write!(
                 f,
-                "`{ty}` nests generic types too deeply, which usually means a generic type uses itself with different arguments"
+                "`{ty}` nests generic types too deeply, which usually means something generic uses itself with different arguments"
             ),
             Self::GenericInFunction(name) => write!(
                 f,
                 "`{name}` can't be generic, since only types at the top level can be"
+            ),
+            Self::GenericParamInLocalType { ty, param } => write!(
+                f,
+                "`{ty}` can't use the generic parameter `{param}`, since it's declared inside a \
+                 function, and only types at the top level can be generic"
+            ),
+            Self::CannotInferGenericFn { function, params } => write!(
+                f,
+                "{} of `{function}` can't be inferred here, from what it's given or what it's \
+                 used as",
+                quoted_list(params, "and")
             ),
             Self::InferredAliasUsed(name) => write!(
                 f,

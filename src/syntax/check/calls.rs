@@ -18,6 +18,10 @@
 
 use super::*;
 
+/// The types of a call's arguments, which are `None` if they're unknown, and
+/// what they compile to.
+pub(super) type CheckedArgs = (Vec<Option<Type>>, Vec<ir::Expr>);
+
 impl<'a> Checker<'a> {
     /// Checks calling `value`, of type `ty`, called `name`, with `args`, at
     /// `span`, which calls its `call` from the standard library's `Call`
@@ -55,7 +59,7 @@ impl<'a> Checker<'a> {
                     input,
                     returns,
                 };
-                self.call_callee(callee, name.to_string(), args, span)
+                self.call_callee(callee, name.to_string(), args, span, None)
             }
             // Its input is unknown, which has already been reported, or is
             // only known to implement `Tuple`, as a generic type's parameter
@@ -91,6 +95,7 @@ impl<'a> Checker<'a> {
                 params: self.tuple_params(input),
                 returns: returns.clone(),
                 template: None,
+                generics: Generics::default(),
                 constraints: None,
                 consuming: false,
                 borrows: None,
@@ -136,14 +141,28 @@ impl<'a> Checker<'a> {
         }
     }
     /// Checks a call to `callee`, called `name`, with `args`, which are
-    /// checked as its parameters.
+    /// checked as its parameters. Its own generic parameters, if it has any,
+    /// are worked out from them and what the call is used as, `expected`.
     pub(super) fn call_callee(
         &mut self,
         callee: Callee,
         name: String,
         args: &[Arg],
         span: Span,
+        expected: Option<&Type>,
     ) -> Typed {
+        if let Some(function) = callee.function()
+            && self.is_generic_fn(function)
+        {
+            let function = function.clone();
+            let (function, checked) = self.generic_args(&function, &name, args, expected, span);
+            let Some(function) = function else {
+                return Typed::UNKNOWN;
+            };
+            let callee = callee.with(function);
+            let signature = self.callee_signature(&callee, span);
+            return self.checked_call(callee, name, signature, args, checked, span);
+        }
         let signature = self.callee_signature(&callee, span);
         if signature.builds_choice()
             && let [arg] = args
@@ -346,8 +365,9 @@ impl<'a> Checker<'a> {
     /// call returns being `expected`, and from the types of `args`. Each of
     /// `args` is checked once, in order, so once every argument of the type
     /// is known, the rest take their types from its parameters, as in any
-    /// other call. Returns `None` without checking anything if the generic
-    /// type has nothing that `call` calls.
+    /// other call. What it calls can have generic parameters of its own, which
+    /// are worked out along with them. Returns `None` without checking anything
+    /// if the generic type has nothing that `call` calls.
     pub(super) fn inferred_call(
         &mut self,
         name: &Name,
@@ -359,10 +379,19 @@ impl<'a> Checker<'a> {
     ) -> Option<Typed> {
         let generic = self.templates[template].generic.clone()?;
         let declared = self.generic_signature(&generic, call, args, span)?;
-        let stand_ins = self.templates[template].stand_ins.clone();
-        let mut inferred = vec![None; stand_ins.len()];
+        // The type's arguments, then what it calls's own.
+        let mut stand_ins = self.templates[template].stand_ins.clone();
+        let count = stand_ins.len();
+        stand_ins.extend(declared.generics.stand_ins.iter().cloned());
+        let mut inferring = Inferring {
+            args: vec![None; stand_ins.len()],
+            stand_ins,
+        };
+        let type_args = |inferring: &Inferring| -> Option<Vec<_>> {
+            inferring.args[..count].iter().cloned().collect()
+        };
         if let (Some(returns), Some(expected)) = (&declared.returns, expected) {
-            self.infer(returns, expected, &stand_ins, &mut inferred);
+            self.infer_from(returns, expected, &mut inferring);
         }
         // The type, once every one of its arguments is known.
         let mut made = None;
@@ -375,16 +404,22 @@ impl<'a> Checker<'a> {
         };
         for (index, arg) in args.iter().enumerate() {
             if made.is_none()
-                && let Some(args) = inferred.iter().cloned().collect()
+                && let Some(args) = type_args(&inferring)
             {
                 made = Some(self.named_instance(template, args, name));
             }
+            let param = declared.params.get(index);
+            let param_ty = param.and_then(|param| param.ty.as_ref());
             let expected = match made.clone().flatten() {
-                Some(ty) => self.param_type(&ty, call, args, index, span),
+                Some(ty) if declared.generics.params.is_empty() => {
+                    self.param_type(&ty, call, args, index, span)
+                }
+                Some(_) => {
+                    param_ty.and_then(|ty| self.expected_arg(&arg.value, ty, &inferring, span))
+                }
                 None => None,
             };
             let Typed { ty, mut expr } = self.expr_as(&arg.value, expected.as_ref());
-            let param = declared.params.get(index);
             if declared.builds_choice() && args.len() == 1 {
                 held = self.hold(&arg.value, ty.as_ref(), &shown);
             } else if param.is_some_and(|param| param.consuming) {
@@ -393,14 +428,14 @@ impl<'a> Checker<'a> {
                 self.lend(&arg.value, ty.as_ref());
                 expr = self.stash(&arg.value, ty.as_ref(), expr);
             }
-            if let (Some(param), Some(ty)) = (param.and_then(|param| param.ty.as_ref()), &ty) {
-                self.infer(param, ty, &stand_ins, &mut inferred);
+            if let (Some(param), Some(ty)) = (param_ty, &ty) {
+                self.infer_from(param, ty, &mut inferring);
             }
             found.push(ty);
             lowered.push(expr);
         }
 
-        let made = match (made, inferred.into_iter().collect()) {
+        let made = match (made, type_args(&inferring)) {
             (Some(made), _) => made,
             (None, Some(args)) => self.named_instance(template, args, name),
             (None, None) => {
@@ -417,10 +452,24 @@ impl<'a> Checker<'a> {
             expected,
             span,
         };
-        let Some((callee, name)) = made.and_then(|ty| self.generic_callee(&ty, call, overloaded))
+        let Some((mut callee, name)) =
+            made.and_then(|ty| self.generic_callee(&ty, call, overloaded))
         else {
             return Some(Typed::UNKNOWN);
         };
+        if let Some(function) = callee.function() {
+            match self.generic_call_args(function, &found, expected) {
+                Ok(function) => callee = callee.with(function),
+                Err(params) => {
+                    // An unknown argument has been reported, and may be why.
+                    if found.iter().all(Option::is_some) {
+                        let function = name;
+                        self.error(span, CheckError::CannotInferGenericFn { function, params });
+                    }
+                    return Some(Typed::UNKNOWN);
+                }
+            }
+        }
         let signature = self.callee_signature(&callee, span);
         let checked = (found, lowered);
         if signature.builds_choice()
@@ -510,7 +559,8 @@ impl<'a> Checker<'a> {
                         return Typed::UNKNOWN;
                     };
                     let name = format!("{ty}.{method}");
-                    return self.call_method((receiver, ty, lowered), function, name, args, span);
+                    let receiver = (receiver, ty, lowered);
+                    return self.call_method(receiver, function, name, args, span, expected);
                 }
                 None => {
                     let error = self.no_member(ty, method);
@@ -554,7 +604,7 @@ impl<'a> Checker<'a> {
                 return Typed::UNKNOWN;
             }
         };
-        self.call_callee(callee, name, args, span)
+        self.call_callee(callee, name, args, span, expected)
     }
     /// Forgets what the method call at `span` was found to give when it was
     /// last checked. It's only part of what it's given if it's found to call a
@@ -567,7 +617,7 @@ impl<'a> Checker<'a> {
     }
     /// Checks a call at `span` to `function`, a method called `name`, with
     /// `args`, on `receiver`, which has just been checked, along with its
-    /// type and what it compiles to.
+    /// type and what it compiles to. The call is used as `expected`.
     pub(super) fn call_method(
         &mut self,
         (receiver, ty, lowered): (&Expr, Type, ir::Expr),
@@ -575,6 +625,7 @@ impl<'a> Checker<'a> {
         name: String,
         args: &[Arg],
         span: Span,
+        expected: Option<&Type>,
     ) -> Typed {
         // Choosing it only tries its arguments, which consumes nothing, so
         // this is found as if it were straight after the receiver was
@@ -598,7 +649,7 @@ impl<'a> Checker<'a> {
             place: self.lent_place(receiver, Some(&ty)),
         };
         let shown = format!("`{name}`");
-        let called = self.call_callee(callee, name, args, span);
+        let called = self.call_callee(callee, name, args, span, expected);
         if !consuming {
             self.keep_lent(receiver, index, span);
             return called;
@@ -616,14 +667,20 @@ impl<'a> Checker<'a> {
     /// Checks a call, returning what's called's return type, or `None` if it
     /// can't be determined, along with what it compiles to. A function is
     /// called directly, and other values through the standard library's
-    /// `Call` trait.
-    pub(super) fn call(&mut self, callee: &Name, args: &[Arg], span: Span) -> Typed {
+    /// `Call` trait. The call is used as `expected`.
+    pub(super) fn call(
+        &mut self,
+        callee: &Name,
+        args: &[Arg],
+        span: Span,
+        expected: Option<&Type>,
+    ) -> Typed {
         let name = callee.to_string();
         self.projections.remove(&(self.cx.file, span));
         match self.lookup(callee) {
             Ok(Binding::Function(index)) => {
                 let function = Callee::Function(self.own_fn(index));
-                self.call_callee(function, name, args, span)
+                self.call_callee(function, name, args, span, expected)
             }
             Ok(Binding::Value { .. } | Binding::Global(_)) => {
                 let value = Expr {
@@ -657,20 +714,32 @@ impl<'a> Checker<'a> {
         args: &[Arg],
         params: &[ParamSignature],
         function: &str,
-    ) -> (Vec<Option<Type>>, Vec<ir::Expr>) {
+    ) -> CheckedArgs {
         let typed = args.iter().enumerate().map(|(index, arg)| {
             let param = params.get(index);
-            let mut typed = self.expr_as(&arg.value, param.and_then(|param| param.ty.as_ref()));
-            if param.is_some_and(|param| param.consuming) {
-                self.consume_expr(&arg.value, typed.ty.as_ref(), &format!("`{function}`"));
-            } else if param.is_some() {
-                self.lend(&arg.value, typed.ty.as_ref());
-                let expr = std::mem::replace(&mut typed.expr, ir::Expr::Error);
-                typed.expr = self.stash(&arg.value, typed.ty.as_ref(), expr);
-            }
-            typed
+            let expected = param.and_then(|param| param.ty.as_ref());
+            self.arg(arg, param, expected, function)
         });
         split(typed.collect())
+    }
+    /// Checks `arg`, which is used as `param`, if there is one, of `function`,
+    /// as `args` does, where it's expected to be `expected`.
+    pub(super) fn arg(
+        &mut self,
+        arg: &Arg,
+        param: Option<&ParamSignature>,
+        expected: Option<&Type>,
+        function: &str,
+    ) -> Typed {
+        let mut typed = self.expr_as(&arg.value, expected);
+        if param.is_some_and(|param| param.consuming) {
+            self.consume_expr(&arg.value, typed.ty.as_ref(), &format!("`{function}`"));
+        } else if param.is_some() {
+            self.lend(&arg.value, typed.ty.as_ref());
+            let expr = std::mem::replace(&mut typed.expr, ir::Expr::Error);
+            typed.expr = self.stash(&arg.value, typed.ty.as_ref(), expr);
+        }
+        typed
     }
     /// Checks a call's arguments, whose types are `found`, against the
     /// signature of `function`, returning its return type.

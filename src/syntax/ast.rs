@@ -644,9 +644,9 @@ pub enum StmtKind {
     Expr(Expr),
 }
 
-/// `fn name(label param: Type, ...) -> Type { ... }`. In an `impl` or a
-/// `trait`, it can be a `static fn` or a `consuming fn`, and in the standard
-/// library, it can be a `primitive fn`, which has no body.
+/// `fn name<T, let n: IntU>(label param: Type, ...) -> Type { ... }`. In an
+/// `impl` or a `trait`, it can be a `static fn` or a `consuming fn`, and in the
+/// standard library, it can be a `primitive fn`, which has no body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     /// Whether it's a `static fn`, which is called on the type itself, as in
@@ -658,6 +658,9 @@ pub struct Function {
     /// themselves.
     pub is_consuming: bool,
     pub name: String,
+    /// Its generic parameters, which each call works out from its arguments
+    /// and what it's used as.
+    pub generics: Vec<GenericParam>,
     pub params: Vec<TupleElement>,
     /// The return type. `fn f()` is the same as `fn f() -> Unit`,
     /// so this is `Unit` when no type is written.
@@ -825,15 +828,35 @@ impl fmt::Display for Constraint {
     }
 }
 
-/// A parameter of a generic type: `T`, which stands for a type, or `let
-/// count: IntU`, which stands for an integer that's known when the program is
-/// compiled.
+/// A parameter of a generic type or function: `T`, which stands for a type, or
+/// `let count: IntU`, which stands for an integer that's known when the program
+/// is compiled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenericParam {
     pub name: String,
     /// The type of the integer it stands for, if it's written with `let`.
     pub value: Option<TypeName>,
     pub span: Span,
+}
+
+impl fmt::Display for GenericParam {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match &self.value {
+            Some(ty) => write!(f, "let {}: {ty}", self.name),
+            None => write!(f, "{}", self.name),
+        }
+    }
+}
+
+/// How `params` are written after the name of what they're the generic
+/// parameters of, as in `<T, let count: IntU>`, which is nothing if there
+/// aren't any.
+pub fn generics_text(params: &[GenericParam]) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let params: Vec<_> = params.iter().map(ToString::to_string).collect();
+    format!("<{}>", params.join(", "))
 }
 
 /// A group field, such as `age: Int`. Fields can't have values, and can't be

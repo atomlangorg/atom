@@ -6541,6 +6541,161 @@ mod tests {
     }
 
     #[test]
+    fn lists_can_be_made_from_arrays() {
+        // `run` checks that everything allocated is freed once.
+        let src = "
+            fn sum(of list: List<Int>) -> Int {
+                var total = 0
+                var index: IntU = 0
+                loop {
+                    if list.element(at: index) => .some.new(let element) {
+                        total = total * 10 + element
+                    } else {
+                        return total
+                    }
+                    index = index + 1
+                }
+            }
+
+            fn main() -> Int {
+                let list = List.new([1, 2, 3])
+                if list.capacity != 3 {
+                    return 1
+                }
+                let bytes = List<IntU8>.new([1, 255, 3])
+                if bytes.element(at: 1)!! != 255 {
+                    return 2
+                }
+                let empty: List<Int> = List.new([])
+                if !empty.isEmpty() {
+                    return 3
+                }
+                let nested = List.new([List.new([4, 5]), List.new([6])]).append(empty.append(7))
+                let array = [8, 9]
+                let copied = List.new(array)
+                let longer = list.append(4)
+                let inner = sum(of: nested.element(at: 0)!!) * 100 + sum(of: nested.last()!!)
+                return sum(of: longer) * 100000 + inner * 10 + sum(of: copied) - array.first()!!
+            }
+            ";
+        // 123400000 + 45070 + 89 - 8
+        assert_eq!(run(src), 123445151);
+    }
+
+    #[test]
+    fn generic_functions_are_made_for_their_arguments() {
+        let src = "
+            fn swap<A, B>(_ pair: consuming (_: A, _: B)) -> (first: B, second: A) {
+                (let a, let b) = pair
+                return (first: b, second: a)
+            }
+
+            fn pick<T>(_ a: T, _ b: T, first: Bool) -> T {
+                if first {
+                    return a
+                }
+                return b
+            }
+
+            fn discard<T, let count: IntU>(_ values: consuming Array<T, count>) -> IntU {
+                fn doubled<U>(_ value: consuming U) -> IntU {
+                    return count * 2
+                }
+                return doubled(values.count) + doubled(values)
+            }
+
+            fn countdown<T>(_ value: consuming T, from count: Int) -> Int {
+                if count == 0 {
+                    return 0
+                }
+                return countdown(List.new([count]), from: count - 1) + 1
+            }
+
+            fn main() -> Int {
+                let swapped = swap((List.new([1, 2]), 7))
+                let a = List.new([3])
+                let b = List.new([4, 5])
+                let picked = pick(a, b, first: false)
+                let number = pick(1, 2, first: true)
+                let discarded = discard([List.new([1]), List.new([2]), List.new([3])])
+                let total = swapped.first + swapped.second.last()!! * 10 + picked.first()!! * 100
+                let counts = Int.new(discarded)!! * 10000 + countdown(true, from: 5) * 1000000
+                return total + number * 1000 + counts
+            }
+            ";
+        assert_eq!(run(src), 5121427);
+    }
+
+    #[test]
+    fn trait_functions_can_be_generic() {
+        let src = "
+            trait Visit {
+                fn visit<T, let count: IntU>(_ values: consuming Array<T, count>) -> List<T>
+
+                fn both<T>(_ a: consuming T, _ b: consuming T) -> List<T> {
+                    return self.visit([a, b])
+                }
+            }
+
+            impl Int with Visit {
+                fn visit<U, let size: IntU>(_ values: consuming Array<U, size>) -> List<U> {
+                    return List.new(values)
+                }
+            }
+
+            group Holder<V> where V == some Visit {
+                visitor: V
+            }
+
+            impl Holder {
+                static fn new(_ visitor: consuming Self.V) -> Self {
+                    return Self { visitor: visitor }
+                }
+
+                fn go<T>(_ value: consuming T) -> List<T> {
+                    return self.visitor.visit([value])
+                }
+
+                fn pair() -> List<List<Int>> {
+                    return self.visitor.both(List.new([1]), List.new([2, 3]))
+                }
+            }
+
+            fn main() -> Int {
+                let holder = Holder.new(1)
+                let lists = holder.go(List.new([4]))
+                let last = holder.pair().last()!!.last()!!
+                return lists.first()!!.first()!! * 10 + last + holder.go(100).first()!!
+            }
+            ";
+        assert_eq!(run(src), 143);
+    }
+
+    #[test]
+    fn functions_that_return_either_argument_can_be_values() {
+        // It says which argument it returned when it's called directly, but
+        // not when it's called as a value.
+        let src = "
+            alias Row = (a: Int, b: Int, c: Int)
+
+            fn pick<T>(_ a: T, _ b: T, first: Bool) -> T {
+                if first {
+                    return a
+                }
+                return b
+            }
+
+            fn main() -> Int {
+                let ints: Fn<(_: Int, _: Int, first: Bool), Int> = pick
+                let rows: Fn<(_: Row, _: Row, first: Bool), Row> = pick
+                let row = rows((a: 1, b: 2, c: 3), (a: 4, b: 5, c: 6), first: false)
+                return ints(10, 20, first: true) * 100 + row.a * 10 + row.c
+            }
+            ";
+        assert_eq!(run(src), 1046);
+    }
+
+    #[test]
     fn executables_use_arrays() {
         let src = "
             fn main() -> Int {

@@ -103,7 +103,22 @@ impl<'a> Checker<'a> {
 
         let mut matching = vec![];
         for function in &candidates {
-            let signature = self.signature_of(function, span);
+            // One that's generic can only be meant if its own parameters can be
+            // worked out.
+            let function = match found {
+                Some(found) => self.generic_call_args(function, found, call.expected).ok(),
+                None if self.is_generic_fn(function) => {
+                    let ((function, _), failed) = self.trial(|checker| {
+                        checker.generic_args(function, "", args, call.expected, span)
+                    });
+                    function.filter(|_| !failed)
+                }
+                None => Some(function.clone()),
+            };
+            let Some(function) = function else {
+                continue;
+            };
+            let signature = self.signature_of(&function, span);
             let params: Vec<_> = signature
                 .params
                 .iter()
@@ -120,7 +135,7 @@ impl<'a> Checker<'a> {
                 }
             };
             if fits {
-                matching.push((function.clone(), signature));
+                matching.push((function, signature));
             }
         }
         if matching.is_empty() {
@@ -153,7 +168,8 @@ impl<'a> Checker<'a> {
     /// The static function of `ty` called `name` used as a value that's
     /// expected to be `expected`, at `span`, which `ty` must have at least
     /// one of. Returns `None` if there isn't exactly one it could be, which
-    /// has been reported.
+    /// has been reported. One that's generic can only be meant if `expected`
+    /// says what its own parameters are.
     pub(super) fn function_as_value(
         &mut self,
         ty: &Type,
@@ -165,13 +181,17 @@ impl<'a> Checker<'a> {
         if let [function] = &met[..] {
             return Some(function.clone());
         }
-        let mut matching: Vec<_> = met
-            .into_iter()
-            .map(|function| {
+        let mut matching = vec![];
+        for function in &met {
+            if let Ok(function) = self.generic_value_args(function, expected, span) {
                 let signature = self.signature_of(&function, span);
-                (function, signature)
-            })
-            .collect();
+                matching.push((function, signature));
+            }
+        }
+        if matching.is_empty() {
+            self.no_matching_overload(&format!("{ty}.{name}"), name, &met, span);
+            return None;
+        }
         if let Some(expected) = expected {
             let mut typed = vec![];
             for (function, signature) in &matching {
@@ -214,8 +234,15 @@ impl<'a> Checker<'a> {
         }
         let unit = self.std_type("Unit");
         let candidates = matching
-            .iter()
-            .map(|(_, signature)| signature_text(name, signature, &unit))
+            .into_iter()
+            .map(|(function, _)| {
+                // Its own generic parameters are shown as they're declared.
+                let own = self.functions[function.index].generics.stand_ins.len();
+                let mut args = function.args;
+                args.truncate(args.len() - own);
+                let declared = self.fn_ref(function.index, args);
+                signature_text(name, &self.signature_of(&declared, span), &unit)
+            })
             .collect();
         let error = CheckError::AmbiguousOverload {
             function: shown,
@@ -354,5 +381,9 @@ fn signature_text(name: &str, signature: &Signature, unit: &Type) -> String {
     } else {
         ""
     };
-    format!("{consuming}fn {name}({}){returns}", params.join(", "))
+    let generics = ast::generics_text(signature.generics.params);
+    format!(
+        "{consuming}fn {name}{generics}({}){returns}",
+        params.join(", ")
+    )
 }

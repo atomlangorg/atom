@@ -38,8 +38,9 @@ pub(super) fn signature_text(function: &Function) -> String {
         format!(" -> {borrowing}{}", function.ret)
     };
     format!(
-        "{static_}fn {}({}){returns}",
+        "{static_}fn {}{}({}){returns}",
         function.name,
+        ast::generics_text(&function.generics),
         params.join(", ")
     )
 }
@@ -284,12 +285,18 @@ impl<'a> Checker<'a> {
             self.in_impl(Some(stand_ins[0].clone()), impl_, |checker| {
                 let mut signatures = vec![];
                 for function in functions {
-                    let params = function
-                        .params
-                        .iter()
-                        .map(|param| checker.resolve_type(&param.ty))
-                        .collect();
-                    signatures.push((params, checker.resolve_type(&function.ret)));
+                    let (generics, (params, returns)) = checker.generic_fn(function, |checker| {
+                        let params = function.params.iter();
+                        let params = params
+                            .map(|param| checker.resolve_type(&param.ty))
+                            .collect();
+                        (params, checker.resolve_type(&function.ret))
+                    });
+                    signatures.push(TraitSignature {
+                        generics: generics.stand_ins,
+                        params,
+                        returns,
+                    });
                 }
                 let constraints = checker.trait_constraints(name, decls, &stand_ins[1..]);
                 (signatures, constraints)
@@ -470,7 +477,7 @@ impl<'a> Checker<'a> {
         // Whether an alias is used where the `impl`'s type is unknown, which
         // has already been reported, and might have shown what it is.
         let mut unknown = vec![false; alias_stand_ins.len()];
-        for (declared, (params, returns)) in trait_.functions.iter().zip(&trait_.signatures) {
+        for (declared, expected) in trait_.functions.iter().zip(&trait_.signatures) {
             let Some(&(_, &index)) = functions
                 .iter()
                 .find(|(function, _)| function.name == declared.name)
@@ -479,14 +486,24 @@ impl<'a> Checker<'a> {
             };
             let signature = &self.functions[index];
             let found = signature.params.iter().map(|param| &param.ty);
-            let types = params
+            let types = expected
+                .params
                 .iter()
                 .zip(found)
-                .chain(iter::once((returns, &signature.returns)));
+                .chain(iter::once((&expected.returns, &signature.returns)));
+            // An alias is the same type in every call, so it can't be one that
+            // uses the function's own generic parameters.
+            let own = &signature.generics.stand_ins;
             for (expected, found) in types {
                 match (expected, found) {
                     (Some(expected), Some(found)) => {
                         self.infer(expected, found, alias_stand_ins, &mut inferred);
+                        for inferred in &mut inferred {
+                            let uses_own = |ty: &Type| own.iter().any(|own| self.mentions(ty, own));
+                            if inferred.as_ref().is_some_and(uses_own) {
+                                *inferred = None;
+                            }
+                        }
                     }
                     (Some(expected), None) => {
                         for (unknown, stand_in) in unknown.iter_mut().zip(alias_stand_ins) {
@@ -514,18 +531,21 @@ impl<'a> Checker<'a> {
             // A function that's missing is reported by `check_implements`,
             // unless it has a default implementation, which can't show what
             // the alias is.
-            let missing_use = trait_.functions.iter().zip(&trait_.signatures).any(
-                |(declared, (params, returns))| {
-                    declared.body.is_none()
-                        && iter::once(returns)
-                            .chain(params)
-                            .flatten()
-                            .any(|ty| self.mentions(ty, stand_in))
-                        && !functions
-                            .iter()
-                            .any(|(function, _)| function.name == declared.name)
-                },
-            );
+            let missing_use =
+                trait_
+                    .functions
+                    .iter()
+                    .zip(&trait_.signatures)
+                    .any(|(declared, signature)| {
+                        declared.body.is_none()
+                            && iter::once(&signature.returns)
+                                .chain(&signature.params)
+                                .flatten()
+                                .any(|ty| self.mentions(ty, stand_in))
+                            && !functions
+                                .iter()
+                                .any(|(function, _)| function.name == declared.name)
+                    });
             if found.is_none() && !unknown && !missing_use {
                 errors.push((
                     trait_name.span,
@@ -760,14 +780,18 @@ impl<'a> Checker<'a> {
             .filter(|(_, ty)| ty.is_none())
             .map(|(stand_in, _)| stand_in.clone())
             .collect();
-        let matches = |checker: &mut Self, found: &Option<Type>, expected: &Option<Type>| {
+        // `params` also has what a function's own generic parameters stand for.
+        let matches = |checker: &mut Self,
+                       params: &HashMap<usize, Type>,
+                       found: &Option<Type>,
+                       expected: &Option<Type>| {
             match (found, expected) {
                 (Some(found), Some(expected))
                     if !unknown
                         .iter()
                         .any(|alias| checker.mentions(expected, alias)) =>
                 {
-                    let expected = checker.substitute(expected, &params, trait_name.span);
+                    let expected = checker.substitute(expected, params, trait_name.span);
                     expected.is_none_or(|expected| *found == expected)
                 }
                 // An unknown type has already been reported.
@@ -807,8 +831,18 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let declared = &trait_.functions[position];
-            let (params, returns) = &trait_.signatures[position];
+            let expected = &trait_.signatures[position];
             let signature = self.functions[implemented].clone();
+            // Its generic parameters can have other names, like its others.
+            let is_value = |param: &GenericParam| param.value.is_some();
+            let same_generics = function
+                .generics
+                .iter()
+                .map(is_value)
+                .eq(declared.generics.iter().map(is_value));
+            let mut params = params.clone();
+            let own = expected.generics.iter().map(|stand_in| stand_in.id);
+            params.extend(own.zip(signature.generics.stand_ins.iter().cloned()));
             // Whether it consumes its receiver and arguments, and borrows
             // what it returns, is part of what callers rely on, like its
             // types.
@@ -816,18 +850,19 @@ impl<'a> Checker<'a> {
                 && function.is_consuming == declared.is_consuming
                 && function.borrows() == declared.borrows()
                 && function.keeps() == declared.keeps()
-                && signature.params.len() == params.len()
+                && same_generics
+                && signature.params.len() == expected.params.len()
                 && signature
                     .params
                     .iter()
                     .zip(&declared.params)
-                    .zip(params)
+                    .zip(&expected.params)
                     .all(|((found, declared), expected)| {
                         found.label == declared.label
                             && found.consuming == declared.is_consuming
-                            && matches(self, &found.ty, expected)
+                            && matches(self, &params, &found.ty, expected)
                     })
-                && matches(self, &signature.returns, returns);
+                && matches(self, &params, &signature.returns, &expected.returns);
             if !same {
                 errors.push((
                     function.span,

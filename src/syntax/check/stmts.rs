@@ -510,12 +510,7 @@ impl<'a> Checker<'a> {
             // they're declared.
             StmtKind::Fn(function) => {
                 // Declared before the body is checked, so it can call itself.
-                let index = self.declare_fn(
-                    &function.name,
-                    function.span,
-                    &function.params,
-                    &function.ret,
-                );
+                let index = self.declare_fn(function);
                 // Only the top level can have a `primitive fn`, so it has a
                 // body.
                 let pending = Pending::Fn {
@@ -543,6 +538,7 @@ impl<'a> Checker<'a> {
                 let id = self.declare_type(name, stmt);
                 self.define_type(id, stmt);
                 self.check_not_recursive(id, name, stmt.span);
+                self.check_not_generic(id, name, stmt.span);
                 (vec![], false)
             }
             // Like other names inside functions, an alias is only visible

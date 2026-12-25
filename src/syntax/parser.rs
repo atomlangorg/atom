@@ -961,7 +961,9 @@ where
     // Written like a tuple type, as in `(to value: Int)`.
     let params = comma_list(param, Token::LParen, Token::RParen);
 
-    // `fn name(params) -> Type`, or `fn name(params)`, which returns `Unit`.
+    // `fn name(params) -> Type`, or `fn name(params)`, which returns `Unit`. It
+    // can have generic parameters, as in `fn name<T>(params)`, but no `where`,
+    // since only an `impl` can constrain them.
     // A return type can be `borrowing` or `keeping`, written before it, as in
     // `-> borrowing Option<Int>`, and an element of a tuple it returns can be
     // instead, as in `-> (list: keeping Self, inserted: Bool)`.
@@ -971,12 +973,13 @@ where
         .then(returned_tuple.map(TypeName::Tuple).or(type_name.clone()));
     let signature = just(Token::Fn)
         .ignore_then(ident)
+        .then(generic_params)
         .then(params)
         .then(returns.or_not())
-        .map_with(|((name, params), returns), e| {
+        .map_with(|(((name, generics), params), returns), e| {
             let span = Span::from(e.span());
             let (modifier, ret) = returns.unwrap_or_else(|| (None, unit_type(span)));
-            (name, params, ret, modifier, span)
+            ((name, generics), params, ret, modifier, span)
         })
         .boxed();
 
@@ -1085,11 +1088,12 @@ where
             .then(signature.clone())
             .then(body)
             .map(|((((is_static, consuming), primitive), signature), body)| {
-                let (name, params, ret, modifier, span) = signature;
+                let ((name, generics), params, ret, modifier, span) = signature;
                 let function = Function {
                     is_static: is_static.is_some(),
                     is_consuming: consuming.is_some(),
                     name,
+                    generics,
                     params,
                     ret,
                     returns_borrowed: modifier == Some(Token::Borrowing),
@@ -2195,6 +2199,35 @@ mod tests {
             "group Buffer<count: IntU> {}",
             "group Buffer<var count: IntU> {}",
             "group Buffer<let count: IntU = 3> {}",
+        ] {
+            assert!(parse(src).is_err(), "{src:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn parses_generic_functions() {
+        let src = "fn first<T, let count: IntU>(of array: Array<T, count>) -> T {}";
+        let program = parse(src).expect("it should parse");
+        let StmtKind::Fn(function) = &program[0].kind else {
+            panic!("expected a function");
+        };
+        let count = GenericParam {
+            name: "count".to_string(),
+            value: Some(TypeName::new("IntU")),
+            span: Span::default(),
+        };
+        assert_eq!(function.name, "first");
+        assert_eq!(function.generics, [type_param("T"), count]);
+        let text = crate::syntax::ast::generics_text(&function.generics);
+        assert_eq!(text, "<T, let count: IntU>");
+        assert!(parse("trait Visit {\nfn visit<T>(_ value: T)\n}").is_ok());
+        for src in [
+            "fn f<>() {}",
+            "fn f<let count>() {}",
+            "fn <T>f() {}",
+            "fn f()<T> {}",
+            // Only an `impl` can constrain them.
+            "fn f<T>(_ value: T) where T == some Copy {}",
         ] {
             assert!(parse(src).is_err(), "{src:?} should not parse");
         }
@@ -3420,6 +3453,7 @@ mod tests {
                 is_static: false,
                 is_consuming: false,
                 name: "addFive".to_string(),
+                generics: vec![],
                 params: vec![param(Some("to"), Some("value"), "Int")],
                 ret: TypeName::new("Int"),
                 returns_borrowed: false,
@@ -3440,6 +3474,7 @@ mod tests {
                 is_static: false,
                 is_consuming: false,
                 name: "f".to_string(),
+                generics: vec![],
                 params: vec![
                     // A single name is both the label and the parameter name.
                     param(Some("a"), Some("a"), "Int"),
@@ -3478,6 +3513,7 @@ mod tests {
                 is_static: false,
                 is_consuming: false,
                 name: "reset".to_string(),
+                generics: vec![],
                 params: vec![],
                 ret: TypeName::new("Unit"),
                 returns_borrowed: false,
@@ -3778,6 +3814,7 @@ mod tests {
                 is_static: false,
                 is_consuming: false,
                 name: "f".to_string(),
+                generics: vec![],
                 params: vec![],
                 ret: TypeName::new("Unit"),
                 returns_borrowed: false,
@@ -3998,6 +4035,7 @@ mod tests {
                 is_static: false,
                 is_consuming: false,
                 name: "f".to_string(),
+                generics: vec![],
                 params: vec![],
                 ret: TypeName::new("Unit"),
                 returns_borrowed: false,
@@ -4253,6 +4291,7 @@ mod tests {
                     is_static: false,
                     is_consuming: false,
                     name: "f".to_string(),
+                    generics: vec![],
                     params: vec![],
                     ret: TypeName::new("Unit"),
                     returns_borrowed: false,
@@ -4356,6 +4395,7 @@ mod tests {
                     is_static: false,
                     is_consuming: false,
                     name: "exit".to_string(),
+                    generics: vec![],
                     params: vec![],
                     ret: TypeName::new("Never"),
                     returns_borrowed: false,
@@ -4367,6 +4407,7 @@ mod tests {
                     is_static: false,
                     is_consuming: false,
                     name: "wait".to_string(),
+                    generics: vec![],
                     params: vec![param(Some("for"), Some("seconds"), "Int")],
                     ret: TypeName::new("Unit"),
                     returns_borrowed: false,
@@ -5018,6 +5059,7 @@ mod tests {
                             is_static: false,
                             is_consuming: false,
                             name: "score".to_string(),
+                            generics: vec![],
                             params: vec![],
                             ret: TypeName::new("Int"),
                             returns_borrowed: false,
@@ -5033,6 +5075,7 @@ mod tests {
                             is_static: false,
                             is_consuming: false,
                             name: "rename".to_string(),
+                            generics: vec![],
                             params: vec![param(Some("to"), Some("name"), "Int")],
                             ret: TypeName::new("Unit"),
                             returns_borrowed: false,
@@ -5044,6 +5087,7 @@ mod tests {
                             is_static: true,
                             is_consuming: false,
                             name: "make".to_string(),
+                            generics: vec![],
                             params: vec![],
                             ret: TypeName::new("User"),
                             returns_borrowed: false,
@@ -5218,6 +5262,7 @@ mod tests {
                             is_static: false,
                             is_consuming: false,
                             name: "and".to_string(),
+                            generics: vec![],
                             params: vec![param(None, Some("rhs"), "Self")],
                             ret: TypeName::new("Bool"),
                             returns_borrowed: false,
@@ -5229,6 +5274,7 @@ mod tests {
                             is_static: true,
                             is_consuming: false,
                             name: "zero".to_string(),
+                            generics: vec![],
                             params: vec![],
                             ret: TypeName::new("Self"),
                             returns_borrowed: false,
@@ -5240,6 +5286,7 @@ mod tests {
                             is_static: false,
                             is_consuming: false,
                             name: "reset".to_string(),
+                            generics: vec![],
                             params: vec![param(Some("to"), Some("value"), "Int")],
                             ret: TypeName::new("Unit"),
                             returns_borrowed: false,
@@ -5541,6 +5588,7 @@ mod tests {
                     is_static: false,
                     is_consuming: false,
                     name: "and".to_string(),
+                    generics: vec![],
                     params: vec![TupleElement {
                         label: None,
                         name: Some("rhs".to_string()),
@@ -5693,6 +5741,7 @@ mod tests {
                             is_static: false,
                             is_consuming: true,
                             name: "append".to_string(),
+                            generics: vec![],
                             params: vec![TupleElement {
                                 is_consuming: true,
                                 is_keeping: false,
@@ -5710,6 +5759,7 @@ mod tests {
                             is_static: false,
                             is_consuming: true,
                             name: "free".to_string(),
+                            generics: vec![],
                             params: vec![],
                             ret: TypeName::new("Unit"),
                             returns_borrowed: false,
@@ -5723,6 +5773,7 @@ mod tests {
                     is_static: false,
                     is_consuming: false,
                     name: "keep".to_string(),
+                    generics: vec![],
                     params: vec![TupleElement {
                         is_consuming: true,
                         is_keeping: false,
@@ -5803,6 +5854,7 @@ mod tests {
                     is_static: false,
                     is_consuming: false,
                     name: "first".to_string(),
+                    generics: vec![],
                     params: vec![],
                     ret: TypeName::SelfParam("Element".to_string(), Span::default()),
                     returns_borrowed: true,

@@ -174,7 +174,12 @@ impl<'a> Checker<'a> {
                 },
                 Ok(Binding::Function(index)) => {
                     let function = self.own_fn(index);
-                    self.function_value(function, span)
+                    self.function_value(function, &name.to_string(), expected, span)
+                }
+                // A generic parameter that stands for an integer is read like
+                // any other value.
+                Ok(Binding::Type(value)) if self.is_value(&value) => {
+                    self.generic_value_of(self.unit(), &self.std_type("Unit"), &value)
                 }
                 Ok(Binding::Type(_) | Binding::Alias(_) | Binding::Generic(_)) => {
                     self.error(span, CheckError::TypeAsValue(name.to_string()));
@@ -195,7 +200,7 @@ impl<'a> Checker<'a> {
                 self.calling(|checker| checker.binary(lhs, *op, rhs, expected))
             }
             ExprKind::Call { callee, args } => {
-                self.calling(|checker| checker.call(callee, args, span))
+                self.calling(|checker| checker.call(callee, args, span, expected))
             }
             ExprKind::Construct(fields) => self.construct(span, fields),
             ExprKind::Paren(value) => {
@@ -355,7 +360,7 @@ impl<'a> Checker<'a> {
         match function {
             Some(function) => {
                 let name = format!("{ty}.{method}");
-                self.call_method((value, ty, expr), function, name, &[], span)
+                self.call_method((value, ty, expr), function, name, &[], span, None)
             }
             None => Typed::UNKNOWN,
         }
@@ -666,7 +671,7 @@ impl<'a> Checker<'a> {
         }
         if let ExprKind::Var(name) = &receiver.kind {
             match self.lookup(name) {
-                Ok(Binding::Type(ty)) => return Some(Receiver::Type(ty)),
+                Ok(Binding::Type(ty)) if !self.is_value(&ty) => return Some(Receiver::Type(ty)),
                 Ok(Binding::Generic(_)) => {
                     let type_name = TypeName::Named(name.clone());
                     let ty = self.type_in_context(&type_name, &[expected])?;
@@ -745,10 +750,7 @@ impl<'a> Checker<'a> {
         let indexes = table.get(name).map(Vec::as_slice).unwrap_or_default();
         indexes
             .iter()
-            .map(|&index| FnRef {
-                index,
-                args: args.clone(),
-            })
+            .map(|&index| self.fn_ref(index, args.clone()))
             .collect()
     }
     /// The error for `ty` not having its method called `name`, or its static
@@ -841,7 +843,10 @@ impl<'a> Checker<'a> {
     ) -> Typed {
         match member {
             StaticMember::Function => match self.function_as_value(ty, name, expected, span) {
-                Some(function) => self.function_value(function, span),
+                Some(function) => {
+                    let shown = format!("{ty}.{name}");
+                    self.function_value(function, &shown, expected, span)
+                }
                 None => Typed::UNKNOWN,
             },
             StaticMember::Option(index) => self.option_value(ty.clone(), index, span),
@@ -849,7 +854,7 @@ impl<'a> Checker<'a> {
     }
     /// The type of `member` of `ty`, called `name`, used as a value, like
     /// `static_member_value`, without compiling it, or `None` if it's unknown
-    /// or it's one of several static functions.
+    /// or it's one of several static functions that aren't generic themselves.
     pub(super) fn static_member_type(
         &mut self,
         ty: &Type,
@@ -857,10 +862,14 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Option<Type> {
         match member {
-            StaticMember::Function => match &self.methods(ty, name, true)[..] {
-                [function] => self.function_type(&function.clone(), span),
-                _ => None,
-            },
+            StaticMember::Function => {
+                let mut functions = self.methods(ty, name, true);
+                functions.retain(|function| !self.is_generic_fn(function));
+                match &functions[..] {
+                    [function] => self.function_type(function, span),
+                    _ => None,
+                }
+            }
             StaticMember::Option(index) => self.option_value(ty.clone(), *index, span).ty,
         }
     }
