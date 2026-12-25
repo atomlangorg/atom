@@ -43,8 +43,8 @@
 //!
 //! As it checks, the checker lowers the AST into an `ir::Program`. That program
 //! is only returned when there are no errors, so everything in it is known.
-//! Each generic type, and each of its functions, is checked once, then a
-//! function is made for each set of arguments it's used with.
+//! Each generic type, each of its functions, and each generic function is checked
+//! once, then a function is made for each set of arguments it's used with.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
@@ -81,8 +81,9 @@ mod tests;
 mod traits;
 mod types;
 
+use calls::CheckedArgs;
 pub use errors::{Borrowed, CheckError, Consumption, MemberKind, Overlap};
-use exprs::{Member, Receiver, Typed, call, split};
+use exprs::{Member, Receiver, Typed, call, needs_type, split};
 use overloads::OverloadCall;
 use ownership::{
     Flow, Kept, Lends, Looped, Matched, Mixed, Part, Path, Place, Step, drop_before,
@@ -286,6 +287,9 @@ struct Signature<'a> {
     /// of its functions. Its types can use the generic type's parameters,
     /// which `FnRef::args` give.
     template: Option<usize>,
+    /// Its own generic parameters, which its types can also use, and
+    /// `FnRef::args` gives after those of its generic type.
+    generics: Generics<'a>,
     /// The constraints of the `impl` that declares it, as an index into
     /// `Checker::constraints`, if it has any, including inside one of its
     /// functions. A method or static function is only a type's if the
@@ -312,14 +316,37 @@ impl Signature<'_> {
     }
 }
 
+/// The generic parameters that a function can use, other than those of the type
+/// whose `impl` it's in.
+#[derive(Debug, Clone, Default)]
+struct Generics<'a> {
+    /// The ones it declares.
+    params: &'a [GenericParam],
+    /// What stands for each of `params`, like `Template::stand_ins`.
+    stand_ins: Vec<Type>,
+    /// The stand-ins of the generic parameters of the functions it's nested
+    /// in, from the outermost. They stand for the same types in it, so only
+    /// `params` are worked out when it's called.
+    outer: Vec<Type>,
+}
+
 /// A function, which a call or a function used as a value refers to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FnRef {
     /// Its index in `Checker::functions`.
     index: usize,
-    /// What the parameters of its generic type stand for, if it has one, in
-    /// the order they're declared.
+    /// What the generic parameters it can use stand for, in the order of
+    /// `Checker::generics_of`. Those it declares itself stand for themselves
+    /// until `Checker::generic_args` works them out for a call.
     args: Vec<Type>,
+}
+
+/// What's known so far of what the generic parameters that something can use
+/// stand for, while they're worked out from how it's used.
+struct Inferring {
+    stand_ins: Vec<Type>,
+    /// What each of `stand_ins` stands for, or `None` if it isn't known yet.
+    args: Vec<Option<Type>>,
 }
 
 /// A parameter of something that's called, which is an element of the
@@ -399,6 +426,23 @@ enum Callee {
     },
 }
 
+impl Callee {
+    /// The function it calls, unless it's a value.
+    fn function(&self) -> Option<&FnRef> {
+        match self {
+            Self::Function(function) | Self::Method { function, .. } => Some(function),
+            Self::Value { .. } => None,
+        }
+    }
+    /// The same, but calling `called` if it calls a function.
+    fn with(mut self, called: FnRef) -> Self {
+        if let Self::Function(function) | Self::Method { function, .. } = &mut self {
+            *function = called;
+        }
+        self
+    }
+}
+
 /// What a type has by name, rather than its values: one or more static
 /// functions, which a call chooses between with `Checker::overload`, or an
 /// option if it's a choice, as an index in the order they're declared.
@@ -415,6 +459,18 @@ impl StaticMember {
             Self::Option(_) => MemberKind::Option,
         }
     }
+}
+
+/// The generic type that something's called on without all of its arguments
+/// being known.
+struct GenericOwner {
+    /// Its name, where it's written, or where it's left out.
+    name: Name,
+    /// Its index in `Checker::templates`.
+    template: usize,
+    /// What's known of the type, with holes for the arguments that aren't, if
+    /// its name is left out, as in `.some.new(1)`.
+    implicit: Option<Type>,
 }
 
 /// What's called on a generic type whose name leaves out its arguments, so
@@ -549,15 +605,24 @@ struct TraitInfo<'a> {
     /// A type standing for `Self`, then one for each of `aliases`, since
     /// they're a different type in each `impl`.
     stand_ins: Vec<Type>,
-    /// For each of `functions`, its parameter types and return type, which
-    /// are `None` if they're unknown, and use `stand_ins`. Worked out once
-    /// types are defined.
-    signatures: Vec<(Vec<Option<Type>>, Option<Type>)>,
+    /// The signature of each of `functions`, whose types use `stand_ins`.
+    /// Worked out once types are defined.
+    signatures: Vec<TraitSignature>,
     /// The constraints of its `where`, which each implementation's aliases
     /// must meet.
     decls: &'a [ast::Constraint],
     /// `decls`, worked out with `signatures`.
     constraints: Vec<TraitConstraint<'a>>,
+}
+
+/// The types in the signature of a trait's function, which are `None` if
+/// they're unknown.
+#[derive(Clone)]
+struct TraitSignature {
+    /// What stands for each of its own generic parameters.
+    generics: Vec<Type>,
+    params: Vec<Option<Type>>,
+    returns: Option<Type>,
 }
 
 /// A constraint in a trait's `where`, that the type each implementation
@@ -950,6 +1015,9 @@ struct Context<'a> {
     /// it's in, if it has any, including inside functions nested in its
     /// methods. The parameters they constrain implement their traits.
     constraints: Option<usize>,
+    /// The stand-ins of the generic parameters of the functions it's in, from
+    /// the outermost, which are declared in `scopes`.
+    generics: Vec<Type>,
     /// While a generic type is defined, its index in `Checker::templates`,
     /// and the stand-ins for its parameters.
     type_params: Option<(usize, Vec<Type>)>,
@@ -1056,6 +1124,10 @@ struct Checker<'a> {
     /// The `id` of the `TypeKind::Value` for each integer given to a generic
     /// type.
     value_ids: HashMap<u64, usize>,
+    /// The `id`s of the types that stand for what isn't known yet in what's
+    /// expected of an expression, as `Checker::hole` says: one for a type, and
+    /// one for an integer.
+    holes: Option<[usize; 2]>,
     errors: Vec<FileError>,
 }
 
@@ -1242,12 +1314,7 @@ impl<'a> Checker<'a> {
             for stmt in self.files[file].program {
                 match &stmt.kind {
                     StmtKind::Fn(function) => {
-                        let index = self.declare_fn(
-                            &function.name,
-                            function.span,
-                            &function.params,
-                            &function.ret,
-                        );
+                        let index = self.declare_fn(function);
                         // Only a `primitive fn` has no body here.
                         let Some(body) = &function.body else {
                             let (name, span) = (&function.name, function.span);

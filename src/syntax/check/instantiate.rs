@@ -46,9 +46,13 @@ pub(super) struct Instantiating {
     /// The function that drops a value of each type, by its `id`, once it's
     /// been needed.
     drops: HashMap<usize, usize>,
-    /// The functions that drop values of types without an `impl` of `Drop`,
-    /// which aren't made from checked code, with their indexes.
-    made_drops: Vec<(usize, ir::Function)>,
+    /// The functions that aren't made from checked code, with their indexes:
+    /// those that drop values of types without an `impl` of `Drop`, and
+    /// `untagged`.
+    made_extra: Vec<(usize, ir::Function)>,
+    /// The function that calls each function that returns a tag, by its index,
+    /// and leaves the tag out, once it's been needed.
+    untagged: HashMap<usize, usize>,
     /// Whether dropping a value of each type does anything, by its `id`,
     /// once it's been worked out.
     needs_drop: HashMap<usize, bool>,
@@ -162,14 +166,17 @@ impl<'a> Checker<'a> {
             return None;
         };
         let signature = &self.functions[index];
-        if !signature.params.is_empty() || signature.returns != Some(self.std_type("Int")) {
+        if !signature.generics.params.is_empty()
+            || !signature.params.is_empty()
+            || signature.returns != Some(self.std_type("Int"))
+        {
             return None;
         }
         Some(index)
     }
-    /// Makes the functions the program uses, which are those that aren't for
-    /// a generic type, then the ones they use, each once for every set of
-    /// arguments its generic type is used with. Returns them, along with what
+    /// Makes the functions the program uses, which are those that can't use
+    /// any generic parameters, then the ones they use, each once for every set
+    /// of arguments they're used with. Returns them, along with what
     /// top-level values and the call to `main` compile to, which use them.
     /// Returns `None` if that makes a generic type nested too deeply, which
     /// has been reported.
@@ -177,7 +184,7 @@ impl<'a> Checker<'a> {
         let mut state = Instantiating::default();
         let root = (0, Span::default());
         for index in 0..self.functions.len() {
-            if self.functions[index].template.is_none() {
+            if self.generics_of(index).is_empty() {
                 state.index(
                     FnRef {
                         index,
@@ -210,22 +217,29 @@ impl<'a> Checker<'a> {
             let mut lowered = self.lowered_functions[function.index]
                 .clone()
                 .expect(NO_ERRORS);
-            let mut params = match self.functions[function.index].template {
-                Some(template) => {
-                    // Named after the type made from the generic type, rather
-                    // than the generic type itself.
-                    let generic = &self.templates[template].generic;
-                    let generic = &generic.as_ref().expect(NO_ERRORS).name;
-                    let instance = self.instance_name(template, &function.args);
-                    lowered.name = lowered.name.replacen(
-                        &format!("::{generic}."),
-                        &format!("::{instance}."),
-                        1,
-                    );
-                    self.params(template, &function.args)
-                }
-                None => HashMap::new(),
-            };
+            let mut own_args = &function.args[..];
+            if let Some(template) = self.functions[function.index].template {
+                // Named after the type made from the generic type, rather than
+                // the generic type itself.
+                let Template {
+                    ref generic,
+                    ref stand_ins,
+                    ..
+                } = self.templates[template];
+                let generic = &generic.as_ref().expect(NO_ERRORS).name;
+                let (args, own) = function.args.split_at(stand_ins.len());
+                let instance = self.instance_name(template, args);
+                lowered.name =
+                    lowered
+                        .name
+                        .replacen(&format!("::{generic}."), &format!("::{instance}."), 1);
+                own_args = own;
+            }
+            if !own_args.is_empty() {
+                let shown: Vec<_> = own_args.iter().map(|arg| arg.name.as_str()).collect();
+                lowered.name += &format!("<{}>", shown.join(", "));
+            }
+            let mut params = self.fn_params(&function);
             state.site = site;
             // The aliases its constraints, and its generic type's, don't give
             // are its arguments'.
@@ -276,7 +290,7 @@ impl<'a> Checker<'a> {
             }
             functions[index] = Some(lowered);
         }
-        for (index, function) in std::mem::take(&mut state.made_drops) {
+        for (index, function) in std::mem::take(&mut state.made_extra) {
             if functions.len() <= index {
                 functions.resize_with(index + 1, || None);
             }
@@ -393,7 +407,12 @@ impl<'a> Checker<'a> {
                 }
             }
             ir::Expr::FunctionAddress(function) => {
-                *function = self.instantiate_callee(*function, params, state)?;
+                let callee = *function;
+                *function = self.instantiate_callee(callee, params, state)?;
+                let (called, ..) = &self.callees[callee];
+                if self.lends_of(called.index).is_tagged() {
+                    *function = self.untagged(callee, *function, params, state)?;
+                }
             }
             ir::Expr::Construct { group, fields } => {
                 *group = self.concrete(*group, params, state)?;
@@ -566,8 +585,57 @@ impl<'a> Checker<'a> {
             returns: self.std_type("Unit").id,
             body: ir::Body::Stmts(body),
         };
-        state.made_drops.push((index, function));
+        state.made_extra.push((index, function));
         index
+    }
+    /// The index of a function that calls the one at `function`, made from the
+    /// one at `callee` in `callees`, which returns a tag along with its value,
+    /// as `Checker::tagged_type` says, and only returns the value. An `Fn` can
+    /// only be of a function whose parameters are `Copy`, where the tag makes no
+    /// difference, and whoever calls it doesn't know about the tag.
+    fn untagged(
+        &mut self,
+        callee: usize,
+        function: usize,
+        params: &HashMap<usize, Type>,
+        state: &mut Instantiating,
+    ) -> Option<usize> {
+        if let Some(&index) = state.untagged.get(&function) {
+            return Some(index);
+        }
+        let (called, _, span) = self.callees[callee].clone();
+        let Signature {
+            params: declared,
+            returns,
+            ..
+        } = self.signature_of(&called, span);
+        let locals = declared
+            .iter()
+            .map(|param| self.concrete(param.ty.as_ref().expect(NO_ERRORS).id, params, state))
+            .collect::<Option<Vec<_>>>()?;
+        let returns = self.concrete(returns.expect(NO_ERRORS).id, params, state)?;
+        let tagged = self.tagged_type(Type {
+            id: returns,
+            name: self.types[returns].name.clone(),
+            parts: None,
+        });
+        let args = (0..locals.len()).map(ir::Expr::Local).collect();
+        let value = ir::Expr::Field {
+            receiver: Box::new(ir::Expr::Call { function, args }),
+            group: tagged.id,
+            index: 0,
+        };
+        let index = state.add();
+        state.untagged.insert(function, index);
+        let wrapper = ir::Function {
+            name: format!("{}.untagged", self.functions[called.index].name),
+            params: locals.len(),
+            locals,
+            returns,
+            body: ir::Body::Stmts(vec![ir::Stmt::Return(value)]),
+        };
+        state.made_extra.push((index, wrapper));
+        Some(index)
     }
     /// The index among the functions that `state` makes of the function at
     /// `callee` in `callees`, with what `params` says stand-ins stand for in
@@ -585,7 +653,10 @@ impl<'a> Checker<'a> {
             .args
             .iter()
             .map(|arg| self.substitute(arg, params, span))
-            .collect::<Option<_>>()?;
+            .collect::<Option<Vec<_>>>()?;
+        for arg in &args {
+            self.check_nesting(self.nesting(arg), &arg.name, span)?;
+        }
         let function = self.constrained_callee(
             FnRef {
                 index: function.index,

@@ -127,6 +127,26 @@ pub(super) fn has_own_type(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` can't be checked without knowing what it's used as, since it
+/// starts with a member written without a type, or is `[]`, or is made of
+/// something that can't.
+pub(super) fn needs_type(expr: &Expr) -> bool {
+    lacks_type(expr, is_implicit)
+}
+
+/// Whether `expr` takes some of its type from what it's used as, where
+/// `lacks` says whether something that isn't made of other values does. An
+/// array only does if all of its elements do, since any other says what type
+/// they have.
+fn lacks_type(expr: &Expr, lacks: fn(&Expr) -> bool) -> bool {
+    match &expr.kind {
+        ExprKind::Paren(value) => lacks_type(value, lacks),
+        ExprKind::Tuple(values) => values.iter().any(|value| lacks_type(&value.value, lacks)),
+        ExprKind::Array(values) => values.iter().all(|value| lacks_type(value, lacks)),
+        _ => lacks(expr),
+    }
+}
+
 impl<'a> Checker<'a> {
     /// Checks `expr`, where no particular type is expected.
     pub(super) fn expr(&mut self, expr: &Expr) -> Typed {
@@ -136,9 +156,13 @@ impl<'a> Checker<'a> {
     /// because of an error that has already been reported, along with what it
     /// compiles to. `expected` is the type it's used as, if that's known,
     /// which integer literals take as their type. It doesn't have to match:
-    /// whatever uses `expr` checks that.
+    /// whatever uses `expr` checks that. It can have holes for what isn't known
+    /// about it yet, as `Checker::hole` says.
     pub(super) fn expr_as(&mut self, expr: &Expr, expected: Option<&Type>) -> Typed {
+        // Only a hole says nothing about it.
+        let expected = expected.filter(|ty| !self.is_hole(ty));
         let typed = self.expr_kind_as(expr, expected);
+        debug_assert!(typed.ty.as_ref().is_none_or(|ty| !self.has_hole(ty)));
         if typed.ty == Some(self.std_type("Never")) {
             self.evaluated_never = true;
         }
@@ -174,7 +198,12 @@ impl<'a> Checker<'a> {
                 },
                 Ok(Binding::Function(index)) => {
                     let function = self.own_fn(index);
-                    self.function_value(function, span)
+                    self.function_value(function, &name.to_string(), expected, span)
+                }
+                // A generic parameter that stands for an integer is read like
+                // any other value.
+                Ok(Binding::Type(value)) if self.is_value(&value) => {
+                    self.generic_value_of(self.unit(), &self.std_type("Unit"), &value)
                 }
                 Ok(Binding::Type(_) | Binding::Alias(_) | Binding::Generic(_)) => {
                     self.error(span, CheckError::TypeAsValue(name.to_string()));
@@ -195,7 +224,7 @@ impl<'a> Checker<'a> {
                 self.calling(|checker| checker.binary(lhs, *op, rhs, expected))
             }
             ExprKind::Call { callee, args } => {
-                self.calling(|checker| checker.call(callee, args, span))
+                self.calling(|checker| checker.call(callee, args, span, expected))
             }
             ExprKind::Construct(fields) => self.construct(span, fields),
             ExprKind::Paren(value) => {
@@ -355,7 +384,7 @@ impl<'a> Checker<'a> {
         match function {
             Some(function) => {
                 let name = format!("{ty}.{method}");
-                self.call_method((value, ty, expr), function, name, &[], span)
+                self.call_method((value, ty, expr), function, name, &[], span, None)
             }
             None => Typed::UNKNOWN,
         }
@@ -547,11 +576,13 @@ impl<'a> Checker<'a> {
         }
 
         // An element whose type is unknown has already been reported.
+        let is_known = expected.is_some_and(|ty| !self.has_hole(ty));
         let is_expected = expected_elements.is_some_and(|elements| {
-            elements
-                .iter()
-                .zip(&found)
-                .all(|(element, found)| found.as_ref().is_none_or(|found| *found == element.ty))
+            is_known
+                && elements
+                    .iter()
+                    .zip(&found)
+                    .all(|(element, found)| found.as_ref().is_none_or(|found| *found == element.ty))
         });
         let ty = if is_expected {
             expected.cloned()
@@ -574,13 +605,36 @@ impl<'a> Checker<'a> {
         };
         Typed { ty, expr }
     }
+    /// The type of the elements of an array of `values`, if the first of them
+    /// takes its type from what it's used as, and what's `expected` of them
+    /// doesn't say all of it, but one after it does. So in `[1, byte]`, `1` has
+    /// the type of `byte`. Those are only tried, since they're evaluated after
+    /// it.
+    fn element_ahead(&mut self, values: &[Expr], expected: Option<&Type>) -> Option<Type> {
+        let (first, rest) = values.split_first()?;
+        let lacks = |value: &Expr| lacks_type(value, |value| !has_own_type(value));
+        if !lacks(first) || expected.is_some_and(|ty| !self.has_hole(ty)) {
+            return None;
+        }
+        // One without a type of its own can still have one with what's
+        // expected, but only says more than the first if that can't.
+        let (without, with): (Vec<_>, Vec<_>) = rest.iter().partition(|value| lacks(value));
+        let without = without.into_iter().filter(|_| needs_type(first));
+        with.into_iter()
+            .chain(without)
+            .find_map(|value| self.trial(|checker| checker.expr_as(value, expected).ty).0)
+    }
     /// Checks an array of `values`, written at `span`, which is an `Array` from
     /// the standard library. Its elements take their type from those of
     /// `expected`, if that's an array too, and otherwise from the first of
-    /// them, and must all have the same type. Like a tuple, it consumes them,
+    /// them that has a type of its own, as `element_ahead` says, and must all
+    /// have the same type. Like a tuple, it consumes them,
     /// or only borrows them, as `hold` says.
     fn array(&mut self, values: &[Expr], expected: Option<&Type>, span: Span) -> Typed {
         let expected_element = expected.and_then(|ty| self.array_element(ty, span));
+        let expected_element = self
+            .element_ahead(values, expected_element.as_ref())
+            .or(expected_element);
         let mut element: Option<Type> = None;
         let mut has_error = false;
         let mut held = vec![];
@@ -613,7 +667,7 @@ impl<'a> Checker<'a> {
         self.view(span, held, steps, &found, &mut lowered);
 
         if values.is_empty() {
-            element = expected_element;
+            element = expected_element.filter(|element| !self.has_hole(element));
             if element.is_none() {
                 self.error(span, CheckError::CannotInferElement);
             }
@@ -653,6 +707,10 @@ impl<'a> Checker<'a> {
         expected: Option<&Type>,
     ) -> Option<Receiver> {
         if let ExprKind::ImplicitType = receiver.kind {
+            // If it has holes, `Checker::inferred_call` has tried to fill them,
+            // so the type is only useful for saying what it doesn't have.
+            let expected = expected
+                .filter(|ty| !self.has_hole(ty) || self.static_member(ty, member).is_none());
             let Some(ty) = expected else {
                 let error = CheckError::CannotInferImplicitType(member.to_string());
                 self.error(receiver.span, error);
@@ -666,7 +724,7 @@ impl<'a> Checker<'a> {
         }
         if let ExprKind::Var(name) = &receiver.kind {
             match self.lookup(name) {
-                Ok(Binding::Type(ty)) => return Some(Receiver::Type(ty)),
+                Ok(Binding::Type(ty)) if !self.is_value(&ty) => return Some(Receiver::Type(ty)),
                 Ok(Binding::Generic(_)) => {
                     let type_name = TypeName::Named(name.clone());
                     let ty = self.type_in_context(&type_name, &[expected])?;
@@ -745,10 +803,7 @@ impl<'a> Checker<'a> {
         let indexes = table.get(name).map(Vec::as_slice).unwrap_or_default();
         indexes
             .iter()
-            .map(|&index| FnRef {
-                index,
-                args: args.clone(),
-            })
+            .map(|&index| self.fn_ref(index, args.clone()))
             .collect()
     }
     /// The error for `ty` not having its method called `name`, or its static
@@ -841,7 +896,10 @@ impl<'a> Checker<'a> {
     ) -> Typed {
         match member {
             StaticMember::Function => match self.function_as_value(ty, name, expected, span) {
-                Some(function) => self.function_value(function, span),
+                Some(function) => {
+                    let shown = format!("{ty}.{name}");
+                    self.function_value(function, &shown, expected, span)
+                }
                 None => Typed::UNKNOWN,
             },
             StaticMember::Option(index) => self.option_value(ty.clone(), index, span),
@@ -849,7 +907,7 @@ impl<'a> Checker<'a> {
     }
     /// The type of `member` of `ty`, called `name`, used as a value, like
     /// `static_member_value`, without compiling it, or `None` if it's unknown
-    /// or it's one of several static functions.
+    /// or it's one of several static functions that aren't generic themselves.
     pub(super) fn static_member_type(
         &mut self,
         ty: &Type,
@@ -857,10 +915,14 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Option<Type> {
         match member {
-            StaticMember::Function => match &self.methods(ty, name, true)[..] {
-                [function] => self.function_type(&function.clone(), span),
-                _ => None,
-            },
+            StaticMember::Function => {
+                let mut functions = self.methods(ty, name, true);
+                functions.retain(|function| !self.is_generic_fn(function));
+                match &functions[..] {
+                    [function] => self.function_type(function, span),
+                    _ => None,
+                }
+            }
             StaticMember::Option(index) => self.option_value(ty.clone(), *index, span).ty,
         }
     }

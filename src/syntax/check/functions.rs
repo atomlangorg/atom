@@ -19,16 +19,12 @@
 use super::{overloads::same_signature, *};
 
 impl<'a> Checker<'a> {
-    /// Declares a function, returning its index into `functions`.
-    pub(super) fn declare_fn(
-        &mut self,
-        name: &'a str,
-        span: Span,
-        params: &'a [TupleElement],
-        ret: &TypeName,
-    ) -> usize {
-        let index = self.signature(params, ret, self.full_name(name), (false, None, None));
-        self.declare(name, span, Binding::Function(index));
+    /// Declares `function`, which isn't in an `impl`, returning its index into
+    /// `functions`.
+    pub(super) fn declare_fn(&mut self, function: &'a Function) -> usize {
+        let full_name = self.full_name(&function.name);
+        let index = self.signature(function, full_name);
+        self.declare(&function.name, function.span, Binding::Function(index));
         index
     }
     /// Declares `function`, a method or static function of `owner`, the type
@@ -42,16 +38,12 @@ impl<'a> Checker<'a> {
     ) -> usize {
         let Function {
             is_static,
-            is_consuming,
             name,
-            params,
-            ret,
             span,
             ..
         } = function;
         let (is_static, span) = (*is_static, *span);
-        let ownership = (*is_consuming, function.borrows(), function.keeps());
-        let index = self.signature(params, ret, full_name, ownership);
+        let index = self.signature(function, full_name);
         let Some(owner) = owner else {
             return index;
         };
@@ -60,16 +52,10 @@ impl<'a> Checker<'a> {
         // constraints, which is more specialised. Otherwise, they must be
         // unique across every file, since a call can't say which file's
         // method it means.
-        let signature = &self.functions[index];
         let clashes = self
             .declared_methods(owner, name, is_static)
             .iter()
-            .map(|declared| &self.functions[declared.index])
-            .any(|declared| {
-                declared.constraints.is_none()
-                    && signature.constraints.is_none()
-                    && same_signature(declared, signature)
-            });
+            .any(|declared| self.clashes(declared.index, index, span));
         let existing = if clashes {
             Some(if is_static {
                 MemberKind::StaticFunction
@@ -104,36 +90,76 @@ impl<'a> Checker<'a> {
         table.entry(name).or_default().push(index);
         index
     }
-    /// Resolves the parameter and return types of the function called
-    /// `full_name`, which is a `consuming fn` if `consuming`, returns
-    /// `borrowing` as `borrows` says, and keeps what it consumes as `keeps`
-    /// says, returning its index into `functions`.
-    pub(super) fn signature(
-        &mut self,
-        params: &'a [TupleElement],
-        ret: &TypeName,
-        full_name: String,
-        (consuming, borrows, keeps): (bool, Option<Borrows>, Option<Keeps>),
-    ) -> usize {
-        let params = params
+    /// Whether the functions at `declared` and `index` in `functions`, which
+    /// share a name, can't be told apart, where the one at `index` is declared
+    /// at `span`. What their generic parameters are called makes no difference.
+    fn clashes(&mut self, declared: usize, index: usize, span: Span) -> bool {
+        let (first, second) = (&self.functions[declared], &self.functions[index]);
+        let is_value = |param: &GenericParam| param.value.is_some();
+        let same_generics = first.generics.params.iter().map(is_value).eq(second
+            .generics
+            .params
             .iter()
-            .map(|param| ParamSignature::declared(param, self.resolve_type(&param.ty)))
-            .collect();
-        let returns = self.resolve_type(ret);
-
+            .map(is_value));
+        if first.constraints.is_some() || second.constraints.is_some() || !same_generics {
+            return false;
+        }
+        let second = second.clone();
+        let args = self.own_fn(index).args;
+        let declared = FnRef {
+            index: declared,
+            args,
+        };
+        same_signature(&self.signature_of(&declared, span), &second)
+    }
+    /// Resolves the parameter and return types of `function`, called
+    /// `full_name`, returning its index into `functions`.
+    pub(super) fn signature(&mut self, function: &'a Function, full_name: String) -> usize {
+        let (generics, (params, returns)) = self.generic_fn(function, |checker| {
+            let params = function.params.iter();
+            let params = params
+                .map(|param| ParamSignature::declared(param, checker.resolve_type(&param.ty)))
+                .collect();
+            (params, checker.resolve_type(&function.ret))
+        });
         let template = self.generic_context();
         self.functions.push(Signature {
             name: full_name,
             params,
             returns,
             template,
+            generics,
             constraints: self.cx.constraints,
-            consuming,
-            borrows,
-            keeps,
+            consuming: function.is_consuming,
+            borrows: function.borrows(),
+            keeps: function.keeps(),
         });
         self.lowered_functions.push(None);
         self.functions.len() - 1
+    }
+    /// Declares the generic parameters of `function` while `resolve` resolves
+    /// its signature, returning them along with what it returns.
+    pub(super) fn generic_fn<T>(
+        &mut self,
+        function: &'a Function,
+        resolve: impl FnOnce(&mut Self) -> T,
+    ) -> (Generics<'a>, T) {
+        let params = &function.generics;
+        let mut seen = HashSet::new();
+        for param in params {
+            if !seen.insert(&param.name) {
+                self.error(param.span, CheckError::Redeclared(param.name.clone()));
+            }
+        }
+        let generics = Generics {
+            params,
+            stand_ins: self.stand_ins(params),
+            outer: self.cx.generics.clone(),
+        };
+        self.cx.scopes.push(generics.scope());
+        let resolved = resolve(self);
+        self.cx.scopes.pop();
+        (generics, resolved)
     }
     /// Checks the body of the function at `index` in `functions`, returning
     /// what it lends its callers, as `infer_lends` says.
@@ -155,6 +181,7 @@ impl<'a> Checker<'a> {
             returns,
             consuming,
             borrows,
+            generics,
             ..
         } = self.functions[index].clone();
 
@@ -196,6 +223,13 @@ impl<'a> Checker<'a> {
             drops_self: self.drop_fns.contains(&index),
         });
         self.enter_scope();
+        let scope = self.cx.scopes.last_mut().expect("entered above");
+        scope.extend(generics.scope());
+        let Generics {
+            stand_ins, outer, ..
+        } = generics;
+        let own_generics = outer.into_iter().chain(stand_ins).collect();
+        let outer_generics = std::mem::replace(&mut self.cx.generics, own_generics);
         let outer_impl_type = match &kind {
             FnKind::Method(ty) | FnKind::Static(ty) => self.cx.impl_type.replace(ty.clone()),
             FnKind::Function => self.cx.impl_type.clone(),
@@ -241,6 +275,7 @@ impl<'a> Checker<'a> {
         let FnContext { locals, lends, .. } =
             std::mem::replace(&mut self.cx.current_fn, outer_fn).expect("set above");
         self.cx.fn_scope_start = outer_scope_start;
+        self.cx.generics = outer_generics;
         self.cx.impl_type = outer_impl_type;
         self.cx.impl_aliases = outer_impl_aliases;
         self.cx.constraints = outer_constraints;
@@ -399,23 +434,58 @@ impl<'a> Checker<'a> {
             body: ir::Body::Primitive(primitive),
         });
     }
+    /// The stand-ins for the generic parameters that the function at `index` in
+    /// `functions` can use: those of the type whose `impl` it's in, then of
+    /// the functions it's nested in, then its own.
+    pub(super) fn generics_of(&self, index: usize) -> Vec<Type> {
+        let Signature {
+            template,
+            ref generics,
+            ..
+        } = self.functions[index];
+        let of_type = template.map(|template| &self.templates[template].stand_ins);
+        of_type
+            .into_iter()
+            .chain([&generics.outer, &generics.stand_ins])
+            .flatten()
+            .cloned()
+            .collect()
+    }
     /// The function at `index` in `functions`, referred to where it's
-    /// declared, so its generic type's parameters stand for themselves.
+    /// declared, so the generic parameters it can use stand for themselves.
     pub(super) fn own_fn(&self, index: usize) -> FnRef {
-        let args = match self.functions[index].template {
-            Some(template) => self.templates[template].stand_ins.clone(),
-            None => vec![],
-        };
+        let args = self.generics_of(index);
         FnRef { index, args }
     }
-    /// The signature of `function`, with what its generic type's parameters
+    /// The function at `index` in `functions`, from an `impl` of a type whose
+    /// generic type's parameters stand for `args`. Its own stand for
+    /// themselves.
+    pub(super) fn fn_ref(&self, index: usize, mut args: Vec<Type>) -> FnRef {
+        args.extend(self.functions[index].generics.stand_ins.iter().cloned());
+        FnRef { index, args }
+    }
+    /// Whether `function` has generic parameters of its own, which have to be
+    /// worked out when it's used.
+    pub(super) fn is_generic_fn(&self, function: &FnRef) -> bool {
+        !self.functions[function.index].generics.params.is_empty()
+    }
+    /// What each generic parameter that `function` can use stands for, by the
+    /// `id` of its stand-in.
+    pub(super) fn fn_params(&self, function: &FnRef) -> HashMap<usize, Type> {
+        self.generics_of(function.index)
+            .into_iter()
+            .map(|stand_in| stand_in.id)
+            .zip(function.args.iter().cloned())
+            .collect()
+    }
+    /// The signature of `function`, with what the generic parameters it can use
     /// stand for in place of them, for the code at `span`.
     pub(super) fn signature_of(&mut self, function: &FnRef, span: Span) -> Signature<'a> {
         let signature = self.functions[function.index].clone();
-        let Some(template) = signature.template else {
+        let params = self.fn_params(function);
+        if params.is_empty() {
             return signature;
-        };
-        let params = self.params(template, &function.args);
+        }
         let mut substitute =
             |ty: Option<Type>| ty.and_then(|ty| self.substitute(&ty, &params, span));
         Signature {
@@ -473,10 +543,25 @@ impl<'a> Checker<'a> {
         let template = self.std_template("Fn");
         self.instance(template, vec![input, returns?], span)
     }
-    /// `function` as a value, which is an `Fn` whose `RawPointer` holds its
-    /// address. Calling it unpacks its `Input` into its parameters. It's used
-    /// by the code at `span`.
-    pub(super) fn function_value(&mut self, function: FnRef, span: Span) -> Typed {
+    /// `function`, shown as `shown`, as a value, which is an `Fn` whose
+    /// `RawPointer` holds its address. Calling it unpacks its `Input` into its
+    /// parameters. It's used by the code at `span`, as `expected` if that's
+    /// known, which its own generic parameters are worked out from.
+    pub(super) fn function_value(
+        &mut self,
+        function: FnRef,
+        shown: &str,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Typed {
+        let function = match self.generic_value_args(&function, expected, span) {
+            Ok(function) => function,
+            Err(params) => {
+                let function = shown.to_string();
+                self.error(span, CheckError::CannotInferGenericFn { function, params });
+                return Typed::UNKNOWN;
+            }
+        };
         let Some(ty) = self.function_type(&function, span) else {
             return Typed::UNKNOWN;
         };
@@ -499,5 +584,198 @@ impl<'a> Checker<'a> {
             },
             ty: Some(ty),
         }
+    }
+    /// What's known of what the generic parameters that `function` can use
+    /// stand for before it's called: all but its own.
+    fn known_args(&self, function: &FnRef) -> Inferring {
+        let stand_ins = self.generics_of(function.index);
+        let own = self.functions[function.index].generics.stand_ins.len();
+        let known = stand_ins.len() - own;
+        let args = function.args.iter().take(known).cloned().map(Some);
+        Inferring {
+            args: args.chain(iter::repeat_n(None, own)).collect(),
+            stand_ins,
+        }
+    }
+    /// `function`, with its own generic parameters standing for what they do
+    /// in `inferring`, or the names of the ones that aren't known.
+    fn inferred_fn(&self, function: &FnRef, inferring: Inferring) -> Result<FnRef, Vec<String>> {
+        let Inferring { stand_ins, args } = inferring;
+        let unknown: Vec<_> = stand_ins
+            .into_iter()
+            .zip(&args)
+            .filter(|(_, arg)| arg.is_none())
+            .map(|(stand_in, _)| stand_in.name)
+            .collect();
+        match args.into_iter().collect() {
+            Some(args) => Ok(FnRef { args, ..*function }),
+            None => Err(unknown),
+        }
+    }
+    /// `function`, with its own generic parameters, if it has any, standing for
+    /// what makes it `expected` when it's used as a value, or the names of
+    /// those that aren't known, for the code at `span`.
+    pub(super) fn generic_value_args(
+        &mut self,
+        function: &FnRef,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<FnRef, Vec<String>> {
+        let mut inferring = self.known_args(function);
+        if self.is_generic_fn(function)
+            && let Some(expected) = expected
+        {
+            let own = self.own_fn(function.index);
+            if let Some(declared) = self.function_type(&own, span) {
+                self.infer_from(&declared, expected, &mut inferring);
+            }
+        }
+        self.inferred_fn(function, inferring)
+    }
+    /// `function`, with its own generic parameters, if it has any, standing for
+    /// what they do in a call that's used as `expected`, with arguments of
+    /// types `found`, or the names of those that aren't known.
+    pub(super) fn generic_call_args(
+        &self,
+        function: &FnRef,
+        found: &[Option<Type>],
+        expected: Option<&Type>,
+    ) -> Result<FnRef, Vec<String>> {
+        let mut inferring = self.known_args(function);
+        let signature = &self.functions[function.index];
+        if let (Some(returns), Some(expected)) = (&signature.returns, expected) {
+            self.infer_from(returns, expected, &mut inferring);
+        }
+        for (param, found) in signature.params.iter().zip(found) {
+            if let (Some(param), Some(found)) = (&param.ty, found) {
+                self.infer_from(param, found, &mut inferring);
+            }
+        }
+        self.inferred_fn(function, inferring)
+    }
+    /// Checks `args`, the arguments of a call at `span` to `function`, called
+    /// `name`, which has generic parameters of its own. They're worked out from
+    /// what the call returns being used as `expected`, then from the type of
+    /// each argument in order, which takes its type from its parameter as far
+    /// as it's known by then, though one without a type of its own waits for the
+    /// others, as `infer_ahead` says. Returns `function` with what they stand for, or
+    /// `None` if that isn't known, which has been reported, along with what
+    /// `Checker::args` does.
+    pub(super) fn generic_args(
+        &mut self,
+        function: &FnRef,
+        name: &str,
+        args: &[Arg],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> (Option<FnRef>, CheckedArgs) {
+        let Signature {
+            params, returns, ..
+        } = self.functions[function.index].clone();
+        let mut inferring = self.known_args(function);
+        if let (Some(returns), Some(expected)) = (&returns, expected) {
+            self.infer_from(returns, expected, &mut inferring);
+        }
+        let mut typed = vec![];
+        for (index, arg) in args.iter().enumerate() {
+            let param = params.get(index);
+            let param_ty = param.and_then(|param| param.ty.as_ref());
+            self.infer_ahead(args, &params, index, &mut inferring, span);
+            let expected = param_ty.and_then(|ty| self.expected_arg(ty, &inferring, span));
+            let checked = self.arg(arg, param, expected.as_ref(), name);
+            if let (Some(param), Some(found)) = (param_ty, &checked.ty) {
+                self.infer_from(param, found, &mut inferring);
+            }
+            typed.push(checked);
+        }
+        let checked = split(typed);
+        if args.len() != params.len() {
+            let error = CheckError::WrongArgumentCount {
+                function: name.to_string(),
+                expected: params.len(),
+                found: args.len(),
+            };
+            self.error(span, error);
+            return (None, checked);
+        }
+        match self.inferred_fn(function, inferring) {
+            Ok(function) => (Some(function), checked),
+            Err(params) => {
+                // An unknown argument has been reported, and may be why.
+                if checked.0.iter().all(Option::is_some) {
+                    let function = name.to_string();
+                    self.error(span, CheckError::CannotInferGenericFn { function, params });
+                }
+                (None, checked)
+            }
+        }
+    }
+    /// The type that an argument for a parameter of type `param` is expected to
+    /// have, for the code at `span`, with a hole for each generic parameter that
+    /// `inferring` doesn't know yet.
+    pub(super) fn expected_arg(
+        &mut self,
+        param: &Type,
+        inferring: &Inferring,
+        span: Span,
+    ) -> Option<Type> {
+        let mut params = HashMap::new();
+        for (stand_in, arg) in inferring.stand_ins.iter().zip(&inferring.args) {
+            let arg = match arg {
+                Some(arg) => arg.clone(),
+                None => self.hole(self.is_value(stand_in)),
+            };
+            params.insert(stand_in.id, arg);
+        }
+        self.substitute(param, &params, span)
+    }
+    /// Adds what the arguments after the one at `index` in `args` show to
+    /// `inferring`, if that one takes its type from its parameter in `params`,
+    /// as `needs_type` says, and the parameter's type isn't known yet. So in
+    /// `map(.none.new(), by: double)`, `double` says what's missing. They're only
+    /// tried, since they're evaluated after it, for the code at `span`.
+    pub(super) fn infer_ahead(
+        &mut self,
+        args: &[Arg],
+        params: &[ParamSignature],
+        index: usize,
+        inferring: &mut Inferring,
+        span: Span,
+    ) {
+        let param_ty = |index: usize| params.get(index).and_then(|param| param.ty.as_ref());
+        let Some(ty) = param_ty(index).filter(|_| needs_type(&args[index].value)) else {
+            return;
+        };
+        // Those with types of their own say more about it than those without.
+        let (without, with): (Vec<_>, Vec<_>) =
+            (index + 1..args.len()).partition(|&later| needs_type(&args[later].value));
+        for later in with.into_iter().chain(without) {
+            if !self
+                .expected_arg(ty, inferring, span)
+                .is_some_and(|ty| self.has_hole(&ty))
+            {
+                return;
+            }
+            let Some(later_ty) = param_ty(later) else {
+                continue;
+            };
+            let expected = self.expected_arg(later_ty, inferring, span);
+            let value = &args[later].value;
+            let (found, _) = self.trial(|checker| checker.expr_as(value, expected.as_ref()).ty);
+            if let Some(found) = found {
+                self.infer_from(later_ty, &found, inferring);
+            }
+        }
+    }
+}
+
+impl<'a> Generics<'a> {
+    /// The scope that declares them.
+    fn scope(&self) -> HashMap<&'a str, Binding> {
+        self.params
+            .iter()
+            .zip(&self.stand_ins)
+            .map(|(param, stand_in)| (param.name.as_str(), Binding::Type(stand_in.clone())))
+            .collect()
     }
 }

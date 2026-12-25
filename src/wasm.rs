@@ -2315,6 +2315,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn generic_functions_are_made_for_their_arguments() {
+        let src = "
+            fn pick<T>(_ a: T, _ b: T, first: Bool) -> T {
+                if first {
+                    return a
+                }
+                return b
+            }
+
+            fn length<T, let count: IntU>(of values: consuming Array<T, count>) -> IntU {
+                return count + List.new(values).count
+            }
+
+            fn main() -> Int {
+                let a = List.new([1, 2])
+                let b = List.new([(byte: 3, wide: 4), (byte: 5, wide: 6)])
+                let empty: List<Int> = List.new([])
+                let function: Fn<(_: Int, _: Int, first: Bool), Int> = pick
+                let picked = pick(a, empty.append(9), first: false).first()!!
+                let lengths = Int.new(length(of: [true, false, true]))!!
+                let total = picked * 10 + b.last()!!.wide + lengths * 100
+                return total + function(1, 2, first: false) * 1000
+            }
+            ";
+        assert_eq!(run(src), Ok(2696));
+    }
+
+    #[test]
     fn freed_memory_is_used_again() {
         // There isn't enough memory for all of these at once.
         let src = "

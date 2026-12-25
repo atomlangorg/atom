@@ -9118,10 +9118,21 @@ fn inferred_arguments_take_types_from_those_already_known() {
             }
         }
 
+        group Pair<A, B> {}
+
+        impl Pair {
+            static fn with(first: Self.A, second: Optional<Self.A>, other: Self.B) -> Self {
+                return Self {}
+            }
+        }
+
         fn f() {
             let small: IntU8 = 1
             let a: Box<IntU8> = Box.with(value: small, fallback: Optional.none.new(()))
             let b: Box<IntU8> = Box.with(value: small, fallback: Optional.some.new(1))
+            // Only some of the type's arguments need to be known.
+            let c = Pair.with(first: small, second: Optional.none.new(()), other: true)
+            let d: Pair<IntU8, Bool> = c
         }
         ";
     assert_eq!(check_top(src), Ok(()));
@@ -9141,10 +9152,6 @@ fn rejects_calls_whose_generic_arguments_cannot_be_inferred() {
                 }}
 
                 static fn same(first: Self.A, second: Self.A, other: Self.B) -> Self {{
-                    return Self {{}}
-                }}
-
-                static fn optional(first: Self.A, second: Optional<Self.A>, other: Self.B) -> Self {{
                     return Self {{}}
                 }}
             }}
@@ -9174,9 +9181,6 @@ fn rejects_calls_whose_generic_arguments_cannot_be_inferred() {
                 let m = Box.of(true) == 1
                 let n = ChoiceTag.new(1)
                 let o = Box.missing(1)
-                // Arguments only take types from a generic type once all
-                // of its arguments are known, which needs `other` here.
-                let p = Pair.optional(first: 1, second: Optional.none.new(()), other: true)
             }}
             "
         )),
@@ -9196,7 +9200,6 @@ fn rejects_calls_whose_generic_arguments_cannot_be_inferred() {
             "`ChoiceTag<Int>` can only be used where `Base == some Choice`, but its `Base` is \
              `Int`",
             "the arguments of `Box` can't be inferred here, so they must be given, as in `Box<...>`",
-            "the arguments of `Optional` can't be inferred here, so they must be given, as in `Optional<...>`",
         ]
     );
 }
@@ -9614,7 +9617,7 @@ fn generic_types_cannot_contain_themselves() {
     assert!(
         messages[1].contains("Grow<(_: (_: ")
             && messages[1].ends_with(
-                "nests generic types too deeply, which usually means a generic type uses itself with different arguments"
+                "nests generic types too deeply, which usually means something generic uses itself with different arguments"
             ),
         "{messages:?}"
     );
@@ -12409,6 +12412,67 @@ fn array_elements_must_match_their_type() {
 }
 
 #[test]
+fn array_elements_can_take_their_type_from_later_ones() {
+    let functions = "
+        fn last<T, let count: IntU>(of values: Array<Option<T>, count>) -> Option<T> {
+            return .none.new()
+        }
+
+        fn take<T>(_ value: consuming T) {}
+        ";
+    let check = |body: &str| messages_top(&format!("{functions}\nfn f() {{\n{body}\n}}"));
+    let src = "
+        let byte: IntU8 = 1
+        let some = Option.some.new(true)
+        let bytes: Array<IntU8, 3> = [1, 255, byte]
+        let taken = [2, 3 + 4, byte]
+        let same: Array<IntU8, 3> = taken
+        let options = [.none.new(), .some.new(false), some]
+        let sameOptions: Array<Option<Bool>, 3> = options
+        let nested = [[1, 2], [byte, 3]]
+        let sameNested: Array<Array<IntU8, 2>, 2> = nested
+        let pairs = [(1, .none.new()), (2, some)]
+        // What's expected of them can say part of it.
+        let given: Option<Int> = last(of: [.none.new(), .some.new(1)])
+        let list: List<Option<List<Int>>> = List.new([.none.new(), .some.new(List.new([1]))])
+        let inferred = List.new([.none.new(), some])
+        let sameList: List<Option<Bool>> = inferred
+        ";
+    assert_eq!(check(src), [""; 0]);
+    // They're still evaluated in order.
+    let src = "
+        let list = List.new([1])
+        let lists = [.none.new(), Option.some.new(list)]
+        let count = list.count
+        let other = List.new([1])
+        take(other)
+        let more = [.none.new(), Option.some.new(other)]
+        let mixed = [1, true]
+        let unknown = [.none.new(), .some.new(1)]
+        let missing = [1, missingName]
+        ";
+    let cannot_infer = |member: &str| {
+        format!(
+            "the type of `.{member}` can't be inferred here, so it must be given, as in \
+             `Type.{member}`"
+        )
+    };
+    assert_eq!(
+        check(src),
+        [
+            "cannot use `list` because it was consumed by `Option.some.new`".to_string(),
+            "cannot use `other` because it was consumed by `take`".to_string(),
+            "every element of an array must have the same type, but this is `Bool` and the first \
+             is `Int`"
+                .to_string(),
+            cannot_infer("none"),
+            cannot_infer("some"),
+            "`missingName` is not declared".to_string(),
+        ]
+    );
+}
+
+#[test]
 fn arrays_can_only_be_written_with_square_brackets() {
     let src = "
         impl Array {
@@ -12654,6 +12718,609 @@ fn integer_generic_parameters_are_not_types() {
             "`Array` needs an integer for `count`, not `Int`",
             "`Array` needs a type for `Element`, not `3`",
             "`List` needs a type for `Element`, not `3`",
+        ]
+    );
+}
+
+#[test]
+fn lists_can_be_made_from_arrays() {
+    let src = "
+        let numbers: List<Int> = List.new([1, 2, 3])
+        let bytes: List<IntU8> = List.new([1, 255])
+        let more = List<IntU8>.new([1, 255])
+        let same: List<IntU8> = more
+        let nested: List<List<IntU8>> = List.new([List.new([1]), List.new([2, 3])])
+        let options = List<Option<Int>>.new([.none.new(), .some.new(1)])
+        let grid: List<Array<IntU8, 2>> = List.new([[1, 2], [3, 4]])
+        let empty: List<Bool> = List.new([])
+        // Without an array, there are none.
+        let none: List<Int> = List.new()
+        let make = List<Int>.new
+        let made: List<Int> = make()
+        let from: Fn<(_: Array<Int, 2>), List<Int>> = List<Int>.new
+        ";
+    assert_eq!(check_body(src), Ok(()));
+    let src = "
+        let list = List<Int>.new()
+        let lists = List.new([list])
+        let count = list.count
+        let array = [List<Int>.new()]
+        let moved = List.new(array)
+        let more = array.count
+        let wrong: List<Int> = List.new([true])
+        let big = List<IntU8>.new([256])
+        let unknown = List.new([])
+        let single = List.new(3)
+        ";
+    assert_eq!(
+        messages(src),
+        [
+            "cannot use `list` because it was consumed by building an array",
+            "cannot use `array` because it was consumed by `List.new`",
+            "argument `array` of `List<Int>.new` expects `Array<Int, 1>`, found `Array<Bool, 1>`",
+            "`256` doesn't fit in `IntU8`, which holds `0` to `255`",
+            "the type of the elements of `[]` can't be inferred here, so it must be given, as in \
+             `let name: Array<Int, 0> = []`",
+            "the arguments of `List` can't be inferred here, so they must be given, as in \
+             `List<...>`",
+        ]
+    );
+}
+
+#[test]
+fn generic_parameters_of_functions_are_inferred_from_calls() {
+    let src = "
+        fn id<T>(_ value: consuming T) -> T {
+            return value
+        }
+
+        fn swap<A, B>(_ pair: consuming (_: A, _: B)) -> (_: B, _: A) {
+            (let a, let b) = pair
+            return (b, a)
+        }
+
+        fn none<T>() -> Option<T> {
+            return .none.new()
+        }
+
+        fn length<T, let count: IntU>(of array: Array<T, count>) -> IntU {
+            return count
+        }
+
+        fn apply<T, U>(_ function: Fn<(_: T), U>, to value: T) -> U {
+            return function(value)
+        }
+
+        fn isBig(_ value: IntU8) -> Bool {
+            return value > 100
+        }
+
+        fn f() {
+            let int: Int = id(1)
+            let byte: IntU8 = id(id(1))
+            let swapped: (_: Bool, _: Int) = swap((1, true))
+            let missing: Option<Bool> = none()
+            let count: IntU = length(of: [1, 2])
+            let big: Bool = apply(isBig, to: 200)
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    let src = "
+        fn same<T>(_ a: T, _ b: T) {}
+        fn none<T>() -> Option<T> {
+            return .none.new()
+        }
+        fn unused<T, let count: IntU>(_ value: Int) {}
+
+        fn f() {
+            same(1, true)
+            same(1)
+            let missing = none()
+            unused(1)
+            unused(missingName)
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "argument `b` of `same` expects `Int`, found `Bool`",
+            "`same` takes 2 arguments, found 1",
+            "`T` of `none` can't be inferred here, from what it's given or what it's used as",
+            "`T` and `count` of `unused` can't be inferred here, from what it's given or what \
+             it's used as",
+            "`missingName` is not declared",
+        ]
+    );
+}
+
+#[test]
+fn members_without_a_type_can_be_given_for_generic_parameters() {
+    let functions = "
+        fn map<T, U>(_ value: Option<T>, by function: Fn<(_: T), U>) -> Option<U> {
+            return .none.new()
+        }
+
+        fn or<T>(_ value: Option<T>, _ other: Option<T>) -> Option<T> {
+            return .none.new()
+        }
+
+        fn unwrap<T>(_ value: Option<T>, or other: T) -> T {
+            return other
+        }
+
+        fn length<T>(of list: List<T>) -> IntU {
+            return list.count
+        }
+
+        fn value<K, V>(of pair: (key: K, small: IntU8, value: Option<V>)) -> Option<V> {
+            return pair.value
+        }
+
+        fn take<T>(_ value: consuming T) {}
+
+        fn double(_ value: Int) -> Int {
+            return value * 2
+        }
+
+        group Both<A, B> {
+            a: Option<A>
+            b: B
+        }
+
+        impl Both {
+            static fn new(_ a: consuming Option<Self.A>, _ b: consuming Self.B) -> Self {
+                return Self { a: a, b: b }
+            }
+
+            static fn same(_ a: Option<Self.A>, _ b: Self.A, _ c: Self.B) {}
+        }
+        ";
+    let check = |body: &str| messages_top(&format!("{functions}\nfn f() {{\n{body}\n}}"));
+    let src = "
+        let some: Option<Int> = map(.some.new(4), by: double)
+        let length: IntU = length(of: .new([1, 2])) + length(of: .new([1]).append(2))
+        let pair: Option<Bool> = value(of: (key: 1, small: 200, value: .some.new(true)))
+        let both: Both<Int, Bool> = Both.new(.some.new(1), true)
+        // What isn't known from it is known from the arguments after it.
+        let none: Option<Int> = map(.none.new(), by: double)
+        let other: Option<Bool> = or(.none.new(), .some.new(true))
+        let list: List<Int> = unwrap(.none.new(), or: List.new([1]))
+        let byte: IntU8 = 1
+        let bytes: Option<IntU8> = or(.some.new(255), .some.new(byte))
+        Both.same(.none.new(), 1, true)
+        ";
+    assert_eq!(check(src), Vec::<String>::new());
+    // Those are only tried early, so they're still evaluated in order.
+    let src = "
+        let list = List<Int>.new()
+        let kept = unwrap(.none.new(), or: list)
+        let count = list.count
+        take(list)
+        let again = unwrap(.none.new(), or: list)
+        let missing = unwrap(.none.new(), or: missingName)
+        ";
+    assert_eq!(
+        check(src),
+        [
+            "cannot use `list` because it was consumed by `take`",
+            "the type of `.none` can't be inferred here, so it must be given, as in `Type.none`",
+            "`missingName` is not declared",
+        ]
+    );
+    let src = "
+        let none = or(.none.new(), .none.new())
+        let unknown = or(.other.new(1), .none.new())
+        take(.some.new(1))
+        take((1, [.none.new()]))
+        let wrong = map(.some.new(true), by: double)
+        let empty = length(of: .new([]))
+        ";
+    let cannot_infer = |member: &str| {
+        format!(
+            "the type of `.{member}` can't be inferred here, so it must be given, as in \
+             `Type.{member}`"
+        )
+    };
+    assert_eq!(
+        check(src),
+        [
+            cannot_infer("none"),
+            cannot_infer("none"),
+            "`Option<_>` has no option or static function `other`".to_string(),
+            cannot_infer("none"),
+            cannot_infer("some"),
+            cannot_infer("none"),
+            "argument `value` of `ChoiceOption<Option<Int>, Int>.new` expects `Int`, found `Bool`"
+                .to_string(),
+            "the type of the elements of `[]` can't be inferred here, so it must be given, as in \
+             `let name: Array<Int, 0> = []`"
+                .to_string(),
+        ]
+    );
+}
+
+#[test]
+fn types_that_double_in_size_are_too_large() {
+    // They get too large to work with long before they're nested too deeply.
+    for src in [
+        "
+        fn grow<T>(_ value: T) {
+            grow((value, value))
+        }
+
+        fn f() {
+            grow(1)
+        }
+        ",
+        "
+        group Box<T> {}
+
+        impl Box {
+            static fn grow() {
+                Box<(_: Self.T, _: Self.T)>.grow()
+            }
+        }
+
+        fn f() {
+            Box<Int>.grow()
+        }
+        ",
+        "
+        choice Tree<T> {
+            leaf
+            next: Option<Tree<(_: T, _: T)>>
+        }
+        ",
+    ] {
+        let messages = messages_top(src);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].contains("...` nests generic types too deeply"),
+            "{messages:?}"
+        );
+    }
+}
+
+#[test]
+fn generic_functions_are_checked_for_any_arguments() {
+    let src = "
+        fn add<T>(_ a: T, _ b: T) -> T {
+            return a + b
+        }
+
+        fn take<T>(_ value: consuming T) {}
+
+        fn twice<T>(_ value: consuming T) {
+            take(value)
+            take(value)
+        }
+
+        fn borrows<T>(_ value: T) {
+            take(value)
+        }
+
+        fn wrong<T>(_ value: T) -> T {
+            return 1
+        }
+
+        fn repeated<T, T>(_ value: T) {}
+
+        fn signed<let count: Int>() {}
+
+        fn sized<let count: IntU>(_ value: count) {}
+
+        fn changes<let count: IntU>(_ value: Array<Int, count>) {
+            let copy: IntU = count
+            let count = 3
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "operator `+` expects a type that implements `Add`, found `T`",
+            "cannot use `value` because it was consumed by `take`",
+            "cannot consume `value` because it's a parameter, which is borrowed unless it's \
+             declared `consuming`",
+            "`wrong` must return `T`, found `Int`",
+            "`T` is already declared",
+            "generic parameters that are integers can only be `IntU`, so `count` can't be `Int`",
+            "`count` is an integer rather than a type, so it can only be given to a generic \
+             type, as in `Array<Int, count>`",
+            "`count` is already declared",
+        ]
+    );
+}
+
+#[test]
+fn generic_functions_lend_what_they_return() {
+    // Whether what it returns is part of what it's given is worked out like
+    // for any other function.
+    let src = "
+        fn pick<T>(_ a: T, _ b: T, first: Bool) -> T {
+            if first {
+                return a
+            }
+            return b
+        }
+
+        fn take<T>(_ value: consuming T) {}
+
+        fn f() {
+            let a = List.new([1])
+            let b = List.new([2])
+            let picked = pick(a, b, first: true)
+            let count = a.count + b.count
+            take(picked)
+            let after = a.count
+            // `Copy` values are copied out.
+            let number = pick(1, 2, first: true)
+            take(number)
+            let same = number
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "cannot use `a.count` because it's part of `picked`, which might have been consumed \
+             by `take`"
+        ]
+    );
+}
+
+#[test]
+fn generic_functions_can_call_themselves_with_other_arguments() {
+    let src = "
+        fn depth<T>(_ value: consuming T, left: Int) -> Int {
+            if left == 0 {
+                return 0
+            }
+            let wrapped: Int = depth(true, left: left - 1)
+            return depth(value, left: left - 1)
+        }
+
+        // Its own parameters stand for each other in the call.
+        fn last<A, B>(a: consuming A, b: consuming B, turns: Int) -> Int {
+            if turns == 0 {
+                return 0
+            }
+            return last(a: b, b: a, turns: turns - 1)
+        }
+
+        fn f() {
+            let count = depth(1, left: 2) + last(a: 1, b: true, turns: 3)
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    // Arguments that are ever larger would never end.
+    let src = "
+        fn grow<T>(_ value: consuming T) {
+            grow((value: value))
+        }
+
+        fn f() {
+            grow(1)
+        }
+        ";
+    let messages = messages_top(src);
+    assert_eq!(messages.len(), 1);
+    assert!(
+        messages[0].contains("nests generic types too deeply"),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn functions_in_generic_functions_can_use_their_parameters() {
+    let src = "
+        fn outer<T, let count: IntU>(_ values: Array<T, count>) -> IntU {
+            alias Value = Option<T>
+            fn inner<U>(_ value: Value, _ other: U) -> IntU {
+                return count
+            }
+            fn plain(_ value: Value) {}
+            plain(.none.new())
+            return inner(values.first(), 1) + inner(.none.new(), true)
+        }
+
+        fn f() -> IntU {
+            return outer([1, 2])
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    // A type is only one type, so it can't use them.
+    let src = "
+        fn f<T, let count: IntU>(_ values: Array<T, count>) {
+            group Pair {
+                value: Option<T>
+            }
+            choice Values {
+                none
+                some: Array<Int, count>
+            }
+            group Fine {
+                value: Int
+            }
+        }
+
+        group Box<T> {}
+
+        impl Box {
+            fn f() {
+                choice Inner {
+                    value: Self.T
+                }
+            }
+        }
+        ";
+    let error = |ty: &str, param: &str| {
+        format!(
+            "`{ty}` can't use the generic parameter `{param}`, since it's declared inside a \
+             function, and only types at the top level can be generic"
+        )
+    };
+    assert_eq!(
+        messages_top(src),
+        [
+            error("Pair", "T"),
+            error("Values", "count"),
+            error("Inner", "T")
+        ]
+    );
+}
+
+#[test]
+fn generic_functions_can_share_a_name() {
+    let src = "
+        group Shape {}
+
+        impl Shape {
+            static fn of<T>(_ value: T) -> Int {
+                return 1
+            }
+
+            static fn of<T>(value: T) -> Int {
+                return 2
+            }
+
+            static fn of(_ value: List<Int>, twice: Bool) -> Int {
+                return 3
+            }
+
+            static fn of<T>(_ value: Option<T>, twice: Bool) -> Int {
+                return 4
+            }
+        }
+
+        fn f() {
+            let a = Shape.of(1) + Shape.of(value: 1)
+            let b = Shape.of(List<Int>.new(), twice: true)
+            let c = Shape.of(Option.some.new(1), twice: true)
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    let src = "
+        group Shape {}
+
+        impl Shape {
+            static fn of<T>(_ value: T) {}
+
+            static fn of<U>(_ value: U) {}
+
+            static fn new<T>(_ value: T) {}
+
+            static fn new<T>(_ value: Option<T>) {}
+        }
+
+        fn f() {
+            Shape.new(1)
+            Shape.new(Option.some.new(1))
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "`Shape` already has a static function `of`",
+            "`Shape.new` is ambiguous here, since it could be `fn new<T>(_ value: T)` or `fn \
+             new<T>(_ value: Option<T>)`",
+        ]
+    );
+}
+
+#[test]
+fn generic_functions_as_values_take_their_arguments_from_their_type() {
+    let src = "
+        fn id<T>(_ value: T) -> T {
+            return value
+        }
+
+        fn f() {
+            let int: Fn<(_: Int), Int> = id
+            let bool: Fn<(_: Bool), Bool> = id
+            let unknown = id
+            let wrong: Fn<(_: Int), Bool> = id
+            let list: Fn<(_: List<Int>), List<Int>> = id
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "`T` of `id` can't be inferred here, from what it's given or what it's used as",
+            "cannot assign `Fn<(_: Int), Int>` to `wrong`, which has type `Fn<(_: Int), Bool>`",
+            "a function used as a value can only have `Copy` parameters, since an `Fn`'s `call` \
+             borrows its arguments, but its parameters are `(_: List<Int>)`",
+        ]
+    );
+}
+
+#[test]
+fn traits_can_have_generic_functions() {
+    let src = "
+        trait Visit {
+            alias Item
+
+            fn visit<T, let count: IntU>(_ values: Array<T, count>, with item: Item) -> T
+
+            fn wrap<T>(_ value: consuming T) -> Option<T> {
+                return .some.new(value)
+            }
+        }
+
+        impl Int with Visit {
+            fn visit<U, let size: IntU>(_ values: Array<U, size>, with item: Bool) -> U {
+                exit()
+            }
+        }
+
+        group Holder<V> where V == some Visit {
+            visitor: V
+        }
+
+        impl Holder where Self.V == some Visit<Item = Bool> {
+            fn go() -> Int {
+                let wrapped: Option<Bool> = self.visitor.wrap(true)
+                return self.visitor.visit([1, 2], with: true)
+            }
+        }
+
+        fn f() {
+            let wrapped: Option<Bool> = 1.wrap(true)
+            let visited: IntU8 = 1.visit([1], with: true)
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    let src = "
+        trait Visit {
+            fn visit<T>(_ value: T)
+
+            fn size<let count: IntU>(_ values: Array<Int, count>)
+        }
+
+        impl Int with Visit {
+            fn visit(_ value: Int) {}
+
+            fn size<T>(_ values: Array<Int, 3>) {}
+        }
+
+        trait Give {
+            alias Given
+
+            fn give<T>(_ value: T) -> Given
+        }
+
+        impl Int with Give {
+            fn give<T>(_ value: T) -> Option<T> {
+                return .none.new()
+            }
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "trait `Visit` declares this function as `fn visit<T>(_ value: T)`",
+            "trait `Visit` declares this function as `fn size<let count: IntU>(_ values: \
+             Array<Int, count>)`",
+            "`impl Int with Give` must give `alias Given`, since it can't be inferred from the \
+             `impl`'s functions",
         ]
     );
 }

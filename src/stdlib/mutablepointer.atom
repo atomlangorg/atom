@@ -45,6 +45,21 @@ impl MutablePointer {
         }
     }
 
+    // Allocates memory holding the elements of `array` next to each other, in
+    // order, giving the address of the first, as in
+    // `MutablePointer<Int>.allocate(holding: [1, 2, 3])`.
+    static fn allocate<let count: IntU>(
+        holding array: consuming Array<Self.Value, count>,
+    ) -> Self {
+        // An array is its elements next to each other, so where it is, is
+        // where the first of them is.
+        let pointer = MutablePointer<Array<Self.Value, count>>.allocate(count: 1)
+        pointer.write(array)
+        return Self {
+            raw: pointer.raw,
+        }
+    }
+
     // Allocates memory for `count` `Value`s like `allocate`, but with every
     // byte set to 0, like `MutableRawPointer.allocateZeroed`. Integers read
     // from it are 0 and `Bool`s are `false`, even inside groups and tuples.
