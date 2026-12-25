@@ -28,6 +28,17 @@
 //! field, only takes that part out of it. A `let` or `return` of something
 //! borrowed only borrows it too.
 //!
+//! The value of an `if` or `match` is that of whichever of its blocks runs. If a
+//! block gives something declared outside it, or part of that, the value is
+//! only part of it too, so what uses the value decides whether it's borrowed or
+//! consumed, as in `count(if c { a } else { b })`. A `let` consumes it if every
+//! block gives a whole local or a value of its own. If it can be part of
+//! different things, or a value of its own, it's kept with a tag that says
+//! which, like what a function that returns different things gives, as below.
+//! Something declared inside the block is about to go, so the block consumes it
+//! to give it. So does one that gives what another of the blocks consumes, as in
+//! `if c { list } else { list.append(1) }`, since it can't be used after either.
+//!
 //! Everything else borrows a value, such as calling a method on it that isn't
 //! a `consuming fn`, passing it to a parameter that isn't `consuming`, or
 //! reading a field of it that's `Copy`. A parameter that isn't `consuming`,
@@ -162,7 +173,13 @@
 //! evaluated. A call borrows what it doesn't consume until it's made, so
 //! nothing can consume that in the meantime, as in `both(list, list)` where
 //! only the second parameter is `consuming`, which would give the call a
-//! borrowed list that it had also consumed.
+//! borrowed list that it had also consumed. Nor can a `var` be given a new value
+//! while a call is waiting to use the one it has, which that would drop.
+//!
+//! What's evaluated can leave the code around it, as in `take(list, if c {
+//! return } else { 1 })`, which never calls `take`. So if anything that could
+//! comes after it, what's already been consumed for the call is kept in a local
+//! until it's made, as `keep_operand` says, which is dropped if it never is.
 //!
 //! A method that borrows `self` can return `borrowing`, as in `fn first() ->
 //! borrowing Option<Self.Element>`, so what it returns is part of `self`, like
@@ -1194,35 +1211,21 @@ fn option_places(returned: &[Returned], count: usize) -> Vec<Option<Keeps>> {
         .collect()
 }
 
-/// Adds the values of the `return`s in `stmts` that only have conditions
-/// before them to `early`, returning how running `stmts` can go.
-fn early_returns<'b>(stmts: &'b [Stmt], early: &mut Vec<&'b Expr>) -> Leading {
-    for stmt in stmts {
+/// Adds the values that `stmts` return with only conditions before them to
+/// `early`, returning how running `stmts` can go. If `is_tail`, they end a
+/// function's body, so the value they end with is returned too.
+fn early_returns<'b>(stmts: &'b [Stmt], is_tail: bool, early: &mut Vec<&'b Expr>) -> Leading {
+    for (index, stmt) in stmts.iter().enumerate() {
+        let is_tail = is_tail && index + 1 == stmts.len();
         match &stmt.kind {
-            StmtKind::Return(value) => {
-                early.extend(value.as_ref());
-                return Leading::Ends;
-            }
-            StmtKind::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                let then = early_returns(then_block, early);
-                let otherwise = match else_block {
-                    Some(block) => early_returns(block, early),
-                    None => Leading::Clean,
-                };
-                match (then, otherwise) {
-                    (Leading::Dirty, _) | (_, Leading::Dirty) => return Leading::Dirty,
-                    (Leading::Ends, Leading::Ends) => return Leading::Ends,
-                    _ => {}
-                }
-            }
+            StmtKind::Expr(expr) => match early_return(expr, is_tail, early) {
+                Leading::Clean => {}
+                leading => return leading,
+            },
             // Its `else` block never finishes, so only its condition runs
             // before what comes after it.
-            StmtKind::Require { else_block, .. } => {
-                early_returns(else_block, early);
+            StmtKind::Require { cond, else_block } if !cond.value().has_control() => {
+                early_returns(else_block, false, early);
             }
             _ => return Leading::Dirty,
         }
@@ -1230,31 +1233,105 @@ fn early_returns<'b>(stmts: &'b [Stmt], early: &mut Vec<&'b Expr>) -> Leading {
     Leading::Clean
 }
 
-/// Adds the values of every `return` in `stmts` to `all`, or `None` for one
-/// without a value. Functions declared in them return from themselves.
-fn all_returns<'b>(stmts: &'b [Stmt], all: &mut Vec<Option<&'b Expr>>) {
-    for stmt in stmts {
-        match &stmt.kind {
-            StmtKind::Return(value) => all.push(value.as_ref()),
-            StmtKind::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                all_returns(then_block, all);
-                if let Some(block) = else_block {
-                    all_returns(block, all);
-                }
+/// Adds what `expr`, which is on its own line, returns, like
+/// `early_returns`, where a function returns its value if `is_tail`.
+fn early_return<'b>(expr: &'b Expr, is_tail: bool, early: &mut Vec<&'b Expr>) -> Leading {
+    match &expr.kind {
+        ExprKind::Return(None) => Leading::Ends,
+        ExprKind::Return(Some(value)) => match branching(value) {
+            // It returns even if none of its blocks do.
+            Some(value) => match early_return(value, true, early) {
+                Leading::Dirty => Leading::Dirty,
+                Leading::Ends | Leading::Clean => Leading::Ends,
+            },
+            None => {
+                early.push(value);
+                Leading::Ends
             }
-            StmtKind::Require { else_block, .. } => all_returns(else_block, all),
-            StmtKind::Loop { body, .. } => all_returns(body, all),
-            StmtKind::Match { arms, .. } => {
-                for arm in arms {
-                    all_returns(&arm.body, all);
-                }
+        },
+        // Nothing in a condition but another block could change anything.
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } if !cond.value().has_control() => {
+            let then = early_returns(then_block, is_tail, early);
+            let otherwise = match else_block {
+                Some(block) => early_returns(block, is_tail, early),
+                None => Leading::Clean,
+            };
+            match (then, otherwise) {
+                (Leading::Dirty, _) | (_, Leading::Dirty) => Leading::Dirty,
+                (Leading::Ends, Leading::Ends) => Leading::Ends,
+                _ => Leading::Clean,
+            }
+        }
+        ExprKind::Paren(_) if let Some(value) = branching(expr) => {
+            early_return(value, is_tail, early)
+        }
+        _ if is_tail && !expr.is_control() => {
+            early.push(expr);
+            Leading::Ends
+        }
+        _ => Leading::Dirty,
+    }
+}
+
+/// Adds the values of everything `stmts` return to `all`, or `None` for a
+/// `return` without a value. If `is_tail`, they end a function's body, so the
+/// value they end with is returned too. Functions declared in them return from
+/// themselves.
+fn all_returns<'b>(stmts: &'b [Stmt], is_tail: bool, all: &mut Vec<Option<&'b Expr>>) {
+    for (index, stmt) in stmts.iter().enumerate() {
+        match &stmt.kind {
+            StmtKind::Expr(expr) if is_tail && index + 1 == stmts.len() => tail_returns(expr, all),
+            StmtKind::Expr(value)
+            | StmtKind::Decl { value, .. }
+            | StmtKind::Destructure { value, .. } => returns_in(value, all),
+            StmtKind::Require { cond, else_block } => {
+                returns_in(cond.value(), all);
+                all_returns(else_block, false, all);
             }
             _ => {}
         }
+    }
+}
+
+/// Adds what returning `expr` returns to `all`, along with any `return`s in it:
+/// its value, or those of its blocks if it's an `if` or `match`.
+fn tail_returns<'b>(expr: &'b Expr, all: &mut Vec<Option<&'b Expr>>) {
+    let branching = branching(expr);
+    for inside in branching.unwrap_or(expr).inside() {
+        match inside {
+            Inside::Expr(expr) => returns_in(expr, all),
+            Inside::Block(block) => all_returns(block, branching.is_some(), all),
+        }
+    }
+    if let ExprKind::Return(value) = &expr.kind {
+        returned_by(value.as_deref(), all);
+    } else if branching.is_none() {
+        all.push(Some(expr));
+    }
+}
+
+/// Adds the values of the `return`s anywhere in `expr` to `all`.
+fn returns_in<'b>(expr: &'b Expr, all: &mut Vec<Option<&'b Expr>>) {
+    if let ExprKind::Return(value) = &expr.kind {
+        return returned_by(value.as_deref(), all);
+    }
+    for inside in expr.inside() {
+        match inside {
+            Inside::Expr(expr) => returns_in(expr, all),
+            Inside::Block(block) => all_returns(block, false, all),
+        }
+    }
+}
+
+/// Adds what a `return` of `value` returns to `all`.
+fn returned_by<'b>(value: Option<&'b Expr>, all: &mut Vec<Option<&'b Expr>>) {
+    match value {
+        Some(value) => tail_returns(value, all),
+        None => all.push(None),
     }
 }
 
@@ -1293,6 +1370,8 @@ fn shown(expr: &Expr) -> String {
         ExprKind::Construct(_) => "Self { ... }".to_string(),
         ExprKind::Tuple(_) => "(...)".to_string(),
         ExprKind::Array(_) => "[...]".to_string(),
+        ExprKind::If { .. } => "if ... { ... }".to_string(),
+        ExprKind::Match { .. } => "match ... { ... }".to_string(),
         _ => "...".to_string(),
     }
 }
@@ -1315,24 +1394,23 @@ pub(super) fn drop_before(
             at += count + 1;
             continue;
         }
-        match &mut stmts[at] {
-            ir::Stmt::If {
-                then_block,
-                else_block,
-                ..
-            } => {
-                drop_before(then_block, leaves, drops);
-                drop_before(else_block, leaves, drops);
-            }
-            ir::Stmt::Match { arms, .. } => {
-                for arm in arms {
-                    drop_before(&mut arm.body, leaves, drops);
-                }
-            }
-            ir::Stmt::Loop(body) => drop_before(body, leaves, drops),
-            _ => {}
-        }
+        drop_before_inside(stmts[at].inside_mut(), leaves, drops);
         at += 1;
+    }
+}
+
+/// Does what `drop_before` does for the blocks in `inside`, including those
+/// in expressions, in the order they run.
+fn drop_before_inside(
+    inside: Vec<ir::InsideMut<'_>>,
+    leaves: &impl Fn(&ir::Stmt) -> bool,
+    drops: &mut std::vec::IntoIter<Vec<ir::Stmt>>,
+) {
+    for inside in inside {
+        match inside {
+            ir::InsideMut::Expr(expr) => drop_before_inside(expr.inside_mut(), leaves, drops),
+            ir::InsideMut::Block(block) => drop_before(block, leaves, drops),
+        }
     }
 }
 
@@ -1478,7 +1556,9 @@ impl<'a> Checker<'a> {
             | ExprKind::Call { .. }
             | ExprKind::Tuple(_)
             | ExprKind::Array(_)
-            | ExprKind::Construct(_) => {
+            | ExprKind::Construct(_)
+            | ExprKind::If { .. }
+            | ExprKind::Match { .. } => {
                 let key = (self.cx.file, expr.span);
                 return self.projections.get(&key).cloned().flatten();
             }
@@ -1924,13 +2004,13 @@ impl<'a> Checker<'a> {
     pub(super) fn infer_keeping(&mut self, pending: &[(usize, Pending<'a>)]) {
         let methods: Vec<_> = pending
             .iter()
-            .filter_map(|(_, pending)| match pending {
+            .filter_map(|(file, pending)| match pending {
                 Pending::Fn {
                     index,
                     body,
                     kind: FnKind::Method(Some(owner)),
                     ..
-                } => Some((*index, *body, owner.clone())),
+                } => Some((*index, (*file, *body), owner.clone())),
                 _ => None,
             })
             .filter(|(index, ..)| self.functions[*index].consuming)
@@ -1980,22 +2060,30 @@ impl<'a> Checker<'a> {
             self.functions[index].keeps = Some(Keeps::Options(options));
         }
     }
-    /// What each `return` in `body`, of a `consuming fn` that returns
-    /// `returns`, keeps of `self`, whose type is `owner`. Only a `return`
+    /// What each `return` in `body`, which is in `file`, and the value it ends
+    /// with, for a `consuming fn` that returns `returns`, keeps of `self`,
+    /// whose type is `owner`. Only a `return`
     /// with nothing but conditions before it counts, since nothing can have
     /// changed `self` before it, as anything else could, such as code using
     /// pointers freeing part of it. A condition only borrows `self`, or
     /// consumes it, after which it can't be returned.
     fn body_returned(
         &mut self,
-        body: &[Stmt],
+        (file, body): (usize, &[Stmt]),
         owner: &Type,
         returns: Option<&Type>,
     ) -> Vec<Returned> {
+        // What a function that returns `Unit` ends with isn't used.
+        let has_tail = returns != Some(&self.std_type("Unit"));
         let mut early = vec![];
-        early_returns(body, &mut early);
+        early_returns(body, has_tail, &mut early);
         let mut all = vec![];
-        all_returns(body, &mut all);
+        all_returns(body, has_tail, &mut all);
+        // What never finishes never returns anything.
+        let finishes = |value: &Option<&Expr>| {
+            value.is_none_or(|value| !self.never_tails.contains(&(file, value.span)))
+        };
+        all.retain(finishes);
         all.into_iter()
             .map(|value| {
                 let is_early = value
@@ -2410,6 +2498,72 @@ impl<'a> Checker<'a> {
             self.function().lent.extend(lent);
         }
     }
+    /// Checks the arguments of a call to a `consuming fn` on `receiver`, which
+    /// it consumes once they've been evaluated, with `check`, so they can't
+    /// give what it's called on a new value in the meantime.
+    pub(super) fn receiving<T>(
+        &mut self,
+        receiver: Option<&Move>,
+        check: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some(receiver) = receiver.filter(|_| self.cx.current_fn.is_some()) else {
+            return check(self);
+        };
+        let owners = self.owners(&receiver.place);
+        let receivers = &mut self.function().receivers;
+        let count = receivers.len();
+        receivers.extend(owners.into_iter().map(|owner| owner.of));
+        let checked = check(self);
+        self.function().receivers.truncate(count);
+        checked
+    }
+    /// Whether something that's being evaluated around the code being checked
+    /// is going to use the value that `local` has now.
+    pub(super) fn is_pending(&mut self, local: usize) -> bool {
+        self.lent_overlaps(local, &Path::WHOLE) || self.function().receivers.contains(&local)
+    }
+    /// Keeps the value of an operand, of type `ty`, which compiles to
+    /// `lowered`, in a local while the operands after it are evaluated, if
+    /// `later`, which says whether any of those can run statements, as
+    /// `Expr::has_control` says. So they can't change it, and if they leave
+    /// without finishing, such as with a `return`, it's dropped, if what it's
+    /// an operand of `owns` it. That's until `settle` is called with the locals
+    /// this adds to `kept`, once they've all been evaluated.
+    pub(super) fn keep_operand(
+        &mut self,
+        (lowered, ty): (ir::Expr, Option<&Type>),
+        owns: bool,
+        later: bool,
+        kept: &mut Vec<usize>,
+    ) -> ir::Expr {
+        let is_constant = matches!(
+            lowered,
+            ir::Expr::Int { .. } | ir::Expr::Bool(_) | ir::Expr::Tag { .. } | ir::Expr::Error
+        );
+        let Some(ty) = ty.filter(|_| later && !is_constant) else {
+            return lowered;
+        };
+        let owns = owns && !self.is_copy(ty);
+        let local = self.push_local(Some(ty.clone()));
+        if owns {
+            let function = self.function();
+            let scope = function.statement_scope;
+            function.drops[scope].push(local);
+            kept.push(local);
+        }
+        ir::Expr::Stash {
+            local,
+            value: Box::new(lowered),
+        }
+    }
+    /// Gives away what's in each of `kept`, which `keep_operand` kept, to what
+    /// it's an operand of.
+    pub(super) fn settle(&mut self, kept: Vec<usize>) {
+        for local in kept {
+            let consumed = Consumed::always(Ended::Consumed(String::new()));
+            self.function().flow.consumed.insert(local, consumed);
+        }
+    }
     /// Checks a call with `check`, so what its operands borrow is only
     /// borrowed until it's made.
     pub(super) fn calling<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> T {
@@ -2822,9 +2976,200 @@ impl<'a> Checker<'a> {
         }
         self.projections.insert((self.cx.file, span), place);
     }
+    /// Gives `value`, of type `ty`, which has just been checked, as the value
+    /// of one of the blocks of the `if` or `match` that `by` says. If it's part
+    /// of something declared outside it, it still is, so where it is is
+    /// returned, and it's only borrowed. Otherwise, what it's part of is about
+    /// to go, so it's consumed.
+    pub(super) fn give(&mut self, value: &Expr, ty: Option<&Type>, by: Giver) -> Option<Move> {
+        let moved = self.moved(value, ty)?;
+        let owners = self.owners(&moved.place);
+        let mut inside = self.function().drops[by.depth..].iter().flatten();
+        if inside.any(|local| owners.iter().any(|owner| owner.of == *local)) {
+            self.consume(moved, &format!("`{}`", by.keyword));
+            return None;
+        }
+        // The locals it's found through are about to go too.
+        let globals = moved.place.spots.iter();
+        let globals = globals.filter(|spot| matches!(spot.root, Root::Global(_)));
+        let locals = owners.into_iter().map(|owner| Spot {
+            root: Root::Local {
+                local: owner.of,
+                name: owner.whole,
+            },
+            path: owner.path,
+            when: owner.when,
+            at: owner.at,
+        });
+        let spots = globals.cloned().chain(locals).collect();
+        Some(Move {
+            place: Place { spots },
+            ..moved
+        })
+    }
+    /// Whether what `flow` says was consumed includes any of what's at
+    /// `place`.
+    fn consumes(&self, flow: &Flow, place: &Place) -> bool {
+        let mut owners = self.owners(place).into_iter();
+        owners.any(|owner| {
+            let mut taken = flow.taken.get(&owner.of).into_iter().flatten();
+            flow.consumed.contains_key(&owner.of)
+                || taken.any(|taken| owner.path.overlaps(&taken.path))
+        })
+    }
+    /// Puts the value of `expr`, an `if` or `match`, of type `ty`, together
+    /// from those of `branches`, its blocks, which `by` gives, in a local that
+    /// each stores its own in. If one gives part of something that another
+    /// consumes, it consumes it too, since it's gone after them either way.
+    /// Otherwise, it's part of whatever it was in the block that ran. If that
+    /// can be different things, it's kept with a tag that says which, like
+    /// what a function that lends its callers different things gives.
+    pub(super) fn meet_values(
+        &mut self,
+        expr: &Expr,
+        branches: &mut [Branch],
+        ty: Type,
+        by: Giver,
+    ) -> Typed {
+        let finishing: Vec<_> = (0..branches.len())
+            .filter(|&index| !branches[index].never)
+            .collect();
+        loop {
+            let taken = finishing.iter().copied().find(|&index| {
+                let given = branches[index].given.as_ref();
+                let lent = given.and_then(|given| given.lent.as_ref());
+                lent.is_some_and(|lent| {
+                    let mut others = finishing.iter().filter(|&&other| other != index);
+                    others.any(|&other| self.consumes(&branches[other].flow, &lent.place))
+                })
+            });
+            let Some(taken) = taken else {
+                break;
+            };
+            let branch = &mut branches[taken];
+            let lent = branch.given.as_mut().and_then(|given| given.lent.take());
+            let outer = self.set_flow(branch.flow.clone());
+            self.consume(lent.expect("found above"), &format!("`{}`", by.keyword));
+            branch.flow = self.set_flow(outer);
+        }
+
+        let mut lent: Vec<_> = finishing
+            .iter()
+            .map(|&index| {
+                let given = branches[index].given.as_mut();
+                given.and_then(|given| given.lent.take())
+            })
+            .collect();
+        let key = (self.cx.file, expr.span);
+        let mut tags = None;
+        let place;
+        let local = match lent.iter().any(Option::is_some) && lent.len() > 1 {
+            true => {
+                // Every block that gives a value of its own can share a tag.
+                let mut own_tag = None;
+                let mut own = vec![];
+                let mut found = vec![];
+                for lent in &lent {
+                    let tag = match (lent, own_tag) {
+                        (None, Some(tag)) => tag,
+                        _ => own.len(),
+                    };
+                    if tag == own.len() {
+                        own.push(match lent {
+                            Some(_) => vec![],
+                            None => vec![vec![]],
+                        });
+                    }
+                    if lent.is_none() {
+                        own_tag = Some(tag);
+                    }
+                    found.push(tag);
+                }
+                let mixed = Mixed {
+                    ty: self.tagged_type(ty.clone()),
+                    is_tagged: true,
+                    own,
+                };
+                let local = self.hidden_local(mixed.ty.clone());
+                self.function().mixed.insert(local, mixed);
+                let when = |tag| When(Some(vec![vec![(local, tag)]]));
+                let mut spots = vec![];
+                for (lent, &tag) in lent.into_iter().zip(&found) {
+                    let given = lent.map(|lent| lent.place.spots);
+                    for mut spot in given.unwrap_or_default() {
+                        spot.when = spot.when.and(&when(tag));
+                        spots.push(spot);
+                    }
+                }
+                if let Some(tag) = own_tag {
+                    let name = shown(expr);
+                    spots.push(Spot {
+                        root: Root::Local { local, name },
+                        path: Path::Known(vec![TAGGED_VALUE]),
+                        when: when(tag),
+                        at: vec![],
+                    });
+                }
+                place = Some(Place { spots });
+                tags = Some(found);
+                local
+            }
+            false => {
+                place = lent.pop().flatten().map(|lent| lent.place);
+                self.push_local(Some(ty.clone()))
+            }
+        };
+        self.projections.insert(key, place);
+
+        // Each block stores its value along with its tag, if it has one.
+        let tagged_ty = tags.as_ref().map(|_| self.function().mixed[&local].ty.id);
+        let mut tags = tags.into_iter().flatten();
+        for branch in branches.iter_mut() {
+            let given = branch.given.as_mut().expect("their values are used");
+            let value = std::mem::replace(&mut given.expr, ir::Expr::Error);
+            branch.stmts.push(match (branch.never, tagged_ty) {
+                (true, _) => ir::Stmt::Expr(value),
+                (false, None) => ir::Stmt::Assign { local, value },
+                (false, Some(group)) => {
+                    let tag = tags.next().expect("each that finishes has one");
+                    let fields = vec![value, self.tag_value(tag)];
+                    let value = ir::Expr::Construct { group, fields };
+                    ir::Stmt::Assign { local, value }
+                }
+            });
+        }
+        let value = ir::Expr::Local(local);
+        let expr = match tagged_ty {
+            Some(group) => ir::Expr::Field {
+                receiver: Box::new(value),
+                group,
+                index: 0,
+            },
+            None => value,
+        };
+        Typed { ty: Some(ty), expr }
+    }
+    /// Whether what `expr` gives, if it's an `if` or `match`, which has just
+    /// been checked, is always all of a local, or a value of its own, rather
+    /// than part of a local, so a `let` consumes it, as it does a local.
+    pub(super) fn gives_wholes(&mut self, expr: &Expr) -> bool {
+        if branching(expr).is_none() {
+            return false;
+        }
+        let Some(place) = self.place(expr) else {
+            return true;
+        };
+        place.spots.iter().all(|spot| match &spot.root {
+            Root::Local { local, .. } => {
+                let is_whole = spot.path == Path::WHOLE && spot.at.is_empty();
+                is_whole || self.function().mixed.contains_key(local)
+            }
+            Root::Global(_) => false,
+        })
+    }
     /// Checks `value`, the value matched with patterns, which consumes
     /// nothing itself, as `matched` says.
-    pub(super) fn matching(&mut self, value: &Expr) -> Typed {
+    pub(super) fn matching(&mut self, value: &'a Expr) -> Typed {
         let outer = self.function().matching.replace(value.span);
         let checked = self.expr(value);
         self.function().matching = outer;
@@ -3363,7 +3708,9 @@ impl<'a> Checker<'a> {
     /// Forgets the functions declared since there were `functions` of them, and
     /// what's been called since there were `callees`, since what declares and
     /// calls them will be checked again, which declares them again.
-    fn undeclare(&mut self, functions: usize, callees: usize) {
+    pub(super) fn undeclare(&mut self, functions: usize, callees: usize) {
+        let functions = functions.max(self.declared_once.0);
+        let callees = callees.max(self.declared_once.1);
         self.functions.truncate(functions);
         self.lowered_functions.truncate(functions);
         self.callees.truncate(callees);

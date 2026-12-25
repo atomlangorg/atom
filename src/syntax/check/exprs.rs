@@ -123,6 +123,9 @@ pub(super) fn has_own_type(expr: &Expr) -> bool {
         ) => has_own_type(lhs) || has_own_type(rhs),
         // A shift has the type of what's shifted, whatever it's shifted by.
         ExprKind::Binary(lhs, BinOp::ShiftLeft | BinOp::ShiftRight, _) => has_own_type(lhs),
+        ExprKind::If { .. } | ExprKind::Match { .. } => {
+            !lacks_type(expr, |value| !has_own_type(value))
+        }
         _ => true,
     }
 }
@@ -137,19 +140,29 @@ pub(super) fn needs_type(expr: &Expr) -> bool {
 /// Whether `expr` takes some of its type from what it's used as, where
 /// `lacks` says whether something that isn't made of other values does. An
 /// array only does if all of its elements do, since any other says what type
-/// they have.
-fn lacks_type(expr: &Expr, lacks: fn(&Expr) -> bool) -> bool {
+/// they have, and an `if` or `match` is the same, as `branches_lack` says.
+pub(super) fn lacks_type(expr: &Expr, lacks: fn(&Expr) -> bool) -> bool {
     match &expr.kind {
         ExprKind::Paren(value) => lacks_type(value, lacks),
         ExprKind::Tuple(values) => values.iter().any(|value| lacks_type(&value.value, lacks)),
         ExprKind::Array(values) => values.iter().all(|value| lacks_type(value, lacks)),
+        ExprKind::If { .. } | ExprKind::Match { .. } => {
+            branches_lack(expr, |value| lacks_type(value, lacks)).unwrap_or_default()
+        }
         _ => lacks(expr),
     }
 }
 
+/// The labels and values of `args`, which build a tuple.
+pub(super) fn operands(args: &[Arg]) -> Vec<(Option<&String>, &Expr)> {
+    args.iter()
+        .map(|arg| (arg.label.as_ref(), &arg.value))
+        .collect()
+}
+
 impl<'a> Checker<'a> {
     /// Checks `expr`, where no particular type is expected.
-    pub(super) fn expr(&mut self, expr: &Expr) -> Typed {
+    pub(super) fn expr(&mut self, expr: &'a Expr) -> Typed {
         self.expr_as(expr, None)
     }
     /// Checks `expr`, returning its type, or `None` if it can't be determined
@@ -157,19 +170,35 @@ impl<'a> Checker<'a> {
     /// compiles to. `expected` is the type it's used as, if that's known,
     /// which integer literals take as their type. It doesn't have to match:
     /// whatever uses `expr` checks that. It can have holes for what isn't known
-    /// about it yet, as `Checker::hole` says.
-    pub(super) fn expr_as(&mut self, expr: &Expr, expected: Option<&Type>) -> Typed {
+    /// about it yet, as `Checker::hole` says. A `Never` can be used as any type,
+    /// since it never gives a value, so it has the type that's expected.
+    pub(super) fn expr_as(&mut self, expr: &'a Expr, expected: Option<&Type>) -> Typed {
         // Only a hole says nothing about it.
         let expected = expected.filter(|ty| !self.is_hole(ty));
         let typed = self.expr_kind_as(expr, expected);
         debug_assert!(typed.ty.as_ref().is_none_or(|ty| !self.has_hole(ty)));
-        if typed.ty == Some(self.std_type("Never")) {
-            self.evaluated_never = true;
+        let never = self.std_type("Never");
+        if typed.ty.as_ref() != Some(&never) {
+            return typed;
         }
-        typed
+        self.evaluated_never = true;
+        let Some(expected) = expected.filter(|ty| **ty != never && !self.has_hole(ty)) else {
+            return typed;
+        };
+        let stmts = match typed.expr {
+            ir::Expr::Block { stmts, value } if let ir::Expr::Unreachable(_) = *value => stmts,
+            never => vec![ir::Stmt::Expr(never)],
+        };
+        Typed {
+            ty: Some(expected.clone()),
+            expr: ir::Expr::Block {
+                stmts,
+                value: Box::new(ir::Expr::Unreachable(expected.id)),
+            },
+        }
     }
     /// Checks `expr` like `expr_as`, by what kind of expression it is.
-    pub(super) fn expr_kind_as(&mut self, expr: &Expr, expected: Option<&Type>) -> Typed {
+    pub(super) fn expr_kind_as(&mut self, expr: &'a Expr, expected: Option<&Type>) -> Typed {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Int(value) => self.int_literal(i128::from(*value), span, expected),
@@ -182,42 +211,7 @@ impl<'a> Checker<'a> {
                 ty: Some(self.std_type("Bool")),
                 expr: ir::Expr::Bool(*value),
             },
-            ExprKind::Var(name) => match self.lookup(name) {
-                Ok(Binding::Value { ty, local, .. }) => {
-                    if !self.path_base(span) {
-                        self.use_local(local, &name.to_string(), span);
-                    }
-                    Typed {
-                        ty,
-                        expr: ir::Expr::Local(local),
-                    }
-                }
-                Ok(Binding::Global(index)) => Typed {
-                    ty: self.global_type(index),
-                    expr: ir::Expr::Global(index),
-                },
-                Ok(Binding::Function(index)) => {
-                    let function = self.own_fn(index);
-                    self.function_value(function, &name.to_string(), expected, span)
-                }
-                // A generic parameter that stands for an integer is read like
-                // any other value.
-                Ok(Binding::Type(value)) if self.is_value(&value) => {
-                    self.generic_value_of(self.unit(), &self.std_type("Unit"), &value)
-                }
-                Ok(Binding::Type(_) | Binding::Alias(_) | Binding::Generic(_)) => {
-                    self.error(span, CheckError::TypeAsValue(name.to_string()));
-                    Typed::UNKNOWN
-                }
-                Ok(Binding::Trait(_)) => {
-                    self.error(span, CheckError::TraitAsValue(name.to_string()));
-                    Typed::UNKNOWN
-                }
-                Err(error) => {
-                    self.lookup_error(name, error);
-                    Typed::UNKNOWN
-                }
-            },
+            ExprKind::Var(name) => self.variable(name, span, expected),
             ExprKind::Unary(op, operand) => self.unary(*op, operand, expected),
             // A call borrows its operands until it's made.
             ExprKind::Binary(lhs, op, rhs) => {
@@ -233,12 +227,7 @@ impl<'a> Checker<'a> {
                     // A tuple with one unlabelled element is built from a value in
                     // brackets, as in `(1)`.
                     Some([element]) if element.label.is_none() => {
-                        let arg = Arg {
-                            label: None,
-                            value: (**value).clone(),
-                            span,
-                        };
-                        self.tuple(&[arg], expected, Some(span))
+                        self.tuple(&[(None, value)], expected, Some(span))
                     }
                     _ => self.expr_as(value, expected),
                 }
@@ -250,7 +239,7 @@ impl<'a> Checker<'a> {
                     .current_fn
                     .as_ref()
                     .is_none_or(|function| function.matching != Some(span));
-                self.tuple(values, expected, built.then_some(span))
+                self.tuple(&operands(values), expected, built.then_some(span))
             }
             ExprKind::Array(values) => self.array(values, expected, span),
             ExprKind::MethodCall {
@@ -305,6 +294,52 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            ExprKind::Assign { .. }
+            | ExprKind::If { .. }
+            | ExprKind::Match { .. }
+            | ExprKind::Loop { .. }
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_)
+            | ExprKind::Return(_) => self.control_as(expr, expected),
+        }
+    }
+    /// Checks `name`, written at `span`, which is used as `expected`.
+    pub(super) fn variable(&mut self, name: &Name, span: Span, expected: Option<&Type>) -> Typed {
+        match self.lookup(name) {
+            Ok(Binding::Value { ty, local, .. }) => {
+                if !self.path_base(span) {
+                    self.use_local(local, &name.to_string(), span);
+                }
+                Typed {
+                    ty,
+                    expr: ir::Expr::Local(local),
+                }
+            }
+            Ok(Binding::Global(index)) => Typed {
+                ty: self.global_type(index),
+                expr: ir::Expr::Global(index),
+            },
+            Ok(Binding::Function(index)) => {
+                let function = self.own_fn(index);
+                self.function_value(function, &name.to_string(), expected, span)
+            }
+            // A generic parameter that stands for an integer is read like any
+            // other value.
+            Ok(Binding::Type(value)) if self.is_value(&value) => {
+                self.generic_value_of(self.unit(), &self.std_type("Unit"), &value)
+            }
+            Ok(Binding::Type(_) | Binding::Alias(_) | Binding::Generic(_)) => {
+                self.error(span, CheckError::TypeAsValue(name.to_string()));
+                Typed::UNKNOWN
+            }
+            Ok(Binding::Trait(_)) => {
+                self.error(span, CheckError::TraitAsValue(name.to_string()));
+                Typed::UNKNOWN
+            }
+            Err(error) => {
+                self.lookup_error(name, error);
+                Typed::UNKNOWN
+            }
         }
     }
     /// Checks an integer literal of `value`, which may be negated, used as
@@ -346,7 +381,7 @@ impl<'a> Checker<'a> {
     /// `operand.negate()` from `Negate` for `-operand`. The operand's type
     /// must implement the trait, and the result is the function's. The
     /// operand is used as `expected`, which is what the operator is used as.
-    pub(super) fn unary(&mut self, op: UnOp, operand: &Expr, expected: Option<&Type>) -> Typed {
+    pub(super) fn unary(&mut self, op: UnOp, operand: &'a Expr, expected: Option<&Type>) -> Typed {
         let (trait_name, method) = op.trait_function();
         let span = operand.span;
         let Typed { ty, expr } = self.expr_as(operand, expected);
@@ -371,7 +406,7 @@ impl<'a> Checker<'a> {
     /// its type from what it's used as, `expected`, in the same cases. The
     /// type of `value` must implement the trait, and the result is the
     /// function's.
-    pub(super) fn assume(&mut self, value: &Expr, span: Span, expected: Option<&Type>) -> Typed {
+    pub(super) fn assume(&mut self, value: &'a Expr, span: Span, expected: Option<&Type>) -> Typed {
         self.forget_call(span);
         let (trait_name, method) = ast::ASSUME_FUNCTION;
         let expected = expected.filter(|_| is_implicit(value));
@@ -444,9 +479,9 @@ impl<'a> Checker<'a> {
     /// used as `expected`, which is what the operator is used as.
     pub(super) fn binary(
         &mut self,
-        lhs: &Expr,
+        lhs: &'a Expr,
         op: BinOp,
-        rhs: &Expr,
+        rhs: &'a Expr,
         expected: Option<&Type>,
     ) -> Typed {
         let (trait_name, method) = op.trait_function();
@@ -458,7 +493,14 @@ impl<'a> Checker<'a> {
         let is_shift = matches!(op, BinOp::ShiftLeft | BinOp::ShiftRight);
         // The operator's method borrows both operands.
         let (lhs_expr, rhs_expr) = (lhs, rhs);
-        let (mut lhs, rhs_first) = if !is_shift && !has_own_type(lhs) && has_own_type(rhs) {
+        let later = rhs.has_control();
+        let takes_type = !is_shift && !has_own_type(lhs) && has_own_type(rhs);
+        let (mut lhs, rhs_first) = if takes_type && lhs.has_control() {
+            // They're checked in the order they're evaluated if that could
+            // make a difference, so `rhs` is only tried.
+            let (ahead, _) = self.trial(|checker| checker.expr_as(rhs, expected).ty);
+            (self.expr_as(lhs, ahead.as_ref().or(expected)), None)
+        } else if takes_type {
             let mut rhs = self.expr_as(rhs, expected);
             self.lend(rhs_expr, rhs.ty.as_ref());
             rhs.expr = self.stash(rhs_expr, rhs.ty.as_ref(), rhs.expr);
@@ -468,6 +510,7 @@ impl<'a> Checker<'a> {
         };
         self.lend(lhs_expr, lhs.ty.as_ref());
         lhs.expr = self.stash(lhs_expr, lhs.ty.as_ref(), lhs.expr);
+        lhs.expr = self.keep_operand((lhs.expr, lhs.ty.as_ref()), false, later, &mut vec![]);
         let op = op.symbol();
         let signature = lhs
             .ty
@@ -533,7 +576,7 @@ impl<'a> Checker<'a> {
     /// `hold` says.
     pub(super) fn tuple(
         &mut self,
-        values: &[Arg],
+        values: &[(Option<&'a String>, &'a Expr)],
         expected: Option<&Type>,
         built: Option<Span>,
     ) -> Typed {
@@ -544,34 +587,45 @@ impl<'a> Checker<'a> {
                     && elements
                         .iter()
                         .zip(values)
-                        .all(|(element, value)| element.label == value.label)
+                        .all(|(element, (label, _))| element.label.as_ref() == *label)
             })
             .map(<[_]>::to_vec);
         let mut held = vec![];
+        let mut kept = vec![];
         let lent = self.lent_count();
         let typed: Vec<_> = values
             .iter()
             .enumerate()
-            .map(|(index, value)| {
+            .map(|(index, &(_, value))| {
                 let element = expected_elements
                     .as_ref()
                     .map(|elements| &elements[index].ty);
-                let typed = self.expr_as(&value.value, element);
-                if built.is_some() {
-                    held.push(self.hold(&value.value, typed.ty.as_ref(), "building a tuple"));
+                let mut typed = self.expr_as(value, element);
+                let owns = if built.is_some() {
+                    let place = self.hold(value, typed.ty.as_ref(), "building a tuple");
+                    let owns = place.is_none();
+                    held.push(place);
+                    owns
                 } else {
                     // What it's matched with borrows it, so the others can't
                     // consume it.
-                    self.lend(&value.value, typed.ty.as_ref());
-                }
+                    self.lend(value, typed.ty.as_ref());
+                    self.place(value).is_none()
+                };
+                let later = values[index + 1..]
+                    .iter()
+                    .any(|(_, value)| value.has_control());
+                let operand = (typed.expr, typed.ty.as_ref());
+                typed.expr = self.keep_operand(operand, owns, later, &mut kept);
                 typed
             })
             .collect();
         let (found, mut lowered) = split(typed);
+        self.settle(kept);
         self.forget_lent(lent);
         if let Some(span) = built {
             let values = values.iter().enumerate();
-            let values = values.map(|(index, value)| (Some(Step::Field(index)), &value.value));
+            let values = values.map(|(index, (_, value))| (Some(Step::Field(index)), *value));
             self.view(span, held, values, &found, &mut lowered);
         }
 
@@ -587,9 +641,9 @@ impl<'a> Checker<'a> {
         let ty = if is_expected {
             expected.cloned()
         } else {
-            let elements = values.iter().zip(found).map(|(value, ty)| {
+            let elements = values.iter().zip(found).map(|((label, _), ty)| {
                 Some(TupleElementType {
-                    label: value.label.clone(),
+                    label: label.cloned(),
                     ty: ty?,
                 })
             });
@@ -610,7 +664,7 @@ impl<'a> Checker<'a> {
     /// doesn't say all of it, but one after it does. So in `[1, byte]`, `1` has
     /// the type of `byte`. Those are only tried, since they're evaluated after
     /// it.
-    fn element_ahead(&mut self, values: &[Expr], expected: Option<&Type>) -> Option<Type> {
+    fn element_ahead(&mut self, values: &'a [Expr], expected: Option<&Type>) -> Option<Type> {
         let (first, rest) = values.split_first()?;
         let lacks = |value: &Expr| lacks_type(value, |value| !has_own_type(value));
         if !lacks(first) || expected.is_some_and(|ty| !self.has_hole(ty)) {
@@ -630,7 +684,7 @@ impl<'a> Checker<'a> {
     /// them that has a type of its own, as `element_ahead` says, and must all
     /// have the same type. Like a tuple, it consumes them,
     /// or only borrows them, as `hold` says.
-    fn array(&mut self, values: &[Expr], expected: Option<&Type>, span: Span) -> Typed {
+    fn array(&mut self, values: &'a [Expr], expected: Option<&Type>, span: Span) -> Typed {
         let expected_element = expected.and_then(|ty| self.array_element(ty, span));
         let expected_element = self
             .element_ahead(values, expected_element.as_ref())
@@ -640,11 +694,15 @@ impl<'a> Checker<'a> {
         let mut held = vec![];
         let mut found = vec![];
         let mut lowered = vec![];
+        let mut kept = vec![];
         let lent = self.lent_count();
-        for value in values {
+        for (index, value) in values.iter().enumerate() {
             let used_as = element.as_ref().or(expected_element.as_ref());
             let Typed { ty, expr } = self.expr_as(value, used_as);
-            held.push(self.hold(value, ty.as_ref(), "building an array"));
+            let place = self.hold(value, ty.as_ref(), "building an array");
+            let later = values[index + 1..].iter().any(Expr::has_control);
+            let expr = self.keep_operand((expr, ty.as_ref()), place.is_none(), later, &mut kept);
+            held.push(place);
             match (&element, &ty) {
                 (Some(expected), Some(found)) if expected != found => {
                     let error = CheckError::ArrayElementMismatch {
@@ -661,6 +719,7 @@ impl<'a> Checker<'a> {
             found.push(ty);
             lowered.push(expr);
         }
+        self.settle(kept);
         self.forget_lent(lent);
         let steps = values.iter().enumerate();
         let steps = steps.map(|(index, value)| (Some(Step::Field(index)), value));
@@ -702,7 +761,7 @@ impl<'a> Checker<'a> {
     /// `expected` itself, which is what the expression it starts is used as.
     pub(super) fn receiver(
         &mut self,
-        receiver: &Expr,
+        receiver: &'a Expr,
         member: &str,
         expected: Option<&Type>,
     ) -> Option<Receiver> {
@@ -982,7 +1041,7 @@ impl<'a> Checker<'a> {
     /// can't be determined, along with what it compiles to.
     pub(super) fn field(
         &mut self,
-        receiver: &Expr,
+        receiver: &'a Expr,
         field: &str,
         span: Span,
         expected: Option<&Type>,
@@ -1117,7 +1176,7 @@ impl<'a> Checker<'a> {
     /// Checks `Self { ... }`, which constructs the type of the `impl` it's
     /// in, returning that type, or `None` if it can't be determined, along
     /// with what it compiles to.
-    pub(super) fn construct(&mut self, span: Span, values: &[FieldValue]) -> Typed {
+    pub(super) fn construct(&mut self, span: Span, values: &'a [FieldValue]) -> Typed {
         let ty = match &self.cx.impl_type {
             Some(Some(ty)) => Some(ty.clone()),
             // The `impl`'s type is unknown, which has been reported.
@@ -1140,17 +1199,24 @@ impl<'a> Checker<'a> {
             None => "constructing a group".to_string(),
         };
         let mut held = vec![];
+        let mut kept = vec![];
         let lent = self.lent_count();
         let typed = values.iter().enumerate().map(|(index, value)| {
             let expected = fields
                 .get(index)
                 .filter(|field| field.name == value.name)
                 .and_then(|field| field.ty.as_ref());
-            let typed = self.expr_as(&value.value, expected);
-            held.push(self.hold(&value.value, typed.ty.as_ref(), &by));
+            let mut typed = self.expr_as(&value.value, expected);
+            let place = self.hold(&value.value, typed.ty.as_ref(), &by);
+            let mut rest = values[index + 1..].iter();
+            let later = rest.any(|value| value.value.has_control());
+            let operand = (typed.expr, typed.ty.as_ref());
+            typed.expr = self.keep_operand(operand, place.is_none(), later, &mut kept);
+            held.push(place);
             typed
         });
         let (found, mut lowered) = split(typed.collect());
+        self.settle(kept);
         self.forget_lent(lent);
         let held_values = values.iter().enumerate();
         let held_values =

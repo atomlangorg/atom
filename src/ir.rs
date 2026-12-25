@@ -18,7 +18,16 @@
 //! compiles. Every name has been resolved to what it refers to, so nothing
 //! needs looking up again.
 
+use std::iter;
+
 use crate::syntax::ast::{BinOp, UnOp};
+
+/// Something directly inside a statement or an expression, as
+/// `Stmt::inside_mut` gives.
+pub enum InsideMut<'s> {
+    Expr(&'s mut Expr),
+    Block(&'s mut Vec<Stmt>),
+}
 
 #[derive(Debug)]
 pub struct Program {
@@ -296,6 +305,31 @@ pub enum Stmt {
     Continue(usize),
 }
 
+impl Stmt {
+    /// The expressions and blocks directly inside it, in the order they run.
+    pub fn inside_mut(&mut self) -> Vec<InsideMut<'_>> {
+        match self {
+            Self::Assign { value, .. } | Self::Return(value) | Self::Expr(value) => {
+                vec![InsideMut::Expr(value)]
+            }
+            Self::If {
+                cond,
+                then_block,
+                else_block,
+            } => vec![
+                InsideMut::Expr(cond),
+                InsideMut::Block(then_block),
+                InsideMut::Block(else_block),
+            ],
+            Self::Match { value, arms, .. } => iter::once(InsideMut::Expr(value))
+                .chain(arms.iter_mut().map(|arm| InsideMut::Block(&mut arm.body)))
+                .collect(),
+            Self::Loop(body) => vec![InsideMut::Block(body)],
+            Self::Break(_) | Self::Continue(_) => vec![],
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MatchArm {
     pub pattern: Pattern,
@@ -391,9 +425,47 @@ pub enum Expr {
         value: Box<Expr>,
         ty: usize,
     },
+    /// Runs its statements, then gives `value`. They can leave it before it
+    /// gives anything, such as with a `Return`.
+    Block {
+        stmts: Vec<Stmt>,
+        value: Box<Expr>,
+    },
+    /// Stands for a value of the type at an index into `Program::types`, after
+    /// something that never finishes, so it's never evaluated.
+    Unreachable(usize),
     /// Where the checker found a mistake. A program with mistakes is never
     /// compiled, so the back end never sees one.
     Error,
+}
+
+impl Expr {
+    /// The expressions and blocks directly inside it, in the order they're
+    /// evaluated.
+    pub fn inside_mut(&mut self) -> Vec<InsideMut<'_>> {
+        match self {
+            Self::Int { .. }
+            | Self::Bool(_)
+            | Self::Local(_)
+            | Self::Global(_)
+            | Self::FunctionAddress(_)
+            | Self::Tag { .. }
+            | Self::Unreachable(_)
+            | Self::Error => vec![],
+            Self::Call { args: values, .. } | Self::Construct { fields: values, .. } => {
+                values.iter_mut().map(InsideMut::Expr).collect()
+            }
+            Self::Field {
+                receiver: value, ..
+            }
+            | Self::Stash { value, .. }
+            | Self::GenericValue {
+                receiver: value, ..
+            }
+            | Self::Drop { value, .. } => vec![InsideMut::Expr(value)],
+            Self::Block { stmts, value } => vec![InsideMut::Block(stmts), InsideMut::Expr(value)],
+        }
+    }
 }
 
 #[cfg(test)]

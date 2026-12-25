@@ -57,9 +57,10 @@ use std::{
 
 use super::{
     ast::{
-        self as ast, Arg, BinOp, Borrows, ChoiceOption, Condition, Expr, ExprKind, Field,
-        FieldValue, Function, GenericParam, Import, ImportPath, Keeps, MatchArm, Mutability, Name,
-        Pattern, PatternKind, Program, Span, Stmt, StmtKind, TupleElement, TypeName, UnOp,
+        self as ast, Arg, BinOp, Block, Borrows, ChoiceOption, Condition, Expr, ExprKind, Field,
+        FieldValue, Function, GenericParam, Import, ImportPath, Inside, Keeps, MatchArm,
+        Mutability, Name, Pattern, PatternKind, Program, Span, Stmt, StmtKind, TupleElement,
+        TypeName, UnOp,
     },
     parser::parse,
 };
@@ -67,6 +68,7 @@ use crate::ir;
 
 mod calls;
 mod constraints;
+mod control;
 mod errors;
 mod exprs;
 mod functions;
@@ -81,12 +83,13 @@ mod tests;
 mod traits;
 mod types;
 
-use calls::CheckedArgs;
+use calls::{CheckedArgs, has_later_control};
+use control::{Branch, Giver, Used, branches_lack, branching};
 pub use errors::{Borrowed, CheckError, Consumption, MemberKind, Overlap};
-use exprs::{Member, Receiver, Typed, call, needs_type, split};
+use exprs::{Member, Receiver, Typed, call, has_own_type, lacks_type, needs_type, operands, split};
 use overloads::OverloadCall;
 use ownership::{
-    Flow, Kept, Lends, Looped, Matched, Mixed, Part, Path, Place, Step, drop_before,
+    Flow, Kept, Lends, Looped, Matched, Mixed, Move, Part, Path, Place, Step, drop_before,
     field_path_base, is_whole, taken_paths,
 };
 use patterns::{Space, bindings};
@@ -814,6 +817,9 @@ struct FnContext<'a> {
     returns: Option<Type>,
     /// Whether it's a `static fn`, which has no `self`.
     is_static: bool,
+    /// Whether it only works out a top-level value, as `Checker::global_fn`
+    /// says, so it can use other top-level values, but can't return.
+    is_global: bool,
     /// The types of the values declared in it so far, including `self` and
     /// its parameters, which are `None` if they're unknown.
     locals: Vec<Option<Type>>,
@@ -848,6 +854,10 @@ struct FnContext<'a> {
     /// be consumed until those calls are made: locals that aren't parts of
     /// others, and where in them.
     lent: Vec<(usize, Path)>,
+    /// What the calls to `consuming fn`s whose arguments are being checked are
+    /// going to consume once those have been evaluated: locals that aren't
+    /// parts of others.
+    receivers: Vec<usize>,
     /// Where the local is written whose use the read of a field of it, or of
     /// a field of one, being checked, checks instead, as only using that
     /// part of it.
@@ -876,6 +886,40 @@ struct FnContext<'a> {
     /// dropped, which would run it again, but its fields are, as
     /// `Checker::drop_local` says.
     drops_self: bool,
+}
+
+impl<'a> FnContext<'a> {
+    /// The body of the function called `name`, before anything in it has been
+    /// checked, which returns `returns` and borrows nothing.
+    fn new(name: &'a str, full_name: String, returns: Option<Type>) -> Self {
+        Self {
+            name,
+            full_name,
+            returns,
+            is_static: false,
+            is_global: false,
+            locals: vec![],
+            loops: vec![],
+            borrows: None,
+            can_lend: false,
+            returns_tagged: None,
+            sources: Lends::default(),
+            matching: None,
+            borrowed: HashMap::new(),
+            copying_out: None,
+            lent: vec![],
+            receivers: vec![],
+            path_base: None,
+            lends: Lends::default(),
+            flow: Flow::default(),
+            drops: vec![],
+            statement_scope: 0,
+            temps: vec![],
+            stashed: HashMap::new(),
+            mixed: HashMap::new(),
+            drops_self: false,
+        }
+    }
 }
 
 /// A loop that the code being checked is inside.
@@ -1104,6 +1148,13 @@ struct Checker<'a> {
     /// Whether a `Never` has been evaluated since `evaluating` started
     /// checking some expressions.
     evaluated_never: bool,
+    /// The expressions that end functions' bodies but never finish, so the
+    /// functions don't return them, by their files and where they're written.
+    never_tails: HashSet<(usize, Span)>,
+    /// How many `functions` and `callees` there were when the last top-level
+    /// value was checked, since what its initialiser declares and calls isn't
+    /// found again if what needed it first is checked again.
+    declared_once: (usize, usize),
     /// How many `trial`s are running, which check something only to see what
     /// they'd find, and forget its errors.
     trials: usize,
@@ -1591,7 +1642,8 @@ impl<'a> Checker<'a> {
     /// Checks that a file's top-level `binding` can be used here. Top-level
     /// values are outside every function.
     fn top_level(&self, binding: &Binding) -> Result<Binding, LookupError> {
-        if matches!(binding, Binding::Global(_)) && self.cx.current_fn.is_some() {
+        let in_function = self.cx.current_fn.as_ref().is_some_and(|f| !f.is_global);
+        if matches!(binding, Binding::Global(_)) && in_function {
             return Err(LookupError::Captured);
         }
         Ok(binding.clone())

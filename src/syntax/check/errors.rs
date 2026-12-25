@@ -183,6 +183,21 @@ pub enum CheckError {
     },
     /// A function that doesn't return `Unit` can finish without returning.
     MissingReturn { function: String, expected: Type },
+    /// The value of an expression on its own line isn't used, so the line does
+    /// nothing.
+    UnusedValue,
+    /// The blocks of an `if` or `match`, whose keyword it holds, give values of
+    /// different types.
+    BranchTypeMismatch {
+        keyword: &'static str,
+        expected: Type,
+        found: Type,
+    },
+    /// An `if` without an `else` is used as a value, and its block gives one,
+    /// so there isn't one when its condition doesn't hold.
+    IfWithoutElse(Type),
+    /// A `return` is in a top-level value.
+    ReturnOutsideFunction,
     /// A field or method was used that the receiver's type doesn't have.
     NoMember { ty: Type, member: String },
     /// A static function was used that the type doesn't have.
@@ -451,6 +466,10 @@ pub enum CheckError {
     /// part of borrows it, so the call would get a value that no longer
     /// exists.
     ConsumedWhileLent(String),
+    /// A `var` was given a new value by an argument of a call that also uses
+    /// the value it had before, or part of a tuple that does, which would be
+    /// dropped before it's used.
+    AssignedWhileLent(String),
     /// Part of the local `whole`, shown as `name`, was consumed, but `by`,
     /// which gave it, doesn't say where in `whole` it is, so what's left of
     /// `whole` couldn't be dropped.
@@ -830,6 +849,25 @@ impl fmt::Display for CheckError {
                 f,
                 "`{function}` must return a value of type `{expected}` on every path"
             ),
+            Self::UnusedValue => write!(
+                f,
+                "this value isn't used, so it does nothing, and only a call's can be left unused"
+            ),
+            Self::BranchTypeMismatch {
+                keyword,
+                expected,
+                found,
+            } => write!(
+                f,
+                "every block of this `{keyword}` must give the same type, but others give \
+                 `{expected}`, and this gives `{found}`"
+            ),
+            Self::IfWithoutElse(found) => write!(
+                f,
+                "this `if` gives `{found}`, so it needs an `else` to give a value when its \
+                 condition isn't met"
+            ),
+            Self::ReturnOutsideFunction => write!(f, "`return` isn't inside a function"),
             Self::NoStaticFunction { ty, function } => {
                 write!(f, "`{ty}` has no static function `{function}`")
             }
@@ -1251,6 +1289,11 @@ impl fmt::Display for CheckError {
             Self::ConsumedWhileLent(name) => write!(
                 f,
                 "cannot consume `{name}` because the call or tuple it's in also borrows it"
+            ),
+            Self::AssignedWhileLent(name) => write!(
+                f,
+                "cannot assign to `{name}` because the call or tuple it's in uses the value it \
+                 already has"
             ),
             Self::ConsumedUnplaced { name, whole, by } => write!(
                 f,

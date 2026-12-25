@@ -22,6 +22,12 @@ use super::*;
 /// what they compile to.
 pub(super) type CheckedArgs = (Vec<Option<Type>>, Vec<ir::Expr>);
 
+/// Whether any of `args` after the one at `index` can run statements, as
+/// `Expr::has_control` says.
+pub(super) fn has_later_control(args: &[Arg], index: usize) -> bool {
+    args[index + 1..].iter().any(|arg| arg.value.has_control())
+}
+
 impl<'a> Checker<'a> {
     /// Checks calling `value`, of type `ty`, called `name`, with `args`, at
     /// `span`, which calls its `call` from the standard library's `Call`
@@ -32,7 +38,7 @@ impl<'a> Checker<'a> {
         ty: Option<Type>,
         value: ir::Expr,
         name: &str,
-        args: &[Arg],
+        args: &'a [Arg],
         span: Span,
     ) -> Typed {
         let call = ty.as_ref().and_then(|ty| {
@@ -42,6 +48,8 @@ impl<'a> Checker<'a> {
             };
             self.trait_method("Call", "call", ty, span, not_callable)
         });
+        let later = args.iter().any(|arg| arg.value.has_control());
+        let value = self.keep_operand((value, ty.as_ref()), false, later, &mut vec![]);
         // The input is the only parameter of `call`.
         let (input, returns) = match &call {
             Some(call) => {
@@ -65,7 +73,7 @@ impl<'a> Checker<'a> {
             // only known to implement `Tuple`, as a generic type's parameter
             // can be, so the arguments can't build it.
             input => {
-                let found = self.tuple(args, None, Some(span)).ty;
+                let found = self.tuple(&operands(args), None, Some(span)).ty;
                 if let (Some(expected), Some(found)) = (input, found) {
                     let name = name.to_string();
                     let error = CheckError::WrongCallInput {
@@ -147,7 +155,7 @@ impl<'a> Checker<'a> {
         &mut self,
         callee: Callee,
         name: String,
-        args: &[Arg],
+        args: &'a [Arg],
         span: Span,
         expected: Option<&Type>,
     ) -> Typed {
@@ -350,7 +358,7 @@ impl<'a> Checker<'a> {
         &mut self,
         ty: &Type,
         call: GenericCall,
-        overloaded: OverloadCall,
+        overloaded: OverloadCall<'a, '_>,
     ) -> Option<(Callee, String)> {
         match call {
             GenericCall::Static(name) => {
@@ -390,7 +398,7 @@ impl<'a> Checker<'a> {
         &mut self,
         owner: &GenericOwner,
         call: GenericCall,
-        args: &[Arg],
+        args: &'a [Arg],
         span: Span,
         expected: Option<&Type>,
     ) -> Option<Typed> {
@@ -424,6 +432,7 @@ impl<'a> Checker<'a> {
         let mut held = None;
         let mut found = vec![];
         let mut lowered = vec![];
+        let mut kept = vec![];
         let shown = match call {
             GenericCall::Static(function) => format!("`{name}.{function}`"),
             GenericCall::Member { member, method } => format!("`{name}.{member}.{method}`"),
@@ -454,12 +463,16 @@ impl<'a> Checker<'a> {
                 self.lend(&arg.value, ty.as_ref());
                 expr = self.stash(&arg.value, ty.as_ref(), expr);
             }
+            let owns = param.is_some_and(|param| param.consuming);
+            let later = has_later_control(args, index);
+            expr = self.keep_operand((expr, ty.as_ref()), owns, later, &mut kept);
             if let (Some(param), Some(ty)) = (param_ty, &ty) {
                 self.infer_from(param, ty, &mut inferring);
             }
             found.push(ty);
             lowered.push(expr);
         }
+        self.settle(kept);
 
         let made = match (made, type_args(&inferring)) {
             (Some(made), _) => made,
@@ -528,9 +541,9 @@ impl<'a> Checker<'a> {
     /// with what it compiles to.
     pub(super) fn method_call(
         &mut self,
-        receiver: &Expr,
+        receiver: &'a Expr,
         method: &str,
-        args: &[Arg],
+        args: &'a [Arg],
         span: Span,
         expected: Option<&Type>,
     ) -> Typed {
@@ -654,7 +667,7 @@ impl<'a> Checker<'a> {
         (receiver, ty, lowered): (&Expr, Type, ir::Expr),
         function: FnRef,
         name: String,
-        args: &[Arg],
+        args: &'a [Arg],
         span: Span,
         expected: Option<&Type>,
     ) -> Typed {
@@ -674,13 +687,22 @@ impl<'a> Checker<'a> {
             self.lend(receiver, Some(&ty));
             self.stash(receiver, Some(&ty), lowered)
         };
+        // One that's part of a local still is until its arguments have been
+        // evaluated.
+        let mut kept = vec![];
+        let owns = consuming && consumed.is_none();
+        let later = args.iter().any(|arg| arg.value.has_control());
+        let lowered = self.keep_operand((lowered, Some(&ty)), owns, later, &mut kept);
         let callee = Callee::Method {
             function,
             receiver: lowered,
             place: self.lent_place(receiver, Some(&ty)),
         };
         let shown = format!("`{name}`");
-        let called = self.call_callee(callee, name, args, span, expected);
+        let called = self.receiving(consumed.as_ref(), |checker| {
+            checker.call_callee(callee, name, args, span, expected)
+        });
+        self.settle(kept);
         if !consuming {
             self.keep_lent(receiver, index, span);
             return called;
@@ -702,7 +724,7 @@ impl<'a> Checker<'a> {
     pub(super) fn call(
         &mut self,
         callee: &Name,
-        args: &[Arg],
+        args: &'a [Arg],
         span: Span,
         expected: Option<&Type>,
     ) -> Typed {
@@ -718,7 +740,7 @@ impl<'a> Checker<'a> {
                     kind: ExprKind::Var(callee.clone()),
                     span: callee.span,
                 };
-                let Typed { ty, expr } = self.expr(&value);
+                let Typed { ty, expr } = self.variable(callee, callee.span, None);
                 self.lend(&value, ty.as_ref());
                 self.call_value(ty, expr, &name, args, span)
             }
@@ -742,25 +764,31 @@ impl<'a> Checker<'a> {
     /// `function`, and the call borrows the others.
     pub(super) fn args(
         &mut self,
-        args: &[Arg],
+        args: &'a [Arg],
         params: &[ParamSignature],
         function: &str,
     ) -> CheckedArgs {
+        let mut kept = vec![];
         let typed = args.iter().enumerate().map(|(index, arg)| {
             let param = params.get(index);
             let expected = param.and_then(|param| param.ty.as_ref());
-            self.arg(arg, param, expected, function)
+            let later = has_later_control(args, index);
+            self.arg(arg, (param, expected), function, (later, &mut kept))
         });
-        split(typed.collect())
+        let checked = split(typed.collect());
+        self.settle(kept);
+        checked
     }
     /// Checks `arg`, which is used as `param`, if there is one, of `function`,
-    /// as `args` does, where it's expected to be `expected`.
+    /// as `args` does, where it's expected to be `expected`. It's kept as
+    /// `keep_operand` says, where `later` says whether any after it can run
+    /// statements.
     pub(super) fn arg(
         &mut self,
-        arg: &Arg,
-        param: Option<&ParamSignature>,
-        expected: Option<&Type>,
+        arg: &'a Arg,
+        (param, expected): (Option<&ParamSignature>, Option<&Type>),
         function: &str,
+        (later, kept): (bool, &mut Vec<usize>),
     ) -> Typed {
         let mut typed = self.expr_as(&arg.value, expected);
         if param.is_some_and(|param| param.consuming) {
@@ -770,6 +798,8 @@ impl<'a> Checker<'a> {
             let expr = std::mem::replace(&mut typed.expr, ir::Expr::Error);
             typed.expr = self.stash(&arg.value, typed.ty.as_ref(), expr);
         }
+        let owns = param.is_some_and(|param| param.consuming);
+        typed.expr = self.keep_operand((typed.expr, typed.ty.as_ref()), owns, later, kept);
         typed
     }
     /// Checks a call's arguments, whose types are `found`, against the
