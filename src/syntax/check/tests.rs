@@ -9118,10 +9118,21 @@ fn inferred_arguments_take_types_from_those_already_known() {
             }
         }
 
+        group Pair<A, B> {}
+
+        impl Pair {
+            static fn with(first: Self.A, second: Optional<Self.A>, other: Self.B) -> Self {
+                return Self {}
+            }
+        }
+
         fn f() {
             let small: IntU8 = 1
             let a: Box<IntU8> = Box.with(value: small, fallback: Optional.none.new(()))
             let b: Box<IntU8> = Box.with(value: small, fallback: Optional.some.new(1))
+            // Only some of the type's arguments need to be known.
+            let c = Pair.with(first: small, second: Optional.none.new(()), other: true)
+            let d: Pair<IntU8, Bool> = c
         }
         ";
     assert_eq!(check_top(src), Ok(()));
@@ -9141,10 +9152,6 @@ fn rejects_calls_whose_generic_arguments_cannot_be_inferred() {
                 }}
 
                 static fn same(first: Self.A, second: Self.A, other: Self.B) -> Self {{
-                    return Self {{}}
-                }}
-
-                static fn optional(first: Self.A, second: Optional<Self.A>, other: Self.B) -> Self {{
                     return Self {{}}
                 }}
             }}
@@ -9174,9 +9181,6 @@ fn rejects_calls_whose_generic_arguments_cannot_be_inferred() {
                 let m = Box.of(true) == 1
                 let n = ChoiceTag.new(1)
                 let o = Box.missing(1)
-                // Arguments only take types from a generic type once all
-                // of its arguments are known, which needs `other` here.
-                let p = Pair.optional(first: 1, second: Optional.none.new(()), other: true)
             }}
             "
         )),
@@ -9196,7 +9200,6 @@ fn rejects_calls_whose_generic_arguments_cannot_be_inferred() {
             "`ChoiceTag<Int>` can only be used where `Base == some Choice`, but its `Base` is \
              `Int`",
             "the arguments of `Box` can't be inferred here, so they must be given, as in `Box<...>`",
-            "the arguments of `Optional` can't be inferred here, so they must be given, as in `Optional<...>`",
         ]
     );
 }
@@ -12767,6 +12770,154 @@ fn generic_parameters_of_functions_are_inferred_from_calls() {
             "`missingName` is not declared",
         ]
     );
+}
+
+#[test]
+fn members_without_a_type_can_be_given_for_generic_parameters() {
+    let functions = "
+        fn map<T, U>(_ value: Option<T>, by function: Fn<(_: T), U>) -> Option<U> {
+            return .none.new()
+        }
+
+        fn or<T>(_ value: Option<T>, _ other: Option<T>) -> Option<T> {
+            return .none.new()
+        }
+
+        fn unwrap<T>(_ value: Option<T>, or other: T) -> T {
+            return other
+        }
+
+        fn length<T>(of list: List<T>) -> IntU {
+            return list.count
+        }
+
+        fn value<K, V>(of pair: (key: K, small: IntU8, value: Option<V>)) -> Option<V> {
+            return pair.value
+        }
+
+        fn take<T>(_ value: consuming T) {}
+
+        fn double(_ value: Int) -> Int {
+            return value * 2
+        }
+
+        group Both<A, B> {
+            a: Option<A>
+            b: B
+        }
+
+        impl Both {
+            static fn new(_ a: consuming Option<Self.A>, _ b: consuming Self.B) -> Self {
+                return Self { a: a, b: b }
+            }
+
+            static fn same(_ a: Option<Self.A>, _ b: Self.A, _ c: Self.B) {}
+        }
+        ";
+    let check = |body: &str| messages_top(&format!("{functions}\nfn f() {{\n{body}\n}}"));
+    let src = "
+        let some: Option<Int> = map(.some.new(4), by: double)
+        let length: IntU = length(of: .new([1, 2])) + length(of: .new([1]).append(2))
+        let pair: Option<Bool> = value(of: (key: 1, small: 200, value: .some.new(true)))
+        let both: Both<Int, Bool> = Both.new(.some.new(1), true)
+        // What isn't known from it is known from the arguments after it.
+        let none: Option<Int> = map(.none.new(), by: double)
+        let other: Option<Bool> = or(.none.new(), .some.new(true))
+        let list: List<Int> = unwrap(.none.new(), or: List.new([1]))
+        let byte: IntU8 = 1
+        let bytes: Option<IntU8> = or(.some.new(255), .some.new(byte))
+        Both.same(.none.new(), 1, true)
+        ";
+    assert_eq!(check(src), Vec::<String>::new());
+    // Those are only tried early, so they're still evaluated in order.
+    let src = "
+        let list = List<Int>.new()
+        let kept = unwrap(.none.new(), or: list)
+        let count = list.count
+        take(list)
+        let again = unwrap(.none.new(), or: list)
+        let missing = unwrap(.none.new(), or: missingName)
+        ";
+    assert_eq!(
+        check(src),
+        [
+            "cannot use `list` because it was consumed by `take`",
+            "the type of `.none` can't be inferred here, so it must be given, as in `Type.none`",
+            "`missingName` is not declared",
+        ]
+    );
+    let src = "
+        let none = or(.none.new(), .none.new())
+        let unknown = or(.other.new(1), .none.new())
+        take(.some.new(1))
+        take((1, [.none.new()]))
+        let wrong = map(.some.new(true), by: double)
+        let empty = length(of: .new([]))
+        ";
+    let cannot_infer = |member: &str| {
+        format!(
+            "the type of `.{member}` can't be inferred here, so it must be given, as in \
+             `Type.{member}`"
+        )
+    };
+    assert_eq!(
+        check(src),
+        [
+            cannot_infer("none"),
+            cannot_infer("none"),
+            "`Option<_>` has no option or static function `other`".to_string(),
+            cannot_infer("none"),
+            cannot_infer("some"),
+            cannot_infer("none"),
+            "argument `value` of `ChoiceOption<Option<Int>, Int>.new` expects `Int`, found `Bool`"
+                .to_string(),
+            "the type of the elements of `[]` can't be inferred here, so it must be given, as in \
+             `let name: Array<Int, 0> = []`"
+                .to_string(),
+        ]
+    );
+}
+
+#[test]
+fn types_that_double_in_size_are_too_large() {
+    // They get too large to work with long before they're nested too deeply.
+    for src in [
+        "
+        fn grow<T>(_ value: T) {
+            grow((value, value))
+        }
+
+        fn f() {
+            grow(1)
+        }
+        ",
+        "
+        group Box<T> {}
+
+        impl Box {
+            static fn grow() {
+                Box<(_: Self.T, _: Self.T)>.grow()
+            }
+        }
+
+        fn f() {
+            Box<Int>.grow()
+        }
+        ",
+        "
+        choice Tree<T> {
+            leaf
+            next: Option<Tree<(_: T, _: T)>>
+        }
+        ",
+    ] {
+        let messages = messages_top(src);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].contains("...` nests generic types too deeply"),
+            "{messages:?}"
+        );
+    }
 }
 
 #[test]

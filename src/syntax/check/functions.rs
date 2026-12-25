@@ -657,7 +657,8 @@ impl<'a> Checker<'a> {
     /// `name`, which has generic parameters of its own. They're worked out from
     /// what the call returns being used as `expected`, then from the type of
     /// each argument in order, which takes its type from its parameter as far
-    /// as it's known by then. Returns `function` with what they stand for, or
+    /// as it's known by then, though one without a type of its own waits for the
+    /// others, as `infer_ahead` says. Returns `function` with what they stand for, or
     /// `None` if that isn't known, which has been reported, along with what
     /// `Checker::args` does.
     pub(super) fn generic_args(
@@ -679,8 +680,8 @@ impl<'a> Checker<'a> {
         for (index, arg) in args.iter().enumerate() {
             let param = params.get(index);
             let param_ty = param.and_then(|param| param.ty.as_ref());
-            let expected =
-                param_ty.and_then(|ty| self.expected_arg(&arg.value, ty, &inferring, span));
+            self.infer_ahead(args, &params, index, &mut inferring, span);
+            let expected = param_ty.and_then(|ty| self.expected_arg(ty, &inferring, span));
             let checked = self.arg(arg, param, expected.as_ref(), name);
             if let (Some(param), Some(found)) = (param_ty, &checked.ty) {
                 self.infer_from(param, found, &mut inferring);
@@ -709,56 +710,61 @@ impl<'a> Checker<'a> {
             }
         }
     }
-    /// The type that `value`, given for a parameter of type `param`, is
-    /// expected to have, for the code at `span`, or `None` if it uses a generic
-    /// parameter that `inferring` doesn't know yet. How long an array is
-    /// needn't be known if `value` is written as one, since that says.
+    /// The type that an argument for a parameter of type `param` is expected to
+    /// have, for the code at `span`, with a hole for each generic parameter that
+    /// `inferring` doesn't know yet.
     pub(super) fn expected_arg(
         &mut self,
-        value: &Expr,
         param: &Type,
         inferring: &Inferring,
         span: Span,
     ) -> Option<Type> {
-        let mut known = HashMap::new();
-        let mut unknown = vec![];
+        let mut params = HashMap::new();
         for (stand_in, arg) in inferring.stand_ins.iter().zip(&inferring.args) {
-            match arg {
-                Some(arg) => {
-                    known.insert(stand_in.id, arg.clone());
-                }
-                None => unknown.push(stand_in),
-            }
+            let arg = match arg {
+                Some(arg) => arg.clone(),
+                None => self.hole(self.is_value(stand_in)),
+            };
+            params.insert(stand_in.id, arg);
         }
-        if !self.can_expect(value, param, &unknown) {
-            return None;
-        }
-        self.substitute(param, &known, span)
+        self.substitute(param, &params, span)
     }
-    /// Whether `value` can be checked as `param` where the generic parameters
-    /// that `unknown` stand for aren't known, as `expected_arg` says.
-    fn can_expect(&self, value: &Expr, param: &Type, unknown: &[&Type]) -> bool {
-        if !unknown.iter().any(|unknown| self.mentions(param, unknown)) {
-            return true;
-        }
-        match (&value.kind, &self.types[param.id].kind) {
-            (ExprKind::Paren(value), _) => self.can_expect(value, param, unknown),
-            (
-                ExprKind::Array(values),
-                TypeKind::Array {
-                    element: Some(element),
-                    ..
-                },
-            ) => {
-                // Without any values, nothing says what the element is.
-                let mut unknown_in = unknown.iter();
-                !unknown_in.any(|unknown| self.mentions(element, unknown))
-                    || !values.is_empty()
-                        && values
-                            .iter()
-                            .all(|value| self.can_expect(value, element, unknown))
+    /// Adds what the arguments after the one at `index` in `args` show to
+    /// `inferring`, if that one takes its type from its parameter in `params`,
+    /// as `needs_type` says, and the parameter's type isn't known yet. So in
+    /// `map(.none.new(), by: double)`, `double` says what's missing. They're only
+    /// tried, since they're evaluated after it, for the code at `span`.
+    pub(super) fn infer_ahead(
+        &mut self,
+        args: &[Arg],
+        params: &[ParamSignature],
+        index: usize,
+        inferring: &mut Inferring,
+        span: Span,
+    ) {
+        let param_ty = |index: usize| params.get(index).and_then(|param| param.ty.as_ref());
+        let Some(ty) = param_ty(index).filter(|_| needs_type(&args[index].value)) else {
+            return;
+        };
+        // Those with types of their own say more about it than those without.
+        let (without, with): (Vec<_>, Vec<_>) =
+            (index + 1..args.len()).partition(|&later| needs_type(&args[later].value));
+        for later in with.into_iter().chain(without) {
+            if !self
+                .expected_arg(ty, inferring, span)
+                .is_some_and(|ty| self.has_hole(&ty))
+            {
+                return;
             }
-            _ => false,
+            let Some(later_ty) = param_ty(later) else {
+                continue;
+            };
+            let expected = self.expected_arg(later_ty, inferring, span);
+            let value = &args[later].value;
+            let (found, _) = self.trial(|checker| checker.expr_as(value, expected.as_ref()).ty);
+            if let Some(found) = found {
+                self.infer_from(later_ty, &found, inferring);
+            }
         }
     }
 }

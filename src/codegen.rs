@@ -6627,6 +6627,43 @@ mod tests {
     }
 
     #[test]
+    fn members_without_a_type_are_made_for_generic_parameters() {
+        let src = "
+            fn or<T>(_ value: Option<T>, _ other: consuming T) -> Option<T> {
+                if value => .some.new(_) {
+                    return value
+                }
+                return .some.new(other)
+            }
+
+            fn map<T, U>(_ value: Option<T>, by function: Fn<(_: T), U>) -> Option<U> {
+                match value {
+                    .none.new(_) => {
+                        return .none.new()
+                    }
+                    .some.new(let held) => {
+                        return .some.new(function(held))
+                    }
+                }
+            }
+
+            fn double(_ value: Int) -> Int {
+                return value * 2
+            }
+
+            fn main() -> Int {
+                let first = or(.none.new(), List.new([1, 2]))!!.last()!!
+                let second = or(.some.new(List.new([3])), List.new([4]))!!.last()!!
+                require map(.none.new(), by: double) => .none.new(_) else {
+                    return 0
+                }
+                return first * 100 + second * 10 + map(.some.new(4), by: double)!!
+            }
+            ";
+        assert_eq!(run(src), 238);
+    }
+
+    #[test]
     fn trait_functions_can_be_generic() {
         let src = "
             trait Visit {

@@ -427,7 +427,7 @@ impl<'a> Checker<'a> {
             let found = contexts
                 .iter()
                 .flatten()
-                .find(|ty| self.is_made_from(ty, template));
+                .find(|ty| self.is_made_from(ty, template) && !self.has_hole(ty));
             if found.is_none() {
                 self.error(name.span, CheckError::CannotInferGeneric(name.to_string()));
             }
@@ -545,8 +545,7 @@ impl<'a> Checker<'a> {
         if let Some(&id) = self.instance_ids.get(&key) {
             return Some(Type { id, name, parts });
         }
-        let depth = args.iter().map(|arg| self.type_depth(arg.id)).max();
-        self.check_depth(1 + depth.unwrap_or(0), &name, span)?;
+        self.check_nesting(self.nesting_of(args.iter()), &name, span)?;
         // How many elements those of an array hold isn't known until every
         // type has been defined, so `check_array_lengths` checks that.
         let mut is_array = false;
@@ -567,15 +566,23 @@ impl<'a> Checker<'a> {
         self.fill_instances();
         Some(Type { id, name, parts })
     }
-    /// Checks that something generic shown as `name`, which the code at `span`
-    /// uses with arguments that nest types `depth` deep, isn't nested too
-    /// deeply, returning `None` if it is.
-    pub(super) fn check_depth(&mut self, depth: usize, name: &str, span: Span) -> Option<()> {
-        // Arguments nested deeper than this almost certainly mean something
-        // uses itself with ever larger arguments, which would never end.
+    /// Checks that a type shown as `name`, whose `nesting` is given, which the
+    /// code at `span` uses with something generic, isn't too large, returning
+    /// `None` if it is.
+    pub(super) fn check_nesting(
+        &mut self,
+        (depth, size): (usize, usize),
+        name: &str,
+        span: Span,
+    ) -> Option<()> {
+        // Types larger than this almost certainly mean something uses
+        // itself with ever larger arguments, which would never end. Ones that
+        // use the one before more than once, as in `(_: T, _: T)`, get too large to
+        // work with long before they're too deep.
         const MAX_DEPTH: usize = 32;
+        const MAX_SIZE: usize = 4096;
 
-        if depth <= MAX_DEPTH {
+        if depth <= MAX_DEPTH && size <= MAX_SIZE {
             return Some(());
         }
         // The types around it are too deep for the same reason, so it's only
@@ -739,19 +746,58 @@ impl<'a> Checker<'a> {
         }
         Some(ty.clone())
     }
-    /// How deeply the type with `id` nests types made from generic types and
-    /// tuples, which is 0 for other types.
-    pub(super) fn type_depth(&self, id: usize) -> usize {
-        let parts: Vec<_> = match (&self.types[id].instance, self.elements(id)) {
-            (Some((_, args)), _) => args.iter().map(|arg| arg.id).collect(),
-            (None, Some(elements)) => elements.iter().map(|element| element.ty.id).collect(),
-            (None, None) => return 0,
+    /// How deeply `ty` nests types made from generic types and tuples, which is
+    /// 0 for other types, and how many types it's made of altogether, counting
+    /// each as often as it's used.
+    pub(super) fn nesting(&self, ty: &Type) -> (usize, usize) {
+        match (&self.types[ty.id].instance, self.elements(ty.id)) {
+            (Some((_, args)), _) => self.nesting_of(args.iter()),
+            (None, Some(elements)) => self.nesting_of(elements.iter().map(|element| &element.ty)),
+            (None, None) => (0, 1),
+        }
+    }
+    /// The `nesting` of a type made of `types`.
+    fn nesting_of<'t>(&self, types: impl Iterator<Item = &'t Type>) -> (usize, usize) {
+        let (depth, size) = types.fold((0, 1), |(depth, size), ty| {
+            let (part_depth, part_size) = self.nesting(ty);
+            (depth.max(part_depth), size + part_size)
+        });
+        (depth + 1, size)
+    }
+    /// What stands for a type, or an integer if `is_value`, that isn't known
+    /// yet, in the type that an expression is expected to have, as in
+    /// `Option<_>` for the first argument of `map(.some.new(1), by: f)`. It's
+    /// only ever in what's expected, never in the type of an expression.
+    pub(super) fn hole(&mut self, is_value: bool) -> Type {
+        let name = "_".to_string();
+        let ids = match self.holes {
+            Some(ids) => ids,
+            None => {
+                let ids = [TypeKind::Group(vec![]), TypeKind::Value(None)];
+                let ids = ids.map(|kind| self.add_type(name.clone(), self.cx.file, kind));
+                *self.holes.insert(ids)
+            }
         };
-        1 + parts
-            .into_iter()
-            .map(|part| self.type_depth(part))
-            .max()
-            .unwrap_or(0)
+        Type {
+            id: ids[usize::from(is_value)],
+            name,
+            parts: None,
+        }
+    }
+    /// Whether `ty` is a hole, as `hole` says.
+    pub(super) fn is_hole(&self, ty: &Type) -> bool {
+        self.holes.is_some_and(|holes| holes.contains(&ty.id))
+    }
+    /// Whether `ty` is a hole or contains one, so it isn't completely known.
+    pub(super) fn has_hole(&self, ty: &Type) -> bool {
+        if self.holes.is_none() {
+            return false;
+        }
+        let parts = match self.found_args(ty) {
+            Some((_, args)) => args,
+            None => self.element_types(ty),
+        };
+        self.is_hole(ty) || parts.iter().any(|part| self.has_hole(part))
     }
     /// Finds the type called `name`, reporting an error if it can't be found.
     pub(super) fn resolve_named_type(&mut self, name: &Name) -> Option<Type> {
@@ -1086,7 +1132,8 @@ impl<'a> Checker<'a> {
     /// Works out which types `stand_ins` stand for from a value of type
     /// `found` being given where `param`, which can use them, is expected,
     /// adding them to `inferred`. The first type found for one is kept, so
-    /// any others are reported as mismatches.
+    /// any others are reported as mismatches. One that isn't completely known,
+    /// since `found` has holes, isn't added.
     pub(super) fn infer(
         &self,
         param: &Type,
@@ -1095,7 +1142,9 @@ impl<'a> Checker<'a> {
         inferred: &mut [Option<Type>],
     ) {
         if let Some(index) = stand_ins.iter().position(|stand_in| stand_in == param) {
-            inferred[index].get_or_insert_with(|| found.clone());
+            if inferred[index].is_none() && !self.has_hole(found) {
+                inferred[index] = Some(found.clone());
+            }
             return;
         }
         let parts: Vec<(Type, Type)> = match (self.found_args(param), self.found_args(found)) {

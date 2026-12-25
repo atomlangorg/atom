@@ -127,6 +127,19 @@ pub(super) fn has_own_type(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` can't be checked without knowing what it's used as, since it
+/// starts with a member written without a type, or is `[]`, or is made of
+/// something that can't.
+pub(super) fn needs_type(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Paren(value) => needs_type(value),
+        ExprKind::Tuple(values) => values.iter().any(|value| needs_type(&value.value)),
+        // The first says what type the others have.
+        ExprKind::Array(values) => values.first().is_none_or(needs_type),
+        _ => is_implicit(expr),
+    }
+}
+
 impl<'a> Checker<'a> {
     /// Checks `expr`, where no particular type is expected.
     pub(super) fn expr(&mut self, expr: &Expr) -> Typed {
@@ -136,9 +149,13 @@ impl<'a> Checker<'a> {
     /// because of an error that has already been reported, along with what it
     /// compiles to. `expected` is the type it's used as, if that's known,
     /// which integer literals take as their type. It doesn't have to match:
-    /// whatever uses `expr` checks that.
+    /// whatever uses `expr` checks that. It can have holes for what isn't known
+    /// about it yet, as `Checker::hole` says.
     pub(super) fn expr_as(&mut self, expr: &Expr, expected: Option<&Type>) -> Typed {
+        // Only a hole says nothing about it.
+        let expected = expected.filter(|ty| !self.is_hole(ty));
         let typed = self.expr_kind_as(expr, expected);
+        debug_assert!(typed.ty.as_ref().is_none_or(|ty| !self.has_hole(ty)));
         if typed.ty == Some(self.std_type("Never")) {
             self.evaluated_never = true;
         }
@@ -552,11 +569,13 @@ impl<'a> Checker<'a> {
         }
 
         // An element whose type is unknown has already been reported.
+        let is_known = expected.is_some_and(|ty| !self.has_hole(ty));
         let is_expected = expected_elements.is_some_and(|elements| {
-            elements
-                .iter()
-                .zip(&found)
-                .all(|(element, found)| found.as_ref().is_none_or(|found| *found == element.ty))
+            is_known
+                && elements
+                    .iter()
+                    .zip(&found)
+                    .all(|(element, found)| found.as_ref().is_none_or(|found| *found == element.ty))
         });
         let ty = if is_expected {
             expected.cloned()
@@ -618,7 +637,7 @@ impl<'a> Checker<'a> {
         self.view(span, held, steps, &found, &mut lowered);
 
         if values.is_empty() {
-            element = expected_element;
+            element = expected_element.filter(|element| !self.has_hole(element));
             if element.is_none() {
                 self.error(span, CheckError::CannotInferElement);
             }
@@ -658,6 +677,10 @@ impl<'a> Checker<'a> {
         expected: Option<&Type>,
     ) -> Option<Receiver> {
         if let ExprKind::ImplicitType = receiver.kind {
+            // If it has holes, `Checker::inferred_call` has tried to fill them,
+            // so the type is only useful for saying what it doesn't have.
+            let expected = expected
+                .filter(|ty| !self.has_hole(ty) || self.static_member(ty, member).is_none());
             let Some(ty) = expected else {
                 let error = CheckError::CannotInferImplicitType(member.to_string());
                 self.error(receiver.span, error);

@@ -586,6 +586,16 @@ impl fmt::Display for MemberKind {
     }
 }
 
+/// `name`, without the end of it if it's too long to read.
+fn shortened(name: &str) -> String {
+    const MAX_CHARS: usize = 100;
+
+    match name.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}...", &name[..end]),
+        None => name.to_string(),
+    }
+}
+
 /// Formats `items` as "`a`", "`a` and `b`", or "`a`, `b` and `c`", using
 /// `conjunction` in place of "and".
 fn quoted_list(items: &[String], conjunction: &str) -> String {
@@ -1066,7 +1076,8 @@ impl fmt::Display for CheckError {
             ),
             Self::GenericTooDeep(ty) => write!(
                 f,
-                "`{ty}` nests generic types too deeply, which usually means something generic uses itself with different arguments"
+                "`{}` nests generic types too deeply, which usually means something generic uses itself with different arguments",
+                shortened(ty)
             ),
             Self::GenericInFunction(name) => write!(
                 f,

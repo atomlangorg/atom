@@ -262,14 +262,16 @@ impl<'a> Checker<'a> {
         let expr = self.project((expr, returns.as_ref()), lends, &given, &name, span);
         Typed { ty: returns, expr }
     }
-    /// The generic type that `receiver` names without its arguments, as an
-    /// index into `templates`, along with its name and what's called on it,
-    /// if `method` is called on it or on one of its static members.
+    /// The generic type that `receiver` names without its arguments, along with
+    /// what's called on it, if `method` is called on it or on one of its static
+    /// members. A type that isn't written, as in `.some.new(1)`, is `expected`,
+    /// which is only one if it has holes.
     pub(super) fn generic_call<'e>(
         &mut self,
         receiver: &'e Expr,
         method: &'e str,
-    ) -> Option<(&'e Name, usize, GenericCall<'e>)> {
+        expected: Option<&Type>,
+    ) -> Option<(GenericOwner, GenericCall<'e>)> {
         let (owner, call) = match &receiver.kind {
             ExprKind::Field {
                 receiver: owner,
@@ -283,13 +285,30 @@ impl<'a> Checker<'a> {
             ),
             _ => (receiver, GenericCall::Static(method)),
         };
-        let ExprKind::Var(name) = &owner.kind else {
-            return None;
+        let owner = match &owner.kind {
+            ExprKind::Var(name) => match self.lookup(name) {
+                Ok(Binding::Generic(template)) => GenericOwner {
+                    name: name.clone(),
+                    template,
+                    implicit: None,
+                },
+                _ => return None,
+            },
+            ExprKind::ImplicitType => {
+                let ty = expected.filter(|ty| self.has_hole(ty))?;
+                let (template, _) = self.found_args(ty)?;
+                GenericOwner {
+                    name: Name {
+                        span: owner.span,
+                        ..Name::new(self.templates[template].name)
+                    },
+                    template,
+                    implicit: Some(ty.clone()),
+                }
+            }
+            _ => return None,
         };
-        let Ok(Binding::Generic(template)) = self.lookup(name) else {
-            return None;
-        };
-        Some((name, template, call))
+        Some((owner, call))
     }
     /// The signature of what `call` calls on `ty` with `args`, if it has it,
     /// without compiling anything, for the code at `span`. If `ty` has
@@ -360,23 +379,27 @@ impl<'a> Checker<'a> {
             }
         }
     }
-    /// Checks a call to what `call` calls on the generic type called `name`,
-    /// at `template` in `templates`, working out its arguments from what the
-    /// call returns being `expected`, and from the types of `args`. Each of
-    /// `args` is checked once, in order, so once every argument of the type
-    /// is known, the rest take their types from its parameters, as in any
-    /// other call. What it calls can have generic parameters of its own, which
+    /// Checks a call to what `call` calls on the generic type `owner`, working
+    /// out its arguments from what the call returns being `expected`, and from
+    /// the types of `args`. Each of `args` is checked in order, taking its type
+    /// from its parameter as far as it's known by then, as `generic_args` does.
+    /// What it calls can have generic parameters of its own, which
     /// are worked out along with them. Returns `None` without checking anything
     /// if the generic type has nothing that `call` calls.
     pub(super) fn inferred_call(
         &mut self,
-        name: &Name,
-        template: usize,
+        owner: &GenericOwner,
         call: GenericCall,
         args: &[Arg],
         span: Span,
         expected: Option<&Type>,
     ) -> Option<Typed> {
+        let GenericOwner {
+            name,
+            template,
+            implicit,
+        } = owner;
+        let template = *template;
         let generic = self.templates[template].generic.clone()?;
         let declared = self.generic_signature(&generic, call, args, span)?;
         // The type's arguments, then what it calls's own.
@@ -390,6 +413,9 @@ impl<'a> Checker<'a> {
         let type_args = |inferring: &Inferring| -> Option<Vec<_>> {
             inferring.args[..count].iter().cloned().collect()
         };
+        if let Some(ty) = implicit {
+            self.infer_from(&generic, ty, &mut inferring);
+        }
         if let (Some(returns), Some(expected)) = (&declared.returns, expected) {
             self.infer_from(returns, expected, &mut inferring);
         }
@@ -403,6 +429,7 @@ impl<'a> Checker<'a> {
             GenericCall::Member { member, method } => format!("`{name}.{member}.{method}`"),
         };
         for (index, arg) in args.iter().enumerate() {
+            self.infer_ahead(args, &declared.params, index, &mut inferring, span);
             if made.is_none()
                 && let Some(args) = type_args(&inferring)
             {
@@ -410,14 +437,13 @@ impl<'a> Checker<'a> {
             }
             let param = declared.params.get(index);
             let param_ty = param.and_then(|param| param.ty.as_ref());
-            let expected = match made.clone().flatten() {
-                Some(ty) if declared.generics.params.is_empty() => {
-                    self.param_type(&ty, call, args, index, span)
+            let expected = match &made {
+                Some(Some(ty)) if declared.generics.params.is_empty() => {
+                    self.param_type(ty, call, args, index, span)
                 }
-                Some(_) => {
-                    param_ty.and_then(|ty| self.expected_arg(&arg.value, ty, &inferring, span))
-                }
-                None => None,
+                // It can't be made, which has been reported.
+                Some(None) => None,
+                _ => param_ty.and_then(|ty| self.expected_arg(ty, &inferring, span)),
             };
             let Typed { ty, mut expr } = self.expr_as(&arg.value, expected.as_ref());
             if declared.builds_choice() && args.len() == 1 {
@@ -441,7 +467,12 @@ impl<'a> Checker<'a> {
             (None, None) => {
                 // An unknown argument has been reported, and may be why.
                 if found.iter().all(Option::is_some) {
-                    self.error(name.span, CheckError::CannotInferGeneric(name.to_string()));
+                    let (GenericCall::Static(member) | GenericCall::Member { member, .. }) = call;
+                    let error = match implicit {
+                        Some(_) => CheckError::CannotInferImplicitType(member.to_string()),
+                        None => CheckError::CannotInferGeneric(name.to_string()),
+                    };
+                    self.error(name.span, error);
                 }
                 return Some(Typed::UNKNOWN);
             }
@@ -506,8 +537,8 @@ impl<'a> Checker<'a> {
         self.forget_call(span);
         // A generic type's name can leave out its arguments when they can be
         // worked out from the call.
-        if let Some((name, template, call)) = self.generic_call(receiver, method)
-            && let Some(typed) = self.inferred_call(name, template, call, args, span, expected)
+        if let Some((owner, call)) = self.generic_call(receiver, method, expected)
+            && let Some(typed) = self.inferred_call(&owner, call, args, span, expected)
         {
             return typed;
         }

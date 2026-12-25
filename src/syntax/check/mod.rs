@@ -83,7 +83,7 @@ mod types;
 
 use calls::CheckedArgs;
 pub use errors::{Borrowed, CheckError, Consumption, MemberKind, Overlap};
-use exprs::{Member, Receiver, Typed, call, split};
+use exprs::{Member, Receiver, Typed, call, needs_type, split};
 use overloads::OverloadCall;
 use ownership::{
     Flow, Kept, Lends, Looped, Matched, Mixed, Part, Path, Place, Step, drop_before,
@@ -459,6 +459,18 @@ impl StaticMember {
             Self::Option(_) => MemberKind::Option,
         }
     }
+}
+
+/// The generic type that something's called on without all of its arguments
+/// being known.
+struct GenericOwner {
+    /// Its name, where it's written, or where it's left out.
+    name: Name,
+    /// Its index in `Checker::templates`.
+    template: usize,
+    /// What's known of the type, with holes for the arguments that aren't, if
+    /// its name is left out, as in `.some.new(1)`.
+    implicit: Option<Type>,
 }
 
 /// What's called on a generic type whose name leaves out its arguments, so
@@ -1112,6 +1124,10 @@ struct Checker<'a> {
     /// The `id` of the `TypeKind::Value` for each integer given to a generic
     /// type.
     value_ids: HashMap<u64, usize>,
+    /// The `id`s of the types that stand for what isn't known yet in what's
+    /// expected of an expression, as `Checker::hole` says: one for a type, and
+    /// one for an integer.
+    holes: Option<[usize; 2]>,
     errors: Vec<FileError>,
 }
 

@@ -655,7 +655,7 @@ impl<'a> Checker<'a> {
             .map(|arg| self.substitute(arg, params, span))
             .collect::<Option<Vec<_>>>()?;
         for arg in &args {
-            self.check_depth(self.type_depth(arg.id), &arg.name, span)?;
+            self.check_nesting(self.nesting(arg), &arg.name, span)?;
         }
         let function = self.constrained_callee(
             FnRef {
