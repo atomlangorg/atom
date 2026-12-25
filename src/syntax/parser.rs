@@ -641,12 +641,17 @@ where
         .ignore_then(comma_list(field_value, Token::LBrace, Token::RBrace))
         .map(ExprKind::Construct);
 
+    // The `.` of a member can start a new line, so that a chain of calls can
+    // have one per line. A statement starting with `.member` could never have
+    // its type worked out, so it always continues the line before it instead.
+    let line_breaks = just(Token::Newline).repeated();
+
     // `Optional<Int>` before a `.`, as in `Optional<Int>.none`. In `a < b`,
     // there's no `>` and `.`, so it's a comparison.
     let generic_type = type_path
         .clone()
         .then(type_args.clone())
-        .then_ignore(just(Token::Dot).rewind())
+        .then_ignore(line_breaks.clone().then(just(Token::Dot)).rewind())
         .map(|(name, args)| ExprKind::GenericType { name, args });
 
     let self_value = just(Token::SelfValue).to(ExprKind::SelfValue);
@@ -658,8 +663,8 @@ where
         .ignore_then(ident)
         .then(args.clone().or_not())
         .map_with(|member, e| (member, Span::from(e.span())));
-    let suffix = member
-        .clone()
+    let suffix = line_breaks
+        .ignore_then(member.clone())
         .map(|((name, args), span)| (Suffix::Member(name, args), span))
         .or(just(Token::BangBang).map_with(|_, e| (Suffix::Assume, Span::from(e.span()))));
     let with_suffixes = |atom: Boxed<'tok, 'tok, I, Expr, Extra<'tok, 'src>>| {
@@ -2056,6 +2061,61 @@ mod tests {
                 vec![]
             )))])
         );
+    }
+
+    #[test]
+    fn members_can_start_a_new_line() {
+        for (src, same_line) in [
+            ("a\n.b", "a.b"),
+            ("a\n.f(1)\n.g()!!\n.b", "a.f(1).g()!!.b"),
+            ("a // One.\n\n// Two.\n/*\n*/ .f()", "a.f()"),
+            ("List<Int>\n.new()\n.append(1)", "List<Int>.new().append(1)"),
+            ("[1, 2]\n.first()", "[1, 2].first()"),
+            // It's still part of the last value, rather than the whole line.
+            ("1 + -a\n.f()", "1 + -a.f()"),
+            ("f(a\n.b, .c)", "f(a.b, .c)"),
+        ] {
+            assert_eq!(parse_expr(src), parse_expr(same_line), "{src:?}");
+        }
+        assert_eq!(
+            parse_body(
+                "
+                let x = a
+                    .f()
+                    .g()
+                x.h()
+                    .i()
+                // The `.` of a pattern isn't after a value.
+                match x
+                    .j {
+                    .k.new(_) => {
+                        f()
+                    }
+
+                    .l.new(_) => {}
+                }
+                return x
+                    .m()
+                "
+            ),
+            parse_body(
+                "
+                let x = a.f().g()
+                x.h().i()
+                match x.j {
+                    .k.new(_) => {
+                        f()
+                    }
+                    .l.new(_) => {}
+                }
+                return x.m()
+                "
+            ),
+        );
+        // Only a `.` continues the line before it.
+        for src in ["a.\nb()", "a.f\n()", "a.f()\n!!", "x = 1\n+ 2"] {
+            assert!(parse_body(src).is_err(), "{src:?} should not parse");
+        }
     }
 
     #[test]
@@ -6168,7 +6228,6 @@ mod tests {
             "user.age",
             "x = a.b.",
             "x = a.1",
-            "x = a.b\n.c",
         ] {
             assert!(parse_body(src).is_err(), "{src:?} should not parse");
         }
