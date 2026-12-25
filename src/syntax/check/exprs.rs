@@ -131,12 +131,19 @@ pub(super) fn has_own_type(expr: &Expr) -> bool {
 /// starts with a member written without a type, or is `[]`, or is made of
 /// something that can't.
 pub(super) fn needs_type(expr: &Expr) -> bool {
+    lacks_type(expr, is_implicit)
+}
+
+/// Whether `expr` takes some of its type from what it's used as, where
+/// `lacks` says whether something that isn't made of other values does. An
+/// array only does if all of its elements do, since any other says what type
+/// they have.
+fn lacks_type(expr: &Expr, lacks: fn(&Expr) -> bool) -> bool {
     match &expr.kind {
-        ExprKind::Paren(value) => needs_type(value),
-        ExprKind::Tuple(values) => values.iter().any(|value| needs_type(&value.value)),
-        // The first says what type the others have.
-        ExprKind::Array(values) => values.first().is_none_or(needs_type),
-        _ => is_implicit(expr),
+        ExprKind::Paren(value) => lacks_type(value, lacks),
+        ExprKind::Tuple(values) => values.iter().any(|value| lacks_type(&value.value, lacks)),
+        ExprKind::Array(values) => values.iter().all(|value| lacks_type(value, lacks)),
+        _ => lacks(expr),
     }
 }
 
@@ -598,13 +605,36 @@ impl<'a> Checker<'a> {
         };
         Typed { ty, expr }
     }
+    /// The type of the elements of an array of `values`, if the first of them
+    /// takes its type from what it's used as, and what's `expected` of them
+    /// doesn't say all of it, but one after it does. So in `[1, byte]`, `1` has
+    /// the type of `byte`. Those are only tried, since they're evaluated after
+    /// it.
+    fn element_ahead(&mut self, values: &[Expr], expected: Option<&Type>) -> Option<Type> {
+        let (first, rest) = values.split_first()?;
+        let lacks = |value: &Expr| lacks_type(value, |value| !has_own_type(value));
+        if !lacks(first) || expected.is_some_and(|ty| !self.has_hole(ty)) {
+            return None;
+        }
+        // One without a type of its own can still have one with what's
+        // expected, but only says more than the first if that can't.
+        let (without, with): (Vec<_>, Vec<_>) = rest.iter().partition(|value| lacks(value));
+        let without = without.into_iter().filter(|_| needs_type(first));
+        with.into_iter()
+            .chain(without)
+            .find_map(|value| self.trial(|checker| checker.expr_as(value, expected).ty).0)
+    }
     /// Checks an array of `values`, written at `span`, which is an `Array` from
     /// the standard library. Its elements take their type from those of
     /// `expected`, if that's an array too, and otherwise from the first of
-    /// them, and must all have the same type. Like a tuple, it consumes them,
+    /// them that has a type of its own, as `element_ahead` says, and must all
+    /// have the same type. Like a tuple, it consumes them,
     /// or only borrows them, as `hold` says.
     fn array(&mut self, values: &[Expr], expected: Option<&Type>, span: Span) -> Typed {
         let expected_element = expected.and_then(|ty| self.array_element(ty, span));
+        let expected_element = self
+            .element_ahead(values, expected_element.as_ref())
+            .or(expected_element);
         let mut element: Option<Type> = None;
         let mut has_error = false;
         let mut held = vec![];

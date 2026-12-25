@@ -12412,6 +12412,67 @@ fn array_elements_must_match_their_type() {
 }
 
 #[test]
+fn array_elements_can_take_their_type_from_later_ones() {
+    let functions = "
+        fn last<T, let count: IntU>(of values: Array<Option<T>, count>) -> Option<T> {
+            return .none.new()
+        }
+
+        fn take<T>(_ value: consuming T) {}
+        ";
+    let check = |body: &str| messages_top(&format!("{functions}\nfn f() {{\n{body}\n}}"));
+    let src = "
+        let byte: IntU8 = 1
+        let some = Option.some.new(true)
+        let bytes: Array<IntU8, 3> = [1, 255, byte]
+        let taken = [2, 3 + 4, byte]
+        let same: Array<IntU8, 3> = taken
+        let options = [.none.new(), .some.new(false), some]
+        let sameOptions: Array<Option<Bool>, 3> = options
+        let nested = [[1, 2], [byte, 3]]
+        let sameNested: Array<Array<IntU8, 2>, 2> = nested
+        let pairs = [(1, .none.new()), (2, some)]
+        // What's expected of them can say part of it.
+        let given: Option<Int> = last(of: [.none.new(), .some.new(1)])
+        let list: List<Option<List<Int>>> = List.new([.none.new(), .some.new(List.new([1]))])
+        let inferred = List.new([.none.new(), some])
+        let sameList: List<Option<Bool>> = inferred
+        ";
+    assert_eq!(check(src), [""; 0]);
+    // They're still evaluated in order.
+    let src = "
+        let list = List.new([1])
+        let lists = [.none.new(), Option.some.new(list)]
+        let count = list.count
+        let other = List.new([1])
+        take(other)
+        let more = [.none.new(), Option.some.new(other)]
+        let mixed = [1, true]
+        let unknown = [.none.new(), .some.new(1)]
+        let missing = [1, missingName]
+        ";
+    let cannot_infer = |member: &str| {
+        format!(
+            "the type of `.{member}` can't be inferred here, so it must be given, as in \
+             `Type.{member}`"
+        )
+    };
+    assert_eq!(
+        check(src),
+        [
+            "cannot use `list` because it was consumed by `Option.some.new`".to_string(),
+            "cannot use `other` because it was consumed by `take`".to_string(),
+            "every element of an array must have the same type, but this is `Bool` and the first \
+             is `Int`"
+                .to_string(),
+            cannot_infer("none"),
+            cannot_infer("some"),
+            "`missingName` is not declared".to_string(),
+        ]
+    );
+}
+
+#[test]
 fn arrays_can_only_be_written_with_square_brackets() {
     let src = "
         impl Array {

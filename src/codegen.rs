@@ -6222,6 +6222,28 @@ mod tests {
     }
 
     #[test]
+    fn array_elements_can_take_their_type_from_later_ones() {
+        let src = "
+            fn next(_ list: consuming List<Int>) -> Option<List<Int>> {
+                return .some.new(list.append(9))
+            }
+
+            fn main() -> Int {
+                let byte: IntU8 = 3
+                let bytes = [200, byte]
+                let lists = List.new([.none.new(), .some.new(List.new([4])), next(List.new([5]))])
+                require lists.first()!! => .none.new(_) else {
+                    return 0
+                }
+                let middle = lists.element(at: 1)!!!!.first()!!
+                let last = lists.last()!!!!.last()!!
+                return Int.new(bytes.first()!!) * 100 + middle * 10 + last
+            }
+            ";
+        assert_eq!(run(src), 20049);
+    }
+
+    #[test]
     fn arrays_can_have_no_elements() {
         let src = "
             fn main() -> Int {
