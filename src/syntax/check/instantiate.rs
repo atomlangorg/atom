@@ -184,7 +184,9 @@ impl<'a> Checker<'a> {
         let mut state = Instantiating::default();
         let root = (0, Span::default());
         for index in 0..self.functions.len() {
-            if self.generics_of(index).is_empty() {
+            // One that was only declared by a `trial` can have mistakes.
+            let is_checked = self.lowered_functions[index].is_some();
+            if is_checked && self.generics_of(index).is_empty() {
                 state.index(
                     FnRef {
                         index,
@@ -427,6 +429,11 @@ impl<'a> Checker<'a> {
                 self.instantiate_expr(receiver, params, state)?;
             }
             ir::Expr::Stash { value, .. } => self.instantiate_expr(value, params, state)?,
+            ir::Expr::Block { stmts, value } => {
+                self.instantiate_block(stmts, params, state)?;
+                self.instantiate_expr(value, params, state)?;
+            }
+            ir::Expr::Unreachable(ty) => *ty = self.concrete(*ty, params, state)?,
             ir::Expr::GenericValue {
                 receiver,
                 ty,

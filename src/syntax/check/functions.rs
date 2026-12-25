@@ -196,9 +196,6 @@ impl<'a> Checker<'a> {
         let outer_scope_start =
             std::mem::replace(&mut self.cx.fn_scope_start, self.cx.scopes.len());
         let outer_fn = self.cx.current_fn.replace(FnContext {
-            name,
-            full_name: full_name.clone(),
-            returns: returns.clone(),
             is_static: matches!(kind, FnKind::Static(_)),
             // Parsing only lets a method that borrows `self` return
             // `borrowing`, whose `self` is what it returns part of.
@@ -206,21 +203,8 @@ impl<'a> Checker<'a> {
             can_lend: self.can_lend(index),
             returns_tagged: returns_tagged.clone(),
             sources,
-            matching: None,
-            locals: vec![],
-            loops: vec![],
-            borrowed: HashMap::new(),
-            copying_out: None,
-            lent: vec![],
-            path_base: None,
-            lends: Lends::default(),
-            flow: Flow::default(),
-            drops: vec![],
-            statement_scope: 0,
-            temps: vec![],
-            stashed: HashMap::new(),
-            mixed: HashMap::new(),
             drops_self: self.drop_fns.contains(&index),
+            ..FnContext::new(name, full_name.clone(), returns.clone())
         });
         self.enter_scope();
         let scope = self.cx.scopes.last_mut().expect("entered above");
@@ -266,7 +250,13 @@ impl<'a> Checker<'a> {
         }
         self.cx.current_fn.as_mut().expect("set above").borrowed = borrowed;
         let param_count = self.cx.current_fn.as_ref().expect("set above").locals.len();
-        let (mut lowered, returns_always) = self.stmts(body);
+        // If it's a single expression, it returns its value, unless it returns
+        // `Unit`, when that isn't used, so it can be any type.
+        let used = match &returns {
+            Some(returns) if *returns == self.std_type("Unit") => Used::Unused,
+            _ => Used::Returned,
+        };
+        let (mut lowered, returns_always) = self.body(body, used);
         // Its parameters, and the values declared at its top level, are
         // dropped before it finishes without a `return`, which drops them
         // itself.
@@ -280,7 +270,7 @@ impl<'a> Checker<'a> {
         self.cx.impl_aliases = outer_impl_aliases;
         self.cx.constraints = outer_constraints;
 
-        // A `Unit` function can finish without an explicit `return`.
+        // A `Unit` function can finish without returning anything.
         if !returns_always {
             match &returns {
                 Some(expected) if *expected != self.std_type("Unit") => {
@@ -309,6 +299,75 @@ impl<'a> Checker<'a> {
                 body: ir::Body::Stmts(lowered),
             });
         lends
+    }
+    /// Checks a top-level value called `name`, declared at `span` with `value`
+    /// and the type `type_name`, if it has one, as `decl_type` does, where
+    /// `value` has control flow in it, which needs a function to run in. So it's
+    /// the result of a function of its own, which is called when the program
+    /// starts.
+    pub(super) fn global_fn(
+        &mut self,
+        name: &'a str,
+        type_name: Option<&TypeName>,
+        value: &'a Expr,
+        span: Span,
+    ) -> Typed {
+        let full_name = self.full_name(name);
+        self.cx.current_fn = Some(FnContext {
+            is_global: true,
+            ..FnContext::new(name, full_name.clone(), None)
+        });
+        self.enter_scope();
+        let ((Typed { ty, expr }, _), dropped, never) = self.in_statement(|checker| {
+            checker
+                .evaluating(|checker| checker.decl_type((Mutability::Let, name), type_name, value))
+        });
+        let result = self.push_local(ty.clone());
+        let mut lowered = vec![ir::Stmt::Assign {
+            local: result,
+            value: expr,
+        }];
+        lowered.extend(dropped);
+        lowered.extend(self.exit_scope(never));
+        if !never {
+            lowered.push(ir::Stmt::Return(ir::Expr::Local(result)));
+        }
+        let function = self.cx.current_fn.take().expect("set above");
+        let locals: Option<_> = function
+            .locals
+            .into_iter()
+            .map(|ty| ty.map(|ty| ty.id))
+            .collect();
+        let made = locals
+            .zip(ty.as_ref())
+            .map(|(locals, returns)| ir::Function {
+                name: full_name.clone(),
+                locals,
+                params: 0,
+                returns: returns.id,
+                body: ir::Body::Stmts(lowered),
+            });
+        self.functions.push(Signature {
+            name: full_name,
+            params: vec![],
+            returns: ty.clone(),
+            template: None,
+            generics: Generics::default(),
+            constraints: None,
+            consuming: false,
+            borrows: None,
+            keeps: None,
+        });
+        self.lowered_functions.push(made);
+        let index = self.functions.len() - 1;
+        let function = self.callee(self.own_fn(index), span);
+        Typed {
+            ty,
+            expr: ir::Expr::Call {
+                function,
+                args: vec![],
+            },
+        }
     }
     /// Records the primitive function called `name` at `index` in
     /// `functions`, such as `exit`, or `and` from an `impl` of the type
@@ -665,7 +724,7 @@ impl<'a> Checker<'a> {
         &mut self,
         function: &FnRef,
         name: &str,
-        args: &[Arg],
+        args: &'a [Arg],
         expected: Option<&Type>,
         span: Span,
     ) -> (Option<FnRef>, CheckedArgs) {
@@ -677,17 +736,21 @@ impl<'a> Checker<'a> {
             self.infer_from(returns, expected, &mut inferring);
         }
         let mut typed = vec![];
+        let mut kept = vec![];
         for (index, arg) in args.iter().enumerate() {
             let param = params.get(index);
             let param_ty = param.and_then(|param| param.ty.as_ref());
             self.infer_ahead(args, &params, index, &mut inferring, span);
             let expected = param_ty.and_then(|ty| self.expected_arg(ty, &inferring, span));
-            let checked = self.arg(arg, param, expected.as_ref(), name);
+            let later = has_later_control(args, index);
+            let param = (param, expected.as_ref());
+            let checked = self.arg(arg, param, name, (later, &mut kept));
             if let (Some(param), Some(found)) = (param_ty, &checked.ty) {
                 self.infer_from(param, found, &mut inferring);
             }
             typed.push(checked);
         }
+        self.settle(kept);
         let checked = split(typed);
         if args.len() != params.len() {
             let error = CheckError::WrongArgumentCount {
@@ -736,7 +799,7 @@ impl<'a> Checker<'a> {
     /// tried, since they're evaluated after it, for the code at `span`.
     pub(super) fn infer_ahead(
         &mut self,
-        args: &[Arg],
+        args: &'a [Arg],
         params: &[ParamSignature],
         index: usize,
         inferring: &mut Inferring,

@@ -30,8 +30,8 @@ use super::*;
 
 /// A call to one of the functions that share a name.
 #[derive(Clone, Copy)]
-pub(super) struct OverloadCall<'e> {
-    pub(super) args: &'e [Arg],
+pub(super) struct OverloadCall<'a, 'e> {
+    pub(super) args: &'a [Arg],
     /// The types of `args`, if they've already been checked.
     pub(super) found: Option<&'e [Option<Type>]>,
     /// What the call is used as, if that's known.
@@ -52,7 +52,7 @@ impl<'a> Checker<'a> {
         ty: &Type,
         name: &str,
         is_static: bool,
-        call: OverloadCall,
+        call: OverloadCall<'a, '_>,
     ) -> Option<FnRef> {
         let OverloadCall {
             args, found, span, ..
@@ -271,7 +271,7 @@ impl<'a> Checker<'a> {
     /// Checks `args` for their own errors, unless they've already been
     /// checked, which is when `found` is given, since none of the functions
     /// they could be for were chosen.
-    fn check_unchosen(&mut self, found: Option<&[Option<Type>]>, args: &[Arg]) {
+    fn check_unchosen(&mut self, found: Option<&[Option<Type>]>, args: &'a [Arg]) {
         if found.is_none() {
             self.args(args, &[], "");
         }
@@ -282,27 +282,18 @@ impl<'a> Checker<'a> {
     pub(super) fn trial<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> (T, bool) {
         let start = self.errors.len();
         let evaluated_never = self.evaluated_never;
-        // What it consumes is forgotten too, and so are the values it
-        // stashes.
-        let flow = self.cx.current_fn.as_ref().map(|function| {
-            let stashing = (function.drops.clone(), function.temps.len());
-            (function.flow.clone(), stashing, function.stashed.clone())
-        });
-        let lent = self.lent_count();
+        // So is what it does in the function it's in, such as what it
+        // consumes or where it leaves a loop, and what it declares.
+        let function = self.cx.current_fn.clone();
+        let (functions, callees) = (self.functions.len(), self.callees.len());
         self.trials += 1;
         let checked = check(self);
         self.trials -= 1;
         let failed = self.errors.len() > start;
         self.errors.truncate(start);
         self.evaluated_never = evaluated_never;
-        if let Some((flow, (drops, temps), stashed)) = flow {
-            self.set_flow(flow);
-            let function = self.function();
-            function.drops = drops;
-            function.temps.truncate(temps);
-            function.stashed = stashed;
-        }
-        self.forget_lent(lent);
+        self.cx.current_fn = function;
+        self.undeclare(functions, callees);
         if self.trials == 0 {
             let kept = std::mem::take(&mut self.kept);
             self.errors.extend(kept);

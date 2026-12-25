@@ -95,6 +95,14 @@ fn fold_binary<'src, I: Input<'src>, E: ParserExtra<'src, I>>(
     }
 }
 
+/// `expr` on its own line.
+fn expr_stmt(expr: Expr) -> Stmt {
+    Stmt {
+        span: expr.span,
+        kind: StmtKind::Expr(expr),
+    }
+}
+
 /// What's written straight after a value, and binds tighter than any operator
 /// before or between values.
 #[derive(Debug, Clone)]
@@ -594,118 +602,6 @@ where
         Token::Bool(b) => ExprKind::Bool(b),
     };
 
-    // `label: value` or just `value`.
-    let arg = ident
-        .then_ignore(just(Token::Colon))
-        .or_not()
-        .then(expr.clone())
-        .map_with(|(label, value), e| Arg {
-            label,
-            value,
-            span: Span::from(e.span()),
-        });
-    let args = comma_list(arg, Token::LParen, Token::RParen);
-
-    // A name followed by arguments is a call, otherwise it's a variable.
-    let name_or_call = name
-        .clone()
-        .then(args.clone().or_not())
-        .map(|(name, args)| match args {
-            Some(args) => ExprKind::Call { callee: name, args },
-            None => ExprKind::Var(name),
-        });
-
-    // `(value)` is a value in brackets, or a tuple with one unlabelled
-    // element, which the checker decides. Anything else in brackets, such as
-    // `()`, `(x: 1)` or `(1, 2)`, is a tuple.
-    let parenthesised = args.clone().map(|mut values| match &values[..] {
-        [Arg { label: None, .. }] => ExprKind::Paren(Box::new(values.remove(0).value)),
-        _ => ExprKind::Tuple(values),
-    });
-
-    // `[value, ...]`, whose values have no labels.
-    let array = comma_list(expr.clone(), Token::LBracket, Token::RBracket).map(ExprKind::Array);
-
-    // `Self { field: value, ... }`. Every field must be labelled. Only `Self`
-    // can be constructed, so in `if done { ... }`, the `{` always starts the
-    // `if`'s block.
-    let field_value = ident
-        .then_ignore(just(Token::Colon))
-        .then(expr.clone())
-        .map_with(|(name, value), e| FieldValue {
-            name,
-            value,
-            span: Span::from(e.span()),
-        });
-    let construct = just(Token::SelfType)
-        .ignore_then(comma_list(field_value, Token::LBrace, Token::RBrace))
-        .map(ExprKind::Construct);
-
-    // The `.` of a member can start a new line, so that a chain of calls can
-    // have one per line. A statement starting with `.member` could never have
-    // its type worked out, so it always continues the line before it instead.
-    let line_breaks = just(Token::Newline).repeated();
-
-    // `Optional<Int>` before a `.`, as in `Optional<Int>.none`. In `a < b`,
-    // there's no `>` and `.`, so it's a comparison.
-    let generic_type = type_path
-        .clone()
-        .then(type_args.clone())
-        .then_ignore(line_breaks.clone().then(just(Token::Dot)).rewind())
-        .map(|(name, args)| ExprKind::GenericType { name, args });
-
-    let self_value = just(Token::SelfValue).to(ExprKind::SelfValue);
-
-    // `.field`, `.method(args)` or `!!` after any atom, which binds tighter
-    // than any other operator, so `-a.b` is `-(a.b)` and `-a!!` is `-(a!!)`.
-    // They can be chained, as in `a.f()!!.b`.
-    let member = just(Token::Dot)
-        .ignore_then(ident)
-        .then(args.clone().or_not())
-        .map_with(|member, e| (member, Span::from(e.span())));
-    let suffix = line_breaks
-        .ignore_then(member.clone())
-        .map(|((name, args), span)| (Suffix::Member(name, args), span))
-        .or(just(Token::BangBang).map_with(|_, e| (Suffix::Assume, Span::from(e.span()))));
-    let with_suffixes = |atom: Boxed<'tok, 'tok, I, Expr, Extra<'tok, 'src>>| {
-        atom.foldl(suffix.repeated(), |value, (suffix, end)| {
-            let span = value.span.to(end);
-            let kind = match suffix {
-                Suffix::Member(name, args) => member_of(value, name, args),
-                Suffix::Assume => ExprKind::Assume(Box::new(value)),
-            };
-            Expr { kind, span }
-        })
-        .boxed()
-    };
-
-    // `.member` with nothing before it, as in `.none.new(())`, is a member of
-    // the type the expression is used as, which the checker works out.
-    let implicit_member = member.clone().map(|((name, args), span)| {
-        let receiver = Expr {
-            kind: ExprKind::ImplicitType,
-            span,
-        };
-        member_of(receiver, name, args)
-    });
-
-    expr.define(operators(with_suffixes(
-        literal
-            .or(self_value)
-            .or(construct)
-            .or(generic_type)
-            .or(name_or_call)
-            .or(parenthesised)
-            .or(array)
-            .or(implicit_member)
-            .map_with(|kind, e| Expr {
-                kind,
-                span: Span::from(e.span()),
-            })
-            .labelled("expression")
-            .boxed(),
-    )));
-
     // `_`, `let name`, a literal, a tuple of patterns, or an option written
     // like it's created, with a pattern for its value, as in
     // `Shape.circle.new(let radius)`.
@@ -762,6 +658,239 @@ where
     })
     .boxed();
 
+    // One statement per line. Only the top level can have a `primitive fn`.
+    let mut stmt = Recursive::declare();
+    let block = braced_lines(stmt.clone().validate(|stmt: Stmt, e, emitter| {
+        if let StmtKind::Fn(Function { body: None, .. }) = &stmt.kind {
+            emitter.emit(Rich::custom(
+                e.span(),
+                "only the top level can have a `primitive fn`",
+            ));
+        }
+        stmt
+    }))
+    .boxed();
+
+    // A `Bool`, or a value then the pattern it must match, as in
+    // `user => .some.new(let u)`.
+    let condition = expr
+        .clone()
+        .then(just(Token::FatArrow).ignore_then(pattern.clone()).or_not())
+        .map(|(value, pattern)| match pattern {
+            Some(pattern) => Condition::Match { value, pattern },
+            None => Condition::Bool(value),
+        })
+        .boxed();
+
+    // The `{` must be on the same line as the `if`, and `else` on the same
+    // line as the preceding `}`, so newlines never need disambiguating.
+    let if_ = recursive(|if_| {
+        let else_block =
+            just(Token::Else).ignore_then(block.clone().or(if_.map(|expr| vec![expr_stmt(expr)])));
+
+        just(Token::If)
+            .ignore_then(condition.clone())
+            .map_with(|cond, e| (cond, Span::from(e.span())))
+            .then(block.clone())
+            .then(else_block.or_not())
+            .map(|(((cond, span), then_block), else_block)| Expr {
+                kind: ExprKind::If {
+                    cond: Box::new(cond),
+                    then_block,
+                    else_block,
+                },
+                span,
+            })
+    });
+
+    // A pattern, then its block, with the `{` on the same line.
+    let match_arm = pattern
+        .clone()
+        .then_ignore(just(Token::FatArrow))
+        .then(block.clone())
+        .map(|(pattern, body)| MatchArm { pattern, body });
+
+    // Like a block, one arm per line.
+    let match_ = just(Token::Match)
+        .ignore_then(expr.clone())
+        .map_with(|value, e| (value, Span::from(e.span())))
+        .then(braced_lines(match_arm))
+        .map(|((value, span), arms)| Expr {
+            kind: ExprKind::Match {
+                value: Box::new(value),
+                arms,
+            },
+            span,
+        });
+
+    // `loop { ... }`, or `label: loop { ... }`, so that `break` and
+    // `continue` can refer to it. The label, `loop` and `{` must be on the
+    // same line. As an argument or a tuple's element, what's before the `:`
+    // is that's label instead.
+    let loop_ = ident
+        .then_ignore(just(Token::Colon))
+        .or_not()
+        .then_ignore(just(Token::Loop))
+        .map_with(|label, e| (label, Span::from(e.span())))
+        .then(block.clone())
+        .map(|((label, span), body)| Expr {
+            kind: ExprKind::Loop { label, body },
+            span,
+        });
+    let with_block = if_.or(match_).or(loop_).boxed();
+
+    // `return`, which can have a value, or `break` or `continue`, which can
+    // have a label, as in `break outer`, on the same line. Checking finds the
+    // ones that need a label. A value is everything after `return`, as in
+    // `return a + b`.
+    let jump = just(Token::Return)
+        .ignore_then(expr.clone().or_not())
+        .map(|value| ExprKind::Return(value.map(Box::new)))
+        .or(just(Token::Break)
+            .ignore_then(ident.or_not())
+            .map(ExprKind::Break))
+        .or(just(Token::Continue)
+            .ignore_then(ident.or_not())
+            .map(ExprKind::Continue))
+        .map_with(|kind, e| Expr {
+            kind,
+            span: Span::from(e.span()),
+        })
+        .boxed();
+
+    // `name = value`, whose value is everything after the `=`, so it's only
+    // part of a larger expression in brackets.
+    let assign = ident
+        .then_ignore(just(Token::Eq))
+        .then(expr.clone())
+        .map_with(|(name, value), e| Expr {
+            kind: ExprKind::Assign {
+                name,
+                value: Box::new(value),
+            },
+            span: Span::from(e.span()),
+        })
+        .boxed();
+
+    // `label: value` or just `value`.
+    let arg = ident
+        .then_ignore(just(Token::Colon))
+        .or_not()
+        .then(expr.clone())
+        .map_with(|(label, value), e| Arg {
+            label,
+            value,
+            span: Span::from(e.span()),
+        });
+    let args = comma_list(arg, Token::LParen, Token::RParen);
+
+    // A name followed by arguments is a call, otherwise it's a variable.
+    let name_or_call = name
+        .clone()
+        .then(args.clone().or_not())
+        .map(|(name, args)| match args {
+            Some(args) => ExprKind::Call { callee: name, args },
+            None => ExprKind::Var(name),
+        });
+
+    // `(value)` is a value in brackets, or a tuple with one unlabelled
+    // element, which the checker decides. Anything else in brackets, such as
+    // `()`, `(x: 1)` or `(1, 2)`, is a tuple.
+    let parenthesised = args.clone().map(|mut values| match &values[..] {
+        [Arg { label: None, .. }] => ExprKind::Paren(Box::new(values.remove(0).value)),
+        _ => ExprKind::Tuple(values),
+    });
+
+    // `[value, ...]`, whose values have no labels.
+    let array = comma_list(expr.clone(), Token::LBracket, Token::RBracket).map(ExprKind::Array);
+
+    // `Self { field: value, ... }`. Every field must be labelled. Only `Self`
+    // can be constructed, so in `if done { ... }`, the `{` always starts the
+    // `if`'s block.
+    let field_value = ident
+        .then_ignore(just(Token::Colon))
+        .then(expr.clone())
+        .map_with(|(name, value), e| FieldValue {
+            name,
+            value,
+            span: Span::from(e.span()),
+        });
+    let construct = just(Token::SelfType)
+        .ignore_then(comma_list(field_value, Token::LBrace, Token::RBrace))
+        .map(ExprKind::Construct);
+
+    // The `.` of a member can start a new line, so that a chain of calls can
+    // have one per line. Nothing else is meant by a line that starts with
+    // `.member`, unless it's the only one in its block, since only a block
+    // that's a single expression gives its value, so nothing would say what
+    // type it's a member of.
+    let line_breaks = just(Token::Newline).repeated();
+
+    // `Optional<Int>` before a `.`, as in `Optional<Int>.none`. In `a < b`,
+    // there's no `>` and `.`, so it's a comparison.
+    let generic_type = type_path
+        .clone()
+        .then(type_args.clone())
+        .then_ignore(line_breaks.clone().then(just(Token::Dot)).rewind())
+        .map(|(name, args)| ExprKind::GenericType { name, args });
+
+    let self_value = just(Token::SelfValue).to(ExprKind::SelfValue);
+
+    // `.field`, `.method(args)` or `!!` after any atom, which binds tighter
+    // than any other operator, so `-a.b` is `-(a.b)` and `-a!!` is `-(a!!)`.
+    // They can be chained, as in `a.f()!!.b`.
+    let member = just(Token::Dot)
+        .ignore_then(ident)
+        .then(args.clone().or_not())
+        .map_with(|member, e| (member, Span::from(e.span())));
+    let suffix = line_breaks
+        .ignore_then(member.clone())
+        .map(|((name, args), span)| (Suffix::Member(name, args), span))
+        .or(just(Token::BangBang).map_with(|_, e| (Suffix::Assume, Span::from(e.span()))));
+    let with_suffixes = |atom: Boxed<'tok, 'tok, I, Expr, Extra<'tok, 'src>>| {
+        atom.foldl(suffix.repeated(), |value, (suffix, end)| {
+            let span = value.span.to(end);
+            let kind = match suffix {
+                Suffix::Member(name, args) => member_of(value, name, args),
+                Suffix::Assume => ExprKind::Assume(Box::new(value)),
+            };
+            Expr { kind, span }
+        })
+        .boxed()
+    };
+
+    // `.member` with nothing before it, as in `.none.new(())`, is a member of
+    // the type the expression is used as, which the checker works out.
+    let implicit_member = member.clone().map(|((name, args), span)| {
+        let receiver = Expr {
+            kind: ExprKind::ImplicitType,
+            span,
+        };
+        member_of(receiver, name, args)
+    });
+
+    let atom = literal
+        .or(self_value)
+        .or(construct)
+        .or(generic_type)
+        .or(name_or_call)
+        .or(parenthesised)
+        .or(array)
+        .or(implicit_member)
+        .map_with(|kind, e| Expr {
+            kind,
+            span: Span::from(e.span()),
+        });
+    expr.define(
+        assign
+            .or(operators(
+                jump.or(with_suffixes(with_block.clone().or(atom).boxed()))
+                    .labelled("expression")
+                    .boxed(),
+            ))
+            .labelled("expression"),
+    );
+
     let mutability = select! {
         Token::Let => Mutability::Let,
         Token::Var => Mutability::Var,
@@ -781,14 +910,6 @@ where
                 ty,
                 value,
             },
-            span: Span::from(e.span()),
-        });
-
-    let assign = ident
-        .then_ignore(just(Token::Eq))
-        .then(expr.clone())
-        .map_with(|(name, value), e| Stmt {
-            kind: StmtKind::Assign { name, value },
             span: Span::from(e.span()),
         });
 
@@ -988,95 +1109,7 @@ where
         })
         .boxed();
 
-    // One statement per line. Only the top level can have a `primitive fn`.
-    let mut stmt = Recursive::declare();
     let function_in = {
-        let block = braced_lines(stmt.clone().validate(|stmt: Stmt, e, emitter| {
-            if let StmtKind::Fn(Function { body: None, .. }) = &stmt.kind {
-                emitter.emit(Rich::custom(
-                    e.span(),
-                    "only the top level can have a `primitive fn`",
-                ));
-            }
-            stmt
-        }))
-        .boxed();
-
-        // A `Bool`, or a value then the pattern it must match, as in
-        // `user => .some.new(let u)`.
-        let condition = expr
-            .clone()
-            .then(just(Token::FatArrow).ignore_then(pattern.clone()).or_not())
-            .map(|(value, pattern)| match pattern {
-                Some(pattern) => Condition::Match { value, pattern },
-                None => Condition::Bool(value),
-            })
-            .boxed();
-
-        // The `{` must be on the same line as the `if`, and `else` on the same
-        // line as the preceding `}`, so newlines never need disambiguating.
-        let if_ = recursive(|if_| {
-            let else_block =
-                just(Token::Else).ignore_then(block.clone().or(if_.map(|stmt| vec![stmt])));
-
-            just(Token::If)
-                .ignore_then(condition.clone())
-                .map_with(|cond, e| (cond, Span::from(e.span())))
-                .then(block.clone())
-                .then(else_block.or_not())
-                .map(|(((cond, span), then_block), else_block)| Stmt {
-                    kind: StmtKind::If {
-                        cond,
-                        then_block,
-                        else_block,
-                    },
-                    span,
-                })
-        });
-
-        // Like an `if`, with `else` on the same line as the condition, but
-        // with only an `else` block.
-        let require = just(Token::Require)
-            .ignore_then(condition)
-            .map_with(|cond, e| (cond, Span::from(e.span())))
-            .then_ignore(just(Token::Else))
-            .then(block.clone())
-            .map(|((cond, span), else_block)| Stmt {
-                kind: StmtKind::Require { cond, else_block },
-                span,
-            });
-
-        // A pattern, then its block, with the `{` on the same line.
-        let match_arm = pattern
-            .clone()
-            .then_ignore(just(Token::FatArrow))
-            .then(block.clone())
-            .map(|(pattern, body)| MatchArm { pattern, body });
-
-        // Like a block, one arm per line.
-        let match_ = just(Token::Match)
-            .ignore_then(expr.clone())
-            .map_with(|value, e| (value, Span::from(e.span())))
-            .then(braced_lines(match_arm))
-            .map(|((value, span), arms)| Stmt {
-                kind: StmtKind::Match { value, arms },
-                span,
-            });
-
-        // `loop { ... }`, or `label: loop { ... }`, so that `break` and
-        // `continue` can refer to it. The label, `loop` and `{` must be on the
-        // same line.
-        let loop_ = ident
-            .then_ignore(just(Token::Colon))
-            .or_not()
-            .then_ignore(just(Token::Loop))
-            .map_with(|label, e| (label, Span::from(e.span())))
-            .then(block.clone())
-            .map(|((label, span), body)| Stmt {
-                kind: StmtKind::Loop { label, body },
-                span,
-            });
-
         // `fn name(params) -> Type { ... }`, which can be a `static fn` or a
         // `consuming fn` in an `impl` or `trait`, or a `primitive fn`, which
         // has no body. In a `trait`, its body is optional.
@@ -1120,42 +1153,6 @@ where
                 })
         };
 
-        let return_ = just(Token::Return)
-            .ignore_then(expr.clone().or_not())
-            .map_with(|value, e| Stmt {
-                kind: StmtKind::Return(value),
-                span: Span::from(e.span()),
-            });
-
-        // `break` or `continue`, which can have a label on the same line, as
-        // in `break outer`. Checking finds the ones that need a label.
-        let break_ = just(Token::Break)
-            .ignore_then(ident.or_not())
-            .map_with(|label, e| Stmt {
-                kind: StmtKind::Break(label),
-                span: Span::from(e.span()),
-            });
-        let continue_ = just(Token::Continue)
-            .ignore_then(ident.or_not())
-            .map_with(|label, e| Stmt {
-                kind: StmtKind::Continue(label),
-                span: Span::from(e.span()),
-            });
-
-        // Only calls are useful on their own, including with `!!`, as in
-        // `save()!!`, since any other expression's value would be thrown
-        // away.
-        let call = expr.clone().try_map(|expr, span| match expr.kind {
-            ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Assume(_) => Ok(Stmt {
-                span: expr.span,
-                kind: StmtKind::Expr(expr),
-            }),
-            _ => Err(Rich::custom(
-                span,
-                "only function calls and `!!` can be used as statements",
-            )),
-        });
-
         // A tuple pattern, then a value for it to match, as in
         // `(let a, var b) = (y, x)`. Only a tuple pattern starts with `(`,
         // which a call such as `(x: 1).f()` can too, so it's tried first.
@@ -1169,14 +1166,32 @@ where
                 span: Span::from(e.span()),
             });
 
+        // An `if`, `match` or `loop` that starts a line ends with its `}`, so
+        // nothing after that is part of the same expression.
+        let starts_block = just(Token::If)
+            .or(just(Token::Match))
+            .or(just(Token::Loop))
+            .ignored()
+            .or(ident.then(just(Token::Colon)).ignored());
+        let expr_line = with_block.or(starts_block.not().ignore_then(expr.clone()));
+
+        // Like an `if`, with `else` on the same line as the condition, but
+        // with only an `else` block. What it binds is visible after it, so
+        // like a declaration, it isn't an expression.
+        let require = just(Token::Require)
+            .ignore_then(condition)
+            .map_with(|cond, e| (cond, Span::from(e.span())))
+            .then_ignore(just(Token::Else))
+            .then(block.clone())
+            .map(|((cond, span), else_block)| Stmt {
+                kind: StmtKind::Require { cond, else_block },
+                span,
+            });
+
         stmt.define(
             decl.clone()
-                .or(assign)
                 .or(destructure)
-                .or(if_)
                 .or(require)
-                .or(match_)
-                .or(loop_)
                 .or(function_in(Place::Stmt).map(|function| Stmt {
                     span: function.span,
                     kind: StmtKind::Fn(function),
@@ -1187,10 +1202,7 @@ where
                     span: alias.span,
                     kind: StmtKind::Alias(alias),
                 }))
-                .or(return_)
-                .or(break_)
-                .or(continue_)
-                .or(call),
+                .or(expr_line.map(expr_stmt)),
         );
         function_in
     };
@@ -1385,6 +1397,11 @@ mod tests {
         }
     }
 
+    /// Control flow or an assignment on its own line.
+    fn control(kind: ExprKind) -> Stmt {
+        stmt_node(StmtKind::Expr(expr_node(kind)))
+    }
+
     fn stmt_node(kind: StmtKind) -> Stmt {
         Stmt {
             kind,
@@ -1443,10 +1460,18 @@ mod tests {
     }
 
     fn assign(name: &str, value: Expr) -> Stmt {
-        stmt_node(StmtKind::Assign {
+        control(ExprKind::Assign {
             name: name.to_string(),
-            value,
+            value: Box::new(value),
         })
+    }
+
+    /// The expression that starts the body of `function`.
+    fn first_expr(function: &Function) -> &Expr {
+        match &function.body.as_ref().expect("has a body")[0].kind {
+            StmtKind::Expr(expr) => expr,
+            stmt => panic!("expected an expression, got {stmt:?}"),
+        }
     }
 
     /// Parses `src`, keeping its real spans.
@@ -1652,10 +1677,10 @@ mod tests {
         let StmtKind::Fn(function) = &program[0].kind else {
             panic!("expected a function");
         };
-        let StmtKind::If {
+        let ExprKind::If {
             else_block: Some(else_block),
             ..
-        } = &function.body.as_ref().expect("has a body")[0].kind
+        } = &first_expr(function).kind
         else {
             panic!("expected an `if` with an `else`");
         };
@@ -1791,8 +1816,7 @@ mod tests {
         let StmtKind::Fn(function) = &program[0].kind else {
             panic!("expected a function");
         };
-        let StmtKind::Match { arms, .. } = &function.body.as_ref().expect("has a body")[0].kind
-        else {
+        let ExprKind::Match { arms, .. } = &first_expr(function).kind else {
             panic!("expected a match");
         };
         let pattern = &arms[0].pattern;
@@ -2113,9 +2137,10 @@ mod tests {
             ),
         );
         // Only a `.` continues the line before it.
-        for src in ["a.\nb()", "a.f\n()", "a.f()\n!!", "x = 1\n+ 2"] {
+        for src in ["a.\nb()", "a.f()\n!!", "x = 1\n+ 2"] {
             assert!(parse_body(src).is_err(), "{src:?} should not parse");
         }
+        assert_eq!(parse_body("a.f\n()").map(|stmts| stmts.len()), Ok(2));
     }
 
     #[test]
@@ -2191,14 +2216,7 @@ mod tests {
             ),
             parse_expr("[1, a]")
         );
-        for src in [
-            "x = [1",
-            "x = [1 2]",
-            "x = [,]",
-            "x = [a: 1]",
-            "x = a[1]",
-            "[1]",
-        ] {
+        for src in ["x = [1", "x = [1 2]", "x = [,]", "x = [a: 1]", "x = a[1]"] {
             assert!(parse_body(src).is_err(), "{src:?} should not parse");
         }
     }
@@ -2297,7 +2315,10 @@ mod tests {
     fn parses_patterns() {
         let pattern = |src: &str| match parse_body(&format!("match v {{\n{src} => {{}}\n}}")) {
             Ok(mut stmts) => match stmts.remove(0).kind {
-                StmtKind::Match { mut arms, .. } => arms.remove(0).pattern,
+                StmtKind::Expr(Expr {
+                    kind: ExprKind::Match { mut arms, .. },
+                    ..
+                }) => arms.remove(0).pattern,
                 stmt => panic!("expected a match, got {stmt:?}"),
             },
             Err(errs) => panic!("{src:?} should parse: {errs:?}"),
@@ -2727,7 +2748,10 @@ mod tests {
 
     fn parse_expr(src: &str) -> Expr {
         match parse_body(&format!("x = {src}")).unwrap().remove(0).kind {
-            StmtKind::Assign { value, .. } => value,
+            StmtKind::Expr(Expr {
+                kind: ExprKind::Assign { value, .. },
+                ..
+            }) => *value,
             stmt => panic!("expected assignment, got {stmt:?}"),
         }
     }
@@ -2993,8 +3017,8 @@ mod tests {
     }
 
     fn if_(cond: Expr, then_block: Vec<Stmt>, else_block: Option<Vec<Stmt>>) -> Stmt {
-        stmt_node(StmtKind::If {
-            cond: Condition::Bool(cond),
+        control(ExprKind::If {
+            cond: Box::new(Condition::Bool(cond)),
             then_block,
             else_block,
         })
@@ -3026,11 +3050,11 @@ mod tests {
                 }
                 "
             ),
-            Ok(vec![stmt_node(StmtKind::If {
-                cond: some_binding(*var("user"), "u"),
+            Ok(vec![control(ExprKind::If {
+                cond: Box::new(some_binding(*var("user"), "u")),
                 then_block: vec![assign("x", *var("u"))],
-                else_block: Some(vec![stmt_node(StmtKind::If {
-                    cond: Condition::Match {
+                else_block: Some(vec![control(ExprKind::If {
+                    cond: Box::new(Condition::Match {
                         value: expr_node(ExprKind::Tuple(vec![
                             arg(None, *var("a")),
                             arg(None, *var("b")),
@@ -3048,7 +3072,7 @@ mod tests {
                                 pattern: pattern_node(let_binding("n")),
                             },
                         ])),
-                    },
+                    }),
                     then_block: vec![assign("x", *var("n"))],
                     else_block: Some(vec![assign("x", expr_node(ExprKind::Int(0)))]),
                 })]),
@@ -3068,7 +3092,7 @@ mod tests {
             ),
             Ok(vec![stmt_node(StmtKind::Require {
                 cond: some_binding(*var("user"), "u"),
-                else_block: vec![stmt_node(StmtKind::Return(None))],
+                else_block: vec![control(ExprKind::Return(None))],
             })])
         );
     }
@@ -3370,7 +3394,7 @@ mod tests {
             ),
             Ok(vec![stmt_node(StmtKind::Require {
                 cond: Condition::Bool(*bin(not(var("a")), BinOp::And, var("b"))),
-                else_block: vec![stmt_node(StmtKind::Return(None))],
+                else_block: vec![control(ExprKind::Return(None))],
             })])
         );
         assert_eq!(
@@ -3518,9 +3542,9 @@ mod tests {
                 ret: TypeName::new("Int"),
                 returns_borrowed: false,
                 returns_kept: false,
-                body: Some(vec![stmt_node(StmtKind::Return(Some(expr_node(
+                body: Some(vec![control(ExprKind::Return(Some(Box::new(expr_node(
                     ExprKind::Binary(var("value"), BinOp::Add, int(5),)
-                ))))]),
+                )))))]),
                 span: Span::default(),
             }))])
         );
@@ -3580,7 +3604,7 @@ mod tests {
                 returns_kept: false,
                 body: Some(vec![
                     assign("count", expr_node(ExprKind::Int(0))),
-                    stmt_node(StmtKind::Return(None))
+                    control(ExprKind::Return(None))
                 ]),
                 span: Span::default(),
             }))])
@@ -3639,7 +3663,7 @@ mod tests {
     fn parses_loops() {
         assert_eq!(
             parse_body("loop {}"),
-            Ok(vec![stmt_node(StmtKind::Loop {
+            Ok(vec![control(ExprKind::Loop {
                 label: None,
                 body: vec![],
             })])
@@ -3655,14 +3679,14 @@ mod tests {
                 }
                 "
             ),
-            Ok(vec![stmt_node(StmtKind::Loop {
+            Ok(vec![control(ExprKind::Loop {
                 label: Some("outer".to_string()),
                 body: vec![
-                    stmt_node(StmtKind::Loop {
+                    control(ExprKind::Loop {
                         label: Some("inner".to_string()),
-                        body: vec![stmt_node(StmtKind::Continue(Some("outer".to_string())))],
+                        body: vec![control(ExprKind::Continue(Some("outer".to_string())))],
                     }),
-                    stmt_node(StmtKind::Break(Some("outer".to_string()))),
+                    control(ExprKind::Break(Some("outer".to_string()))),
                 ],
             })])
         );
@@ -3712,12 +3736,12 @@ mod tests {
                 }
                 "
             ),
-            Ok(vec![stmt_node(StmtKind::Loop {
+            Ok(vec![control(ExprKind::Loop {
                 label: None,
                 body: vec![
-                    stmt_node(StmtKind::Continue(None)),
-                    stmt_node(StmtKind::Break(None)),
-                    stmt_node(StmtKind::Loop {
+                    control(ExprKind::Continue(None)),
+                    control(ExprKind::Break(None)),
+                    control(ExprKind::Loop {
                         label: Some("next".to_string()),
                         body: vec![],
                     }),
@@ -3733,31 +3757,146 @@ mod tests {
             assert!(matches!(value.kind, ExprKind::Assume(_)));
             assert_eq!(parse_body(src), Ok(vec![stmt_node(StmtKind::Expr(value))]));
         }
-        assert!(parse_body("save()!! + 1").is_err());
-        assert!(parse_body("!!save()").is_err());
     }
 
     #[test]
-    fn rejects_non_call_expression_statements() {
-        for src in ["x", "1 + 2", "-f()", "!f() & g()"] {
+    fn any_expression_can_be_on_its_own_line() {
+        for src in [
+            "x",
+            "1 + 2",
+            "-f()",
+            "!f() & g()",
+            "Self { age: 1 }",
+            "[1]",
+            "user.age",
+            "save()!! + 1",
+            "(if a { b } else { c }) + 1",
+        ] {
+            let value = parse_expr(src);
+            assert_eq!(parse_body(src), Ok(vec![stmt_node(StmtKind::Expr(value))]));
+        }
+    }
+
+    #[test]
+    fn parses_control_flow_as_values() {
+        let value = |name: &str| vec![stmt_node(StmtKind::Expr(*var(name)))];
+        let if_else = || {
+            Box::new(expr_node(ExprKind::If {
+                cond: Box::new(Condition::Bool(*var("a"))),
+                then_block: value("b"),
+                else_block: Some(value("c")),
+            }))
+        };
+        assert_eq!(parse_expr("if a { b } else { c }"), *if_else());
+        assert_eq!(
+            parse_expr("1 + if a { b } else { c } * 2"),
+            *bin(int(1), BinOp::Add, bin(if_else(), BinOp::Mul, int(2)))
+        );
+        assert_eq!(
+            parse_expr("if a { b } else { c }.d"),
+            field_access(*if_else(), "d")
+        );
+        assert_eq!(
+            parse_expr("f(x: if a { b } else { c })"),
+            *call("f", vec![arg(Some("x"), *if_else())])
+        );
+        assert_eq!(
+            parse_expr("match a { _ => { b } }"),
+            expr_node(ExprKind::Match {
+                value: var("a"),
+                arms: vec![MatchArm {
+                    pattern: pattern_node(PatternKind::Any),
+                    body: value("b"),
+                }],
+            })
+        );
+        let forever = |label: Option<&str>| {
+            expr_node(ExprKind::Loop {
+                label: label.map(str::to_string),
+                body: vec![],
+            })
+        };
+        assert_eq!(parse_expr("loop {}"), forever(None));
+        assert_eq!(parse_expr("outer: loop {}"), forever(Some("outer")));
+        // What's before the `:` of an argument is its own label.
+        assert_eq!(
+            parse_expr("f(outer: loop {})"),
+            *call("f", vec![arg(Some("outer"), forever(None))])
+        );
+        assert_eq!(
+            parse_expr("f(x: outer: loop {})"),
+            *call("f", vec![arg(Some("x"), forever(Some("outer")))])
+        );
+    }
+
+    #[test]
+    fn parses_jumps_and_assignments_as_values() {
+        let jump = |label: &str| Box::new(expr_node(ExprKind::Break(Some(label.to_string()))));
+        assert_eq!(
+            parse_expr("a & break outer"),
+            *bin(var("a"), BinOp::And, jump("outer"))
+        );
+        // Everything after `return` or `=` is its value.
+        let sum = || bin(var("a"), BinOp::Add, var("b"));
+        assert_eq!(
+            parse_expr("1 + return a + b"),
+            *bin(
+                int(1),
+                BinOp::Add,
+                Box::new(expr_node(ExprKind::Return(Some(sum()))))
+            )
+        );
+        assert_eq!(
+            parse_expr("y = a + b"),
+            expr_node(ExprKind::Assign {
+                name: "y".to_string(),
+                value: sum(),
+            })
+        );
+        assert_eq!(
+            parse_expr("f(return, continue)"),
+            *call(
+                "f",
+                vec![
+                    arg(None, expr_node(ExprKind::Return(None))),
+                    arg(None, expr_node(ExprKind::Continue(None))),
+                ]
+            )
+        );
+        for src in ["x = a + b = c", "x = break.f()", "x = let a = 1"] {
             assert!(parse_body(src).is_err(), "{src:?} should not parse");
         }
-        let errs = parse_body("1 + 2").unwrap_err();
-        assert_eq!(
-            errs[0].to_string(),
-            "only function calls and `!!` can be used as statements"
-        );
+    }
+
+    #[test]
+    fn blocks_on_their_own_line_end_with_their_brace() {
+        // So a member after one starts a value of its own, rather than
+        // continuing it.
+        let src = "
+            if a {
+                return b
+            }
+            .none.new()
+        ";
+        let stmts = parse_body(src).unwrap();
+        let [_, StmtKind::Expr(value)] = [&stmts[0].kind, &stmts[1].kind] else {
+            panic!("expected an expression, got {stmts:?}");
+        };
+        assert_eq!(*value, parse_expr(".none.new()"));
+        for src in ["if a {} + 1", "if a {} else {}.f()", "loop {}!!"] {
+            assert!(parse_body(src).is_err(), "{src:?} should not parse");
+        }
     }
 
     #[test]
     fn parses_return_forms() {
         assert_eq!(
             parse_body("return"),
-            Ok(vec![stmt_node(StmtKind::Return(None))])
+            Ok(vec![control(ExprKind::Return(None))])
         );
         assert_eq!(
             parse_body("return 1 + 2"),
-            Ok(vec![stmt_node(StmtKind::Return(Some(*bin(
+            Ok(vec![control(ExprKind::Return(Some(bin(
                 int(1),
                 BinOp::Add,
                 int(2)
@@ -4182,8 +4321,8 @@ mod tests {
                 }
                 "
             ),
-            Ok(vec![stmt_node(StmtKind::Match {
-                value: *var("shape"),
+            Ok(vec![control(ExprKind::Match {
+                value: var("shape"),
                 arms: vec![
                     match_option(
                         "Shape",
@@ -4204,15 +4343,15 @@ mod tests {
     fn parses_match_layouts() {
         assert_eq!(
             parse_body("match s {}"),
-            Ok(vec![stmt_node(StmtKind::Match {
-                value: *var("s"),
+            Ok(vec![control(ExprKind::Match {
+                value: var("s"),
                 arms: vec![],
             })])
         );
         assert_eq!(
             parse_body("match s { A.a.new(_) => {} }"),
-            Ok(vec![stmt_node(StmtKind::Match {
-                value: *var("s"),
+            Ok(vec![control(ExprKind::Match {
+                value: var("s"),
                 arms: vec![match_option("A", "a", None, vec![])],
             })])
         );
@@ -4229,8 +4368,8 @@ mod tests {
                 }
                 "
             ),
-            Ok(vec![stmt_node(StmtKind::Match {
-                value: method_call(*var("s"), "shape", vec![]),
+            Ok(vec![control(ExprKind::Match {
+                value: Box::new(method_call(*var("s"), "shape", vec![])),
                 arms: vec![
                     MatchArm {
                         pattern: pattern_node(PatternKind::Option {
@@ -4238,7 +4377,7 @@ mod tests {
                             option: "circle".to_string(),
                             value: Box::new(pattern_node(let_binding("r"))),
                         }),
-                        body: vec![stmt_node(StmtKind::Return(Some(*var("r"))))],
+                        body: vec![control(ExprKind::Return(Some(var("r"))))],
                     },
                     match_option("Shape", "empty", None, vec![]),
                 ],
@@ -4699,8 +4838,8 @@ mod tests {
         );
         assert_eq!(
             parse_body("match s {}"),
-            Ok(vec![stmt_node(StmtKind::Match {
-                value: *var("s"),
+            Ok(vec![control(ExprKind::Match {
+                value: var("s"),
                 arms: vec![],
             })])
         );
@@ -4717,13 +4856,6 @@ mod tests {
                 None,
             )])
         );
-    }
-
-    #[test]
-    fn rejects_constructor_statements() {
-        // Only calls can be statements.
-        assert!(parse_body("Self {}").is_err());
-        assert!(parse_body("Self { age: 1 }").is_err());
     }
 
     #[test]
@@ -4971,14 +5103,15 @@ mod tests {
                     1
             )
             ",
-            // The `(` must be on the same line as the function's name.
-            "
-            f
-            (a: 1)
-            ",
         ] {
             assert!(parse_body(src).is_err(), "{src:?} should not parse");
         }
+        // The `(` must be on the same line as the function's name.
+        let src = "
+            f
+            (a: 1)
+        ";
+        assert_eq!(parse_body(src).map(|stmts| stmts.len()), Ok(2));
     }
 
     #[test]
@@ -5124,10 +5257,8 @@ mod tests {
                             ret: TypeName::new("Int"),
                             returns_borrowed: false,
                             returns_kept: false,
-                            body: Some(vec![stmt_node(StmtKind::Return(Some(method_call(
-                                expr_node(ExprKind::SelfValue),
-                                "base",
-                                vec![],
+                            body: Some(vec![control(ExprKind::Return(Some(Box::new(
+                                method_call(expr_node(ExprKind::SelfValue), "base", vec![],)
                             ))))]),
                             span: Span::default(),
                         },
@@ -5152,10 +5283,8 @@ mod tests {
                             ret: TypeName::new("User"),
                             returns_borrowed: false,
                             returns_kept: false,
-                            body: Some(vec![stmt_node(StmtKind::Return(Some(method_call(
-                                *var("User"),
-                                "make",
-                                vec![],
+                            body: Some(vec![control(ExprKind::Return(Some(Box::new(
+                                method_call(*var("User"), "make", vec![],)
                             ))))]),
                             span: Span::default(),
                         },
@@ -5273,7 +5402,6 @@ mod tests {
             "x = .1()",
             "x = a.1()",
             "x = a..f()",
-            "x = a.f\n()",
             "x = a.self()",
             "x = a.f().",
         ] {
@@ -6096,9 +6224,7 @@ mod tests {
         );
         assert_eq!(
             functions[1].body,
-            Some(vec![stmt_node(StmtKind::Return(Some(*not(Box::new(
-                call
-            )))))])
+            Some(vec![control(ExprKind::Return(Some(not(Box::new(call)))))])
         );
         assert!(parse("trait Equate {\nfn isEqual(to rhs: Self) -> Bool {\n}").is_err());
     }
@@ -6224,8 +6350,6 @@ mod tests {
         for src in [
             // Fields can't be assigned to.
             "user.age = 1",
-            // A field on its own isn't a statement.
-            "user.age",
             "x = a.b.",
             "x = a.1",
         ] {

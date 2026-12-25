@@ -15478,3 +15478,397 @@ fn tuples_that_are_matched_only_borrow_what_they_are_built_from() {
         )])
     );
 }
+
+#[test]
+fn control_flow_gives_values() {
+    assert_eq!(
+        check_top(
+            "
+            fn pick(_ first: Bool) -> Int {
+                if first { 1 } else { 2 }
+            }
+
+            fn name(_ n: Int) -> Bool {
+                match n {
+                    0 => { false }
+                    1 => { true }
+                    _ => {
+                        let isTwo = n == 2
+                        return isTwo
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                var x = 0
+                let set: Unit = x = 1
+                let looped: Unit = loop { break }
+                let empty: Unit = if x == 1 {}
+                let y = if name(x) { pick(true) } else if x == 2 { 3 } else { 4 } * 2
+                return x + y
+            }
+            "
+        ),
+        Ok(())
+    );
+    // Every block must give the same type.
+    assert_eq!(
+        check_body("let x = if true { 1 } else { false }"),
+        Err(vec![CheckError::BranchTypeMismatch {
+            keyword: "if",
+            expected: ty("Int"),
+            found: ty("Bool"),
+        }])
+    );
+    // One that gives what's expected says which is wrong.
+    assert_eq!(
+        pointed_at_body("let x: Bool = if true { 1 } else { false }"),
+        ["1"]
+    );
+    assert_eq!(
+        check_body("let x = if true { 1 }"),
+        Err(vec![CheckError::IfWithoutElse(ty("Int"))])
+    );
+    assert_eq!(
+        messages("let x = if true { 1 }"),
+        [
+            "this `if` gives `Int`, so it needs an `else` to give a value when its condition isn't met"
+        ]
+    );
+    assert_eq!(
+        messages_top("fn f() -> Int { if true { 1 } else { false } }"),
+        ["`f` must return `Int`, found `Bool`"]
+    );
+    assert_eq!(
+        check_top("fn f() -> Int { if true { 1 } }"),
+        Err(vec![CheckError::MissingReturn {
+            function: "f".to_string(),
+            expected: ty("Int"),
+        }])
+    );
+    assert_eq!(
+        check_top("fn f() -> Int { return if true { 1 } }"),
+        Err(vec![CheckError::MissingReturnValue {
+            function: "f".to_string(),
+            expected: ty("Int"),
+        }])
+    );
+}
+
+#[test]
+fn only_single_expressions_give_their_values() {
+    let returned = "this needs a `return`, since a value is only returned without one if it's all \
+                    there is in the function or block";
+    let given = "this isn't the block's value, since only a block that's a single expression \
+                 gives one";
+    for (src, pointed, message) in [
+        ("fn f() -> Int {\nlet a = 1\na\n}", "a", returned),
+        ("fn f() -> Int {\nf()\nf()\n}", "f()", returned),
+        // It's enough to return the whole of an `if`.
+        (
+            "fn f(_ c: Bool) -> Int {\nlet a = 1\nif c { a } else { 2 }\n}",
+            "if c",
+            returned,
+        ),
+        (
+            "fn f(_ c: Bool) -> Int {\nif c {\nlet a = 1\na\n} else { 2 }\n}",
+            "a",
+            returned,
+        ),
+        (
+            "fn f(_ c: Bool) -> Option<Int> {\nif c { return .some.new(1) }\n.none.new()\n}",
+            ".none.new()",
+            returned,
+        ),
+        (
+            "fn f(_ c: Bool) {\nlet b = if c {\nlet a = 1\na\n} else { 2 }\n}",
+            "a",
+            given,
+        ),
+        (
+            "fn g() -> Int { 1 }\nfn f(_ c: Bool) {\nlet b = if c {\nf(c)\ng()\n} else { 2 }\n}",
+            "g()",
+            given,
+        ),
+        (
+            "fn f(_ n: Int) {\nlet b: Int = match n {\n_ => {\nlet a = 1\na\n}\n}\n}",
+            "a",
+            given,
+        ),
+    ] {
+        assert_eq!(messages_top(src), [message], "{src}");
+        assert_eq!(pointed_at_top(src), [pointed], "{src}");
+    }
+    // Anything else is wrong for its own reasons.
+    assert_eq!(
+        check_top("fn g() {}\nfn f() -> Int {\ng()\ng()\n}"),
+        Err(vec![CheckError::MissingReturn {
+            function: "f".to_string(),
+            expected: ty("Int"),
+        }])
+    );
+    // A block with more in it can still never finish, or give `Unit`.
+    assert_eq!(
+        check_top(
+            "
+            fn f(_ option: Option<Int>) -> Int {
+                let value = match option {
+                    .some.new(let value) => { value }
+                    .none.new(_) => {
+                        let other = 1
+                        return other
+                    }
+                }
+                let done: Unit = if value == 1 {
+                    f(option)
+                    f(option)
+                } else {}
+                if value == 2 {
+                    return 1
+                } else {
+                    f(option)
+                    exit()
+                }
+            }
+
+            fn g(_ c: Bool) -> Option<Int> {
+                if c { .some.new(1) } else { .none.new() }
+            }
+            "
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn blocks_take_their_types_from_each_other() {
+    assert_eq!(
+        check_top(
+            "
+            fn f(_ byte: IntU8) -> IntU8 {
+                let a = if byte == 1 { 0 } else { byte }
+                let b = match byte {
+                    0 => { return 1 }
+                    1 => { 2 }
+                    2 => { if a == 1 { 3 } else { 4 } }
+                    _ => { byte }
+                }
+                let c = if a == b { .none.new() } else { Option.some.new(byte) }
+                let d = if a == b { 1 } else { 2 } + byte
+                let e: Option<IntU8> = if a == b { .none.new() } else { .some.new(1) }
+                return d
+            }
+            "
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn what_never_finishes_can_be_any_type() {
+    assert_eq!(
+        check_top(
+            "
+            fn take(_ n: Int, _ list: consuming List<Int>) -> Int { n }
+
+            fn f(_ option: Option<Int>) -> Int {
+                let stopped: Int = exit()
+                let a: Bool = return 1
+                let value = match option {
+                    .none.new(_) => { return 0 }
+                    .some.new(let value) => { value }
+                }
+                let forever: List<Int> = loop {}
+                loop {
+                    take(break, continue)
+                }
+                return if return 2 { 1 } else { value }
+            }
+            "
+        ),
+        Ok(())
+    );
+    // Without anything to say what it is, it's a `Never`, which can still be
+    // used as anything.
+    assert_eq!(check_body("let a = exit()\nlet b: Int = a"), Ok(()));
+    assert_eq!(
+        check_body("var a = exit()\na = 1"),
+        Err(vec![CheckError::AssignTypeMismatch {
+            name: "a".to_string(),
+            expected: ty("Never"),
+            found: ty("Int"),
+        }])
+    );
+}
+
+#[test]
+fn values_must_be_used() {
+    for src in [
+        "1",
+        "1 + 2",
+        "if true { 1 } else { f() }",
+        "let a = 1\na",
+        "(1)",
+    ] {
+        let src = format!("fn f() -> Int {{ 1 }}\nfn body() {{\n{src}\n}}");
+        assert_eq!(check_top(&src), Err(vec![CheckError::UnusedValue]), "{src}");
+    }
+    assert_eq!(
+        messages("1 + 2"),
+        ["this value isn't used, so it does nothing, and only a call's can be left unused"]
+    );
+    // A call's can be left unused, and its type doesn't matter then.
+    assert_eq!(
+        check_top(
+            "
+            fn f() -> Int { 1 }
+            fn g() -> Bool { true }
+
+            fn body(_ first: Bool) {
+                if first { f() } else { g() }
+                match first {
+                    true => { f() }
+                    false => {}
+                }
+                (f())
+                ()
+                f()
+            }
+            "
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn top_level_values_can_have_control_flow() {
+    assert_eq!(
+        check_top(
+            "
+            let total = if limit == 3 { limit * 2 } else { 0 }
+            let limit = 3
+            let list = if total == 6 { List.new([total]) } else { List<Int>.new() }
+            "
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_top("let a = if true { return 1 } else { 2 }"),
+        Err(vec![CheckError::ReturnOutsideFunction])
+    );
+    let src = "
+        let a = 1
+        let b = if true { a = 2 } else {}
+        ";
+    assert_eq!(
+        check_top(src),
+        Err(vec![CheckError::AssignToConstant("a".to_string())])
+    );
+    assert_eq!(
+        check_top("let a = if true { a } else { 2 }"),
+        Err(vec![CheckError::CyclicValue("a".to_string())])
+    );
+}
+
+#[test]
+fn values_of_blocks_are_part_of_what_they_give() {
+    // What uses the value decides whether it's consumed.
+    let src = "
+        let a = Token.new()
+        let b = Token.new()
+        let id = (if true { a } else { b }).id
+        let same = a.id + b.id
+        ";
+    assert_eq!(check_tokens(src), Ok(()));
+    let src = "
+        let a = Token.new()
+        let b = if true { a } else { Token.new() }
+        let id = a.id
+        ";
+    assert_eq!(check_tokens(src).map_err(|errs| errs.len()), Err(1));
+    // It's consumed if another block consumes it.
+    let src = "
+        let a = List.new([1])
+        let b = if true { a } else { a.append(1) }
+        let count = b.count
+        ";
+    assert_eq!(check_body(src), Ok(()));
+    // What's borrowed can only be given if nothing has to consume it.
+    let src = "
+        fn f(_ list: List<Int>, _ first: Bool) -> IntU {
+            let a = if first { list } else { List.new([1]) }
+            let b = if first { list } else { list.append(1) }
+            return a.count + b.count
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "cannot consume `list` because it's a parameter, which is borrowed unless it's declared `consuming`"
+        ]
+    );
+}
+
+#[test]
+fn vars_in_use_can_not_be_given_new_values() {
+    let src = "
+        fn count(_ list: List<Int>, _ n: Int) -> IntU { list.count }
+
+        fn one(_ done: Unit) -> Int { 1 }
+
+        fn f() {
+            var a = List.new([1])
+            count(a, one(a = List.new([2])))
+            a.append(one(a = List.new([2])))
+        }
+        ";
+    let message = "cannot assign to `a` because the call or tuple it's in uses the value it \
+                   already has";
+    assert_eq!(messages_top(src), [message, message]);
+}
+
+#[test]
+fn values_returned_anywhere_can_stop_a_function_keeping_self() {
+    let src = |body: &str| {
+        format!(
+            "
+            group Box {{
+                lists: List<List<Int>>
+            }}
+
+            impl Box {{
+                static fn new() -> Self {{ Self {{ lists: List.new([List.new([1])]) }} }}
+                consuming fn change(_ c: Bool) -> Self {{
+                    {body}
+                }}
+            }}
+
+            fn f() {{
+                let box = Box.new()
+                let first = box.lists.first()!!
+                let changed = box.change(true)
+                first.first()
+            }}
+            "
+        )
+    };
+    for body in [
+        "self",
+        "if c { return self }\nreturn self",
+        "if c { self } else { exit() }",
+    ] {
+        assert_eq!(check_top(&src(body)), Ok(()), "{body}");
+    }
+    let empty = "Self { lists: self.lists.removeAll() }";
+    for body in [
+        format!("let n = if c {{ return {empty} }} else {{ 1 }}\nreturn self"),
+        format!("if if c {{ return {empty} }} else {{ true }} {{ return self }}\nreturn self"),
+        format!("if c {{ self }} else {{ {empty} }}"),
+    ] {
+        assert_eq!(
+            messages_top(&src(&body)),
+            ["cannot use `first` because it's part of `box`, which was consumed by `Box.change`"],
+            "{body}"
+        );
+    }
+}

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use std::fmt;
+use std::{fmt, iter};
 
 /// Where something is written in its file, as a range of bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -388,7 +388,8 @@ pub const ASSUME_SYMBOL: &str = "!!";
 /// function of, and that function's name.
 pub const ASSUME_FUNCTION: (&str, &str) = ("Assume", "assumeOk");
 
-/// An expression, along with where it's written.
+/// An expression, along with where it's written. For one holding blocks, its
+/// span stops before them, like a statement's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expr {
     pub kind: ExprKind,
@@ -451,6 +452,133 @@ pub enum ExprKind {
     /// `[value, ...]` or `[]`: builds an `Array` from the standard library,
     /// whose `count` is how many values there are.
     Array(Vec<Expr>),
+    /// `name = value`: reassigns an existing `var`, giving `Unit`.
+    Assign {
+        name: String,
+        value: Box<Expr>,
+    },
+    /// `if cond { ... } else { ... }`, where the values `cond` binds are
+    /// only visible in the first block. It gives the value of whichever block
+    /// runs, or `Unit` if there's no `else`.
+    ///
+    /// `else if` is represented as an `else` block containing a single `If`.
+    If {
+        cond: Box<Condition>,
+        then_block: Block,
+        else_block: Option<Block>,
+    },
+    /// `match value { pattern => { ... } ... }`: runs the block of the first
+    /// pattern that `value` matches, giving its value. Together, the patterns
+    /// must match every possible value, and each must match something the ones
+    /// before it don't.
+    Match {
+        value: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    /// `loop { ... }`: runs its block over and over. It can have a label, as
+    /// in `outer: loop { ... }`, which `break` and `continue` can refer to it
+    /// by, and have to from inside a loop nested in it. It gives `Unit` once a
+    /// `break` leaves it, or is a `Never` if none does.
+    Loop {
+        label: Option<String>,
+        body: Block,
+    },
+    /// `break label`: leaves the loop called `label` that it's inside,
+    /// carrying on after it. The label can be left out, as in `break`, if it's
+    /// only inside one loop. Nothing after it runs, so it's a `Never`.
+    Break(Option<String>),
+    /// `continue label`: skips the rest of the block of the loop called
+    /// `label` that it's inside, starting it again. The label can be left out
+    /// when `break`'s can. It's a `Never` too.
+    Continue(Option<String>),
+    /// `return` or `return value`, which is a `Never` too.
+    Return(Option<Box<Expr>>),
+}
+
+/// The values of `args`.
+fn values(args: &[Arg]) -> impl Iterator<Item = Inside<'_>> {
+    args.iter().map(|arg| Inside::Expr(&arg.value))
+}
+
+/// Something directly inside an expression.
+pub enum Inside<'e> {
+    Expr(&'e Expr),
+    Block(&'e Block),
+}
+
+impl Expr {
+    /// The expressions and blocks directly inside it, in the order they're
+    /// written.
+    pub fn inside(&self) -> Vec<Inside<'_>> {
+        match &self.kind {
+            ExprKind::Int(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Var(_)
+            | ExprKind::GenericType { .. }
+            | ExprKind::ImplicitType
+            | ExprKind::SelfValue
+            | ExprKind::Break(_)
+            | ExprKind::Continue(_)
+            | ExprKind::Return(None) => vec![],
+            ExprKind::Unary(_, value)
+            | ExprKind::Field {
+                receiver: value, ..
+            }
+            | ExprKind::Assume(value)
+            | ExprKind::Paren(value)
+            | ExprKind::Assign { value, .. }
+            | ExprKind::Return(Some(value)) => vec![Inside::Expr(value)],
+            ExprKind::Binary(lhs, _, rhs) => vec![Inside::Expr(lhs), Inside::Expr(rhs)],
+            ExprKind::Call { args: given, .. } | ExprKind::Tuple(given) => values(given).collect(),
+            ExprKind::MethodCall {
+                receiver,
+                args: given,
+                ..
+            } => iter::once(Inside::Expr(receiver))
+                .chain(values(given))
+                .collect(),
+            ExprKind::Construct(fields) => fields
+                .iter()
+                .map(|field| Inside::Expr(&field.value))
+                .collect(),
+            ExprKind::Array(values) => values.iter().map(Inside::Expr).collect(),
+            ExprKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => iter::once(Inside::Expr(cond.value()))
+                .chain(iter::once(then_block).chain(else_block).map(Inside::Block))
+                .collect(),
+            ExprKind::Match { value, arms } => iter::once(Inside::Expr(value))
+                .chain(arms.iter().map(|arm| Inside::Block(&arm.body)))
+                .collect(),
+            ExprKind::Loop { body, .. } => vec![Inside::Block(body)],
+        }
+    }
+    /// Whether it's control flow or an assignment, which run as statements,
+    /// rather than only working out a value.
+    pub fn is_control(&self) -> bool {
+        matches!(
+            self.kind,
+            ExprKind::Assign { .. }
+                | ExprKind::If { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::Loop { .. }
+                | ExprKind::Break(_)
+                | ExprKind::Continue(_)
+                | ExprKind::Return(_)
+        )
+    }
+    /// Whether it or anything in it is, as `is_control` says, so evaluating it
+    /// can change locals, or leave the code around it.
+    pub fn has_control(&self) -> bool {
+        self.is_control()
+            || self.inside().iter().any(|inside| match inside {
+                Inside::Expr(expr) => expr.has_control(),
+                // Only control flow has blocks.
+                Inside::Block(_) => true,
+            })
+    }
 }
 
 /// A field's value when constructing a group, such as `age: 42`.
@@ -488,7 +616,7 @@ impl fmt::Display for Mutability {
 
 /// A statement, along with where it's written. For one holding a block or a
 /// list of declarations, its span stops before them, at the part that says
-/// what it is, such as `fn f()`, `if x` or `group Point`, so that's what errors
+/// what it is, such as `fn f()`, `require x` or `group Point`, so that's what errors
 /// point at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stmt {
@@ -511,35 +639,12 @@ pub enum StmtKind {
         ty: Option<TypeName>,
         value: Expr,
     },
-    /// `name = value`: reassigns an existing `var`.
-    Assign { name: String, value: Expr },
-    /// `if cond { ... } else { ... }`, where the values `cond` binds are
-    /// only visible in the first block.
-    ///
-    /// `else if` is represented as an `else` block containing a single `If`.
-    If {
-        cond: Condition,
-        then_block: Block,
-        else_block: Option<Block>,
-    },
     /// `require cond else { ... }`: runs the `else` block if `cond` doesn't
     /// hold, like an `if` with only an `else`. The `else` block must not
     /// finish, such as by returning, so the code after it only runs if `cond`
     /// holds. The values `cond` binds are visible after it, but not in the
     /// `else` block.
     Require { cond: Condition, else_block: Block },
-    /// `loop { ... }`: runs its block over and over. It can have a label, as
-    /// in `outer: loop { ... }`, which `break` and `continue` can refer to it
-    /// by, and have to from inside a loop nested in it.
-    Loop { label: Option<String>, body: Block },
-    /// `break label`: leaves the loop called `label` that it's inside,
-    /// carrying on after it. The label can be left out, as in `break`, if it's
-    /// only inside one loop.
-    Break(Option<String>),
-    /// `continue label`: skips the rest of the block of the loop called
-    /// `label` that it's inside, starting it again. The label can be left out
-    /// when `break`'s can.
-    Continue(Option<String>),
     /// A function, which can be a `primitive fn` at the top level of the
     /// standard library, such as `exit`.
     Fn(Function),
@@ -628,19 +733,13 @@ pub enum StmtKind {
         constraints: Vec<Constraint>,
         options: Vec<ChoiceOption>,
     },
-    /// `match value { pattern => { ... } ... }`: runs the block of the first
-    /// pattern that `value` matches. Together, the patterns must match every
-    /// possible value, and each must match something the ones before it
-    /// don't.
-    Match { value: Expr, arms: Vec<MatchArm> },
     /// `(let a, var b) = value`: matches `value` against a tuple pattern,
     /// declaring the values it binds as `let` constants or `var` variables,
     /// as it says. The pattern must match every value it could be given.
     Destructure { pattern: Pattern, value: Expr },
-    /// `return` or `return value`
-    Return(Option<Expr>),
-    /// An expression on its own line. Only function calls and `!!`
-    /// are allowed.
+    /// An expression on its own line. If it's all there is in its block, it's
+    /// the value of the block, as `Block` says. Otherwise, its value isn't used,
+    /// so the checker makes sure that it does something.
     Expr(Expr),
 }
 
@@ -889,6 +988,15 @@ pub enum Condition {
     Match { value: Expr, pattern: Pattern },
 }
 
+impl Condition {
+    /// The value it checks.
+    pub fn value(&self) -> &Expr {
+        match self {
+            Self::Bool(value) | Self::Match { value, .. } => value,
+        }
+    }
+}
+
 /// A pattern in a `match`, and the block run when it's the first to match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchArm {
@@ -975,7 +1083,10 @@ pub struct TuplePattern {
     pub pattern: Pattern,
 }
 
-/// A sequence of statements with its own scope, written `{ ... }`.
+/// A sequence of statements with its own scope, written `{ ... }`. If it's a
+/// single expression, the block's value is its value, and it's `Unit` otherwise.
+/// A function's body gives the value it returns the same way, so with anything
+/// else in it, it needs a `return`.
 pub type Block = Vec<Stmt>;
 
 /// The statements in a file. Only declarations are allowed at the top level.

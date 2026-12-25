@@ -624,7 +624,10 @@ impl<'a> Codegen<'a> {
             &Expr::Field { group, index, .. } => {
                 return self.layouts[group].scalars[self.field_range(group, index)].to_vec();
             }
-            Expr::Stash { value, .. } => return self.expr_scalars(value),
+            Expr::Stash { value, .. } | Expr::Block { value, .. } => {
+                return self.expr_scalars(value);
+            }
+            &Expr::Unreachable(ty) => ty,
             Expr::GenericValue { .. } => {
                 unreachable!("generic values are integers by the time they're compiled")
             }
@@ -853,6 +856,13 @@ impl<'a> Codegen<'a> {
                     self.emit(Op::LocalGet(local));
                 }
             }
+            Expr::Block { stmts, value } => {
+                self.block(stmts);
+                self.expr(value);
+            }
+            // Nothing after it is checked against what's on the stack, so its
+            // scalars don't need to be there.
+            Expr::Unreachable(_) => self.emit(Op::Unreachable),
             Expr::GenericValue { .. } => {
                 unreachable!("generic values are integers by the time they're compiled")
             }

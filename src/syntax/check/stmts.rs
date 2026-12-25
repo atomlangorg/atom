@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-//! Checking statements inside functions.
+//! Checking statements inside functions, other than expressions.
 
 use super::*;
 
@@ -38,7 +38,7 @@ impl CheckedCondition {
     /// What runs `then_block` if the condition holds, or `else_block` if it
     /// doesn't. A pattern compiles to a `match`, whose second arm matches
     /// everything the pattern doesn't.
-    fn branch(self, then_block: Vec<ir::Stmt>, else_block: Vec<ir::Stmt>) -> ir::Stmt {
+    pub(super) fn branch(self, then_block: Vec<ir::Stmt>, else_block: Vec<ir::Stmt>) -> ir::Stmt {
         match self {
             Self::Bool(cond) => ir::Stmt::If {
                 cond,
@@ -71,15 +71,15 @@ impl CheckedCondition {
 /// A condition that's been checked, as `Checker::condition` gives it.
 pub(super) struct Checked {
     /// What it compiles to, or `None` if it has an error.
-    lowered: Option<CheckedCondition>,
+    pub(super) lowered: Option<CheckedCondition>,
     /// Whether it evaluates a `Never`.
-    never: bool,
+    pub(super) never: bool,
     /// What its pattern matches and its type, if it has one, for what
     /// matches it otherwise.
-    matched: Option<(Matched, Option<Type>)>,
+    pub(super) matched: Option<(Matched, Option<Type>)>,
     /// What drops what its pattern matches without binding, from a new
     /// value, when it matches.
-    dropped: Vec<ir::Stmt>,
+    pub(super) dropped: Vec<ir::Stmt>,
 }
 
 /// What a `let` or `var` declaration's value is, besides a value of its own,
@@ -108,11 +108,17 @@ impl<'a> Checker<'a> {
 
         // Checked at the top level of its own file, even when another file
         // needs it first.
-        let (file, name, type_name, value) = (global.file, global.name, global.ty, global.value);
+        let (file, name, span) = (global.file, global.name, global.span);
+        let (type_name, value) = (global.ty, global.value);
         self.globals[index].state = LazyType::Checking;
         let start = self.errors.len();
-        let (Typed { ty, expr }, _) = self.at_top_level(file, None, |checker| {
-            checker.decl_type((Mutability::Let, name), type_name, value)
+        let Typed { ty, expr } = self.at_top_level(file, None, |checker| {
+            // Control flow needs a function to run in.
+            if value.has_control() {
+                return checker.global_fn(name, type_name, value, span);
+            }
+            let (typed, _) = checker.decl_type((Mutability::Let, name), type_name, value);
+            typed
         });
         // It's only checked once, so its errors are kept even if it's
         // checked while trying a call's arguments.
@@ -121,6 +127,9 @@ impl<'a> Checker<'a> {
         self.globals[index].state = LazyType::Checked(ty.clone());
         self.globals[index].lowered = Some(expr);
         self.global_order.push(index);
+        // Whatever needed it first can be checked again, which doesn't check
+        // it again.
+        self.declared_once = (self.functions.len(), self.callees.len());
         ty
     }
     /// Checks a `let` or `var` declaration's value, which consumes it,
@@ -138,7 +147,7 @@ impl<'a> Checker<'a> {
         &mut self,
         (mutability, name): (Mutability, &str),
         type_name: Option<&TypeName>,
-        value: &Expr,
+        value: &'a Expr,
     ) -> (Typed, Option<Bound>) {
         // Checked before it's declared, so that `let x = x` refers to an
         // earlier `x`. The value takes its type from the explicit type, if
@@ -151,11 +160,14 @@ impl<'a> Checker<'a> {
         };
         // A `var` can be changed, so it needs a value of its own, unless it's
         // given one that's borrowed, in which case it only ever borrows.
-        let borrows = self.cx.current_fn.is_some()
+        // A top-level value is one of its own too.
+        let is_local = self.cx.current_fn.as_ref().is_some_and(|f| !f.is_global);
+        let borrows = is_local
             && found.as_ref().is_some_and(|ty| !self.is_copy(ty))
             && match mutability {
                 Mutability::Let => {
-                    self.is_borrowed(value) || !is_whole(value) && !self.takes_kept(value)
+                    self.is_borrowed(value)
+                        || !is_whole(value) && !self.gives_wholes(value) && !self.takes_kept(value)
                 }
                 Mutability::Var => self.is_borrowed(value),
             };
@@ -200,31 +212,40 @@ impl<'a> Checker<'a> {
         let mut lowered = vec![];
         let mut returns = false;
         for stmt in stmts {
-            let function = self.function();
-            let scope = function.drops.len() - 1;
-            let outer = std::mem::replace(&mut function.statement_scope, scope);
-            let first = function.temps.len();
-            let (checked, never) = self.stmt(stmt);
+            let (checked, dropped, never) = self.in_statement(|checker| checker.stmt(stmt));
             lowered.extend(checked);
-            let temps = self.function().temps.split_off(first);
-            if !never {
-                lowered.extend(self.drop_temps(&temps));
-            }
-            self.function().statement_scope = outer;
+            lowered.extend(dropped);
             returns |= never;
         }
         (lowered, returns)
+    }
+    /// Checks a statement in the current scope with `check`, which returns
+    /// whether it never finishes, along with whatever this does. Also returns
+    /// what drops what it stashes, once it's run.
+    pub(super) fn in_statement<T>(
+        &mut self,
+        check: impl FnOnce(&mut Self) -> (T, bool),
+    ) -> (T, Vec<ir::Stmt>, bool) {
+        let function = self.function();
+        let scope = function.drops.len() - 1;
+        let outer = std::mem::replace(&mut function.statement_scope, scope);
+        let first = function.temps.len();
+        let (checked, never) = check(self);
+        let temps = self.function().temps.split_off(first);
+        let dropped = match never {
+            true => vec![],
+            false => self.drop_temps(&temps),
+        };
+        self.function().statement_scope = outer;
+        (checked, dropped, never)
     }
     /// Checks a statement inside a function, returning what it compiles to,
     /// or `None` if it declares a function or group, which compile
     /// separately, or if it has an error. Also returns whether it never
     /// finishes on any path, so the code after it can't run, which is the
-    /// case for a `return`, `break` or `continue`, and for anything that
-    /// evaluates a `Never`. An `if` never finishes if both of its blocks
-    /// don't, so one without an `else` always can, and a `match` never
-    /// finishes if none of its arms do, which is enough since every value is
-    /// matched. A `require` can, since its condition can be true. A `loop`
-    /// only finishes if a `break` leaves it, so one without never does.
+    /// case for anything that evaluates a `Never`, such as a `return`, as
+    /// `Checker::control` says. A `require` can finish, since its condition can
+    /// be true.
     ///
     /// At the top of a function's body, nothing can leave a loop around it,
     /// so a body that never finishes always returns, or never ends.
@@ -260,125 +281,6 @@ impl<'a> Checker<'a> {
                     None => {}
                 }
                 (vec![ir::Stmt::Assign { local, value: expr }], never)
-            }
-            StmtKind::Assign { name, value } => {
-                let target = Name {
-                    span: stmt.span,
-                    ..Name::new(name)
-                };
-                let error = match self.lookup(&target) {
-                    Ok(Binding::Value {
-                        mutability: Mutability::Var,
-                        ty: expected,
-                        local,
-                    }) => {
-                        // The value takes its type from the variable, which
-                        // consumes it, and can be used again even if it was
-                        // consumed.
-                        let (found, never) =
-                            self.evaluating(|checker| checker.expr_as(value, expected.as_ref()));
-                        if self.function().borrowed.contains_key(&local) {
-                            let ty = found.ty.as_ref();
-                            let value_expr = self.borrow_again(local, value, ty, found.expr);
-                            self.check_assignable(name, value.span, expected, found.ty);
-                            let assign = ir::Stmt::Assign {
-                                local,
-                                value: value_expr,
-                            };
-                            return (vec![assign], never);
-                        }
-                        let by = format!("assigning to `{name}`");
-                        let kept = self.consume_expr(value, found.ty.as_ref(), &by);
-                        // Its value is replaced, so it's dropped, unless
-                        // something has consumed it, once the new value has
-                        // been evaluated, which can use it.
-                        let flow = self.flow();
-                        let replaced = self.holds_own(local, &flow);
-                        let dropped = match replaced {
-                            true => self.drop_local(local, &taken_paths(&flow, local)),
-                            false => vec![],
-                        };
-                        self.reassign(local);
-                        if let Some(kept) = kept {
-                            self.keep_parts(kept, local, name);
-                        }
-                        let ty = expected.clone();
-                        self.check_assignable(name, value.span, expected, found.ty);
-                        let value = found.expr;
-                        let Some(ty) = ty.filter(|_| !dropped.is_empty()) else {
-                            return (vec![ir::Stmt::Assign { local, value }], never);
-                        };
-                        let new = self.push_local(Some(ty));
-                        let mut lowered = vec![ir::Stmt::Assign { local: new, value }];
-                        lowered.extend(dropped);
-                        lowered.push(ir::Stmt::Assign {
-                            local,
-                            value: ir::Expr::Local(new),
-                        });
-                        return (lowered, never);
-                    }
-                    Ok(Binding::Value {
-                        mutability: Mutability::Let,
-                        ..
-                    }) => Some(CheckError::AssignToConstant(name.clone())),
-                    Ok(Binding::Function(_)) => Some(CheckError::AssignToFunction(name.clone())),
-                    Ok(Binding::Type(_) | Binding::Alias(_) | Binding::Generic(_)) => {
-                        Some(CheckError::TypeAsValue(name.clone()))
-                    }
-                    Ok(Binding::Trait(_)) => Some(CheckError::TraitAsValue(name.clone())),
-                    // `lookup` never finds top-level values from inside a
-                    // function, which is the only place assignments can be.
-                    Ok(Binding::Global(_)) => {
-                        self.lookup_error(&target, LookupError::Captured);
-                        None
-                    }
-                    Err(error) => {
-                        self.lookup_error(&target, error);
-                        None
-                    }
-                };
-                if let Some(error) = error {
-                    self.error(stmt.span, error);
-                }
-                // The value is still checked, so its errors are found.
-                let (_, never) = self.evaluating(|checker| checker.expr(value));
-                (vec![], never)
-            }
-            StmtKind::If {
-                cond,
-                then_block,
-                else_block,
-            } => {
-                // The values the condition binds are only visible in the
-                // first block, which is the only one where its pattern
-                // matched.
-                self.enter_scope();
-                let checked = self.condition(cond, "if");
-                let candidates = self.in_scope(1);
-                let before = self.flow();
-                // So it only holds what its value keeps there.
-                if let Condition::Match { value, pattern } = cond {
-                    self.keep_matched(value, pattern);
-                }
-                let (mut then_lowered, then_returns) = self.stmts(then_block);
-                then_lowered.splice(0..0, checked.dropped);
-                then_lowered.extend(self.exit_scope(then_returns));
-                let then_flow = self.set_flow(before.clone());
-                let (mut lowered, otherwise) = self.otherwise(checked.lowered, checked.matched);
-                let (mut else_lowered, else_returns) = match else_block {
-                    Some(else_block) => self.block(else_block),
-                    None => (vec![], false),
-                };
-                else_lowered.splice(0..0, otherwise);
-                let else_flow = self.flow();
-                let paths = vec![(then_flow, then_returns), (else_flow, else_returns)];
-                let blocks = vec![&mut then_lowered, &mut else_lowered];
-                self.join_blocks(paths, blocks, before, &candidates);
-                let lowered = lowered
-                    .take()
-                    .map(|cond| cond.branch(then_lowered, else_lowered));
-                let never = checked.never || then_returns && else_returns;
-                (lowered.into_iter().collect(), never)
             }
             // Compiles to an `if` that does nothing when `cond` holds.
             StmtKind::Require { cond, else_block } => {
@@ -422,89 +324,6 @@ impl<'a> Checker<'a> {
                     .take()
                     .map(|cond| cond.branch(checked.dropped, else_lowered));
                 (lowered.into_iter().collect(), never)
-            }
-            StmtKind::Loop { label, body } => {
-                let label = label.as_deref();
-                if let Some(label) = label
-                    && self.loops().iter().any(|outer| outer.label == Some(label))
-                {
-                    self.error(stmt.span, CheckError::LabelRedeclared(label.to_string()));
-                }
-                let errors = self.errors.len();
-                let mut lowered = vec![];
-                // Checked until every run of its block starts the same.
-                loop {
-                    let checkpoint = self.checkpoint();
-                    let before = self.start_loop();
-                    let first_local = self.local_count();
-                    let scope_depth = self.function().drops.len();
-                    let index = self.loops().len();
-                    self.loops().push(LoopContext {
-                        label,
-                        broken: false,
-                        first_local,
-                        exposed: HashMap::new(),
-                        copied: HashMap::new(),
-                        used: vec![],
-                        repeats: vec![],
-                        breaks: vec![],
-                        scope_depth,
-                    });
-                    // Its block starts again when it finishes.
-                    let (mut body, never) = self.block(body);
-                    let loop_ = self.loops().pop().expect("pushed above");
-                    let broken = loop_.broken;
-                    match self.end_loop(before, loop_, !never, errors) {
-                        Looped::Again { flow, drops } => {
-                            self.restart(checkpoint, flow);
-                            lowered.extend(drops);
-                        }
-                        Looped::Done { breaks, repeats } => {
-                            let leaves = |stmt: &ir::Stmt| matches!(stmt, ir::Stmt::Break(broken) if *broken == index);
-                            drop_before(&mut body, &leaves, &mut breaks.into_iter());
-                            let mut repeats = repeats.into_iter();
-                            let starts = |stmt: &ir::Stmt| matches!(stmt, ir::Stmt::Continue(started) if *started == index);
-                            drop_before(&mut body, &starts, &mut repeats);
-                            body.extend(repeats.flatten());
-                            lowered.push(ir::Stmt::Loop(body));
-                            return (lowered, !broken);
-                        }
-                    }
-                }
-            }
-            StmtKind::Break(label) | StmtKind::Continue(label) => {
-                let is_break = matches!(stmt.kind, StmtKind::Break(_));
-                let keyword = if is_break { "break" } else { "continue" };
-                let Some(index) = self.loop_index(keyword, label.as_deref(), stmt.span) else {
-                    // It still can't finish, so the code after it isn't
-                    // reported as reachable.
-                    return (vec![], true);
-                };
-                // What's declared inside the loop is dropped as it leaves
-                // it, along with anything else the code after it won't drop,
-                // which `end_loop` works out.
-                let depth = self.loops()[index].scope_depth;
-                let inside: Vec<_> = self.function().drops[depth..]
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .collect();
-                // What's consumed here is consumed after the loop, or in
-                // its next run. Nothing after this runs, so it's still
-                // checked as though nothing was dropped.
-                let after = self.flow();
-                let mut lowered = self.drop_locals(&inside, true);
-                let flow = self.set_flow(after);
-                let loop_ = &mut self.loops()[index];
-                lowered.push(if is_break {
-                    loop_.broken = true;
-                    loop_.breaks.push(flow);
-                    ir::Stmt::Break(index)
-                } else {
-                    loop_.repeats.push(flow);
-                    ir::Stmt::Continue(index)
-                });
-                (lowered, true)
             }
             // Inside functions, functions and groups are only visible after
             // they're declared.
@@ -552,102 +371,11 @@ impl<'a> Checker<'a> {
             }
             // Only a `trait`'s aliases have no type.
             StmtKind::Alias(_) => (vec![], false),
-            StmtKind::Match { value, arms } => {
-                let (lowered, never) = self.match_(stmt, value, arms);
-                (lowered.into_iter().collect(), never)
-            }
             StmtKind::Destructure { pattern, value } => {
                 let (lowered, never) = self.destructure(pattern, value);
                 (lowered.into_iter().collect(), never)
             }
-            StmtKind::Return(value) => {
-                let FnContext {
-                    name,
-                    returns,
-                    returns_tagged,
-                    ..
-                } = self
-                    .cx
-                    .current_fn
-                    .clone()
-                    .expect("statements are only checked inside functions");
-                let mut tagging = vec![];
-                let mut tag = None;
-                let found = value.as_ref().map(|value| {
-                    let found = self.expr_as(value, returns.as_ref());
-                    let (stmts, found_tag) = self.return_value(value, found.ty.as_ref());
-                    tagging = stmts;
-                    tag = Some(found_tag);
-                    found
-                });
-
-                // A bare `return` returns `Unit`.
-                let function = name.to_string();
-                match (returns, found.as_ref().map(|found| &found.ty)) {
-                    (Some(expected), None) if expected != self.std_type("Unit") => {
-                        self.error(
-                            stmt.span,
-                            CheckError::MissingReturnValue { function, expected },
-                        );
-                    }
-                    (Some(expected), Some(Some(found))) if expected != *found => {
-                        self.error(
-                            value.as_ref().map_or(stmt.span, |value| value.span),
-                            CheckError::ReturnTypeMismatch {
-                                function,
-                                expected,
-                                found: found.clone(),
-                            },
-                        );
-                    }
-                    _ => {}
-                }
-                let lowered = match found {
-                    Some(found) => found.expr,
-                    None => self.unit(),
-                };
-                // Everything else is dropped once what it returns has been
-                // evaluated, which can use it.
-                let all = self.in_scope(0);
-                let dropped = self.drop_locals(&all, false);
-                // Its callers can only tell what it's part of if it says.
-                let returned = |value| match (&returns_tagged, tag) {
-                    (Some(ty), Some(tag)) => ir::Stmt::Return(ir::Expr::Construct {
-                        group: ty.id,
-                        fields: vec![value, tag],
-                    }),
-                    _ => ir::Stmt::Return(value),
-                };
-                if dropped.is_empty() && tagging.is_empty() {
-                    return (vec![returned(lowered)], true);
-                }
-                let returns = self.function().returns.clone();
-                let local = self.push_local(returns);
-                let mut stmts = vec![ir::Stmt::Assign {
-                    local,
-                    value: lowered,
-                }];
-                stmts.extend(tagging);
-                stmts.extend(dropped);
-                stmts.push(returned(ir::Expr::Local(local)));
-                (stmts, true)
-            }
-            StmtKind::Expr(expr) => {
-                // A call's return value can be ignored, which drops it if
-                // it's a new value that isn't `Copy`.
-                let (found, never) = self.evaluating(|checker| checker.expr(expr));
-                let unused = found.ty.as_ref().filter(|ty| {
-                    !self.is_copy(ty) && self.cx.current_fn.is_some() && self.place(expr).is_none()
-                });
-                let lowered = match unused {
-                    Some(ty) => ir::Expr::Drop {
-                        value: Box::new(found.expr),
-                        ty: ty.id,
-                    },
-                    None => found.expr,
-                };
-                (vec![ir::Stmt::Expr(lowered)], never)
-            }
+            StmtKind::Expr(expr) => self.unused(expr),
         }
     }
     /// What `lowered`, a condition whose pattern matched `matched`, if it has
@@ -655,7 +383,7 @@ impl<'a> Checker<'a> {
     /// that it would have matched, as `Checker::otherwise_pattern` says. Returns the
     /// condition, along with what drops that, for the start of the block
     /// that runs then.
-    fn otherwise(
+    pub(super) fn otherwise(
         &mut self,
         lowered: Option<CheckedCondition>,
         matched: Option<(Matched, Option<Type>)>,
@@ -680,45 +408,6 @@ impl<'a> Checker<'a> {
         });
         (lowered, dropped)
     }
-    /// The loops that the code being checked is inside, in the function being
-    /// checked, from the outermost.
-    fn loops(&mut self) -> &mut Vec<LoopContext<'a>> {
-        &mut self
-            .cx
-            .current_fn
-            .as_mut()
-            .expect("statements are only checked inside functions")
-            .loops
-    }
-    /// The index in `loops` of the loop that a `break` or `continue`, which
-    /// `keyword` says, refers to, or `None` if there isn't one, which is
-    /// reported at `span`. Without a label, that's the loop it's inside, as
-    /// long as there's only one.
-    fn loop_index(
-        &mut self,
-        keyword: &'static str,
-        label: Option<&str>,
-        span: Span,
-    ) -> Option<usize> {
-        let loops = self.loops();
-        let error = match label {
-            Some(label) => {
-                let found = loops.iter().rposition(|outer| outer.label == Some(label));
-                if found.is_some() {
-                    return found;
-                }
-                let label = label.to_string();
-                CheckError::LabelNotFound { keyword, label }
-            }
-            None => match loops.len() {
-                0 => CheckError::LoopNotFound(keyword),
-                1 => return Some(0),
-                _ => CheckError::LabelRequired(keyword),
-            },
-        };
-        self.error(span, error);
-        None
-    }
     /// Checks the condition of the statement starting with `keyword`, which
     /// is either a `Bool`, or a value and a pattern, which doesn't have to
     /// match every value it could be. The values the pattern binds are
@@ -730,9 +419,11 @@ impl<'a> Checker<'a> {
     pub(super) fn condition(&mut self, cond: &'a Condition, keyword: &'static str) -> Checked {
         match cond {
             Condition::Bool(cond) => {
-                let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.expr(cond));
+                let expected = self.std_type("Bool");
+                let (Typed { ty, expr }, never) =
+                    self.evaluating(|checker| checker.expr_as(cond, Some(&expected)));
                 if let Some(found) = ty
-                    && found != self.std_type("Bool")
+                    && found != expected
                 {
                     self.error(cond.span, CheckError::ConditionNotBool { keyword, found });
                 }
@@ -780,86 +471,11 @@ impl<'a> Checker<'a> {
             .len()
     }
     /// Checks expressions with `check`, also returning whether they evaluate
-    /// a `Never`.
+    /// a `Never`. What's around them only does too if they give one.
     pub(super) fn evaluating<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> (T, bool) {
-        self.evaluated_never = false;
+        let outer = std::mem::replace(&mut self.evaluated_never, false);
         let checked = check(self);
-        (checked, self.evaluated_never)
-    }
-    /// Checks a `match` on `value`, whose arms' patterns must together match
-    /// every value it could be, with each matching something the ones before
-    /// it don't, returning what it compiles to.
-    /// Also returns whether it always returns, as `stmt` does.
-    pub(super) fn match_(
-        &mut self,
-        stmt: &'a Stmt,
-        value: &Expr,
-        arms: &'a [MatchArm],
-    ) -> (Option<ir::Stmt>, bool) {
-        let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.matching(value));
-        let matched = self.matched(value, ty.as_ref());
-        let mut patterns = vec![];
-        let mut bodies = vec![];
-        let mut spaces = vec![];
-        let mut returns = true;
-        // Each arm starts with what was consumed before the `match`. Its
-        // pattern's `let`s are parts of what the value is part of, and its
-        // `var`s take what they bind out of it.
-        let candidates = self.in_scope(0);
-        let before = self.flow();
-        let mut paths = vec![];
-        for arm in arms {
-            // A pattern's bindings are only visible in its arm's block. Arms
-            // are still checked when the type is unknown, so the errors in
-            // their blocks are found.
-            self.enter_scope();
-            self.set_flow(before.clone());
-            let first = self.local_count();
-            let (mut pattern, space) = self.pattern(&arm.pattern, ty.as_ref());
-            let dropped = self.bind_matched(
-                &matched,
-                first,
-                (&arm.pattern, pattern.as_mut()),
-                ty.as_ref(),
-            );
-            self.keep_matched(value, &arm.pattern);
-            let (mut body, arm_returns) = self.stmts(&arm.body);
-            body.splice(0..0, dropped);
-            body.extend(self.exit_scope(arm_returns));
-            paths.push((self.flow(), arm_returns));
-            spaces.push(space);
-            returns &= arm_returns;
-            patterns.push(pattern);
-            bodies.push(body);
-        }
-        self.join_blocks(paths, bodies.iter_mut().collect(), before, &candidates);
-        let lowered: Vec<_> = patterns
-            .into_iter()
-            .zip(bodies)
-            .filter_map(|(pattern, body)| {
-                Some(ir::MatchArm {
-                    pattern: pattern?,
-                    body,
-                })
-            })
-            .collect();
-        let returns = never || returns;
-
-        // Patterns with errors have already been reported, and can't be told
-        // apart from patterns that match anything.
-        let Some(ty) = ty else {
-            return (None, returns);
-        };
-        if lowered.len() < arms.len() {
-            return (None, returns);
-        }
-        self.check_exhaustive(&ty, stmt.span, arms, spaces);
-        let lowered = ir::Stmt::Match {
-            value: expr,
-            ty: ty.id,
-            arms: lowered,
-        };
-        (Some(lowered), returns)
+        (checked, std::mem::replace(&mut self.evaluated_never, outer))
     }
     /// Checks `pattern = value`, which declares the values that `pattern`
     /// binds in the current scope. With nothing to fall back on, `pattern`
@@ -868,7 +484,7 @@ impl<'a> Checker<'a> {
     pub(super) fn destructure(
         &mut self,
         pattern: &'a Pattern,
-        value: &Expr,
+        value: &'a Expr,
     ) -> (Option<ir::Stmt>, bool) {
         let (Typed { ty, expr }, never) = self.evaluating(|checker| checker.matching(value));
         let matched = self.matched(value, ty.as_ref());

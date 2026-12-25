@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-// The return type of a function that doesn't return anything useful.
-// Functions without an explicit return type return `Unit`, and it's created
-// with `()`.
+// The type of what doesn't give anything useful, such as an assignment, or a
+// block that doesn't end with a value. Functions without an explicit return
+// type return `Unit`, and it's created with `()`.
 alias Unit = ()

@@ -1105,6 +1105,15 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
             .is_some_and(|block| block.get_terminator().is_some())
     }
 
+    /// Starts building a block that nothing reaches, for code after something
+    /// that never finishes.
+    fn start_unreachable(&self) {
+        let block = self
+            .context
+            .append_basic_block(self.current_function(), "unreachable");
+        self.builder.position_at_end(block);
+    }
+
     fn block(&mut self, stmts: &[Stmt]) -> Result<(), BuilderError> {
         for stmt in stmts {
             // Statements after a `return` can't be reached, so they're left
@@ -1296,6 +1305,20 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                 let value = self.expr(value)?;
                 self.builder.build_store(self.locals[*local].0, value)?;
                 value
+            }
+            Expr::Block { stmts, value } => {
+                self.block(stmts)?;
+                // They might have left it, such as with a `return`, but
+                // what's around it still has to be built.
+                if self.is_terminated() {
+                    self.start_unreachable();
+                }
+                self.expr(value)?
+            }
+            &Expr::Unreachable(ty) => {
+                self.builder.build_unreachable()?;
+                self.start_unreachable();
+                self.types[ty].const_zero()
             }
             Expr::GenericValue { .. } => {
                 unreachable!("generic values are integers by the time they're compiled")
@@ -8575,5 +8598,323 @@ mod tests {
         }
         let src = "fn main() -> Int {\nlet x: IntU8 = 254\nlet y = x + 1\nreturn 0\n}";
         assert!(!traps("u8_max", src));
+    }
+
+    #[test]
+    fn control_flow_can_be_used_as_values() {
+        let src = "
+            fn pick(_ c: Bool) -> Int { if c { 10 } else { 20 } }
+            fn classify(_ n: Int) -> Int {
+                match n {
+                    0 => { 1 }
+                    1 => { 2 }
+                    _ => {
+                        let double = n * 2
+                        return double + 1
+                    }
+                }
+            }
+            fn main() -> Int {
+                let x = if true { 1 } else { 2 }
+                let y = match x {
+                    1 => { 7 }
+                    _ => { 0 }
+                } * 2
+                return x + y + pick(true) + pick(false) + classify(2) + classify(0) * 0 + (if false { 1 } else { 5 })
+            }
+            ";
+        assert_eq!(run(src), 55);
+    }
+
+    #[test]
+    fn blocks_can_give_parts_of_what_is_outside_them() {
+        let src = "
+            group Team {
+                members: List<Int>
+                others: List<Int>
+            }
+            impl Team {
+                static fn make() -> Self { Self { members: List.new([1, 2]), others: List.new([3]) } }
+                consuming fn takeMembers() -> List<Int> { self.members }
+            }
+            fn f(_ c: Bool) -> IntU {
+                let t = Team.make()
+                let l = if c { t.members } else { t.takeMembers().append(4) }
+                return l.count
+            }
+            fn g(_ c: Bool) -> IntU {
+                let t = Team.make()
+                let l = if c { t.members } else { t.others }
+                let n = l.count + t.members.count
+                let k = l.append(7)
+                return n + k.count
+            }
+            fn h(_ c: Bool) -> IntU {
+                let t = Team.make()
+                let l = if c { t.members } else { List.new([1, 2, 3, 4]) }
+                return l.count + t.members.count
+            }
+            fn main() -> Int {
+                let a = f(true) + f(false)
+                let b = g(true) + g(false)
+                let c = h(true) + h(false)
+                return if a == 5 & b == 12 & c == 10 { 6 } else { 0 }
+            }
+            ";
+        assert_eq!(run(src), 6);
+    }
+
+    #[test]
+    fn nested_blocks_give_values_of_their_own_or_locals() {
+        let src = "
+            fn f(_ n: Int) -> List<Int> {
+                let a = List.new([1, 2])
+                let b = List.new([3])
+                let x = if n == 0 {
+                    a
+                } else if n == 1 {
+                    if n > 5 { b.clone() } else { b }
+                } else {
+                    match n {
+                        2 => {
+                            a.append(1)
+                        }
+                        3 => {
+                            if a.count == 2 { a } else { b }
+                        }
+                        _ => {
+                            return b
+                        }
+                    }
+                }
+                return x
+            }
+            fn main() -> Int {
+                if f(0).count + f(1).count + f(2).count + f(3).count + f(4).count == 9 { 11 } else { 0 }
+            }
+            ";
+        assert_eq!(run(src), 11);
+    }
+
+    #[test]
+    fn vars_can_be_given_the_values_of_blocks_in_loops() {
+        let src = "
+            fn main() -> Int {
+                var list = List.new([1])
+                let spare = List.new([5, 5])
+                var i = 0
+                var seen: IntU = 0
+                loop {
+                    i = i + 1
+                    let x = if i == 2 { spare.clone() } else { list.clone() }
+                    seen = seen + x.count
+                    list = if i == 3 { list.append(i) } else { list }
+                    if i == 4 { break }
+                }
+                loop {
+                    i = i + 1
+                    let y = if i == 6 { list } else { List.new([1]) }
+                    list = if y.count > 5 { List.new([2]) } else { y }
+                    if i > 7 { break }
+                }
+                return if seen == 6 & list.count == 1 { 4 } else { 0 }
+            }
+            ";
+        assert_eq!(run(src), 4);
+    }
+
+    #[test]
+    fn functions_lend_what_their_blocks_give() {
+        let src = "
+            group Pair {
+                a: List<Int>
+                b: List<Int>
+            }
+            impl Pair {
+                static fn make() -> Self { Self { a: List.new([1]), b: List.new([1, 2]) } }
+                fn pick(_ c: Bool) -> List<Int> { if c { self.a } else { self.b } }
+                fn pick2(_ c: Bool) -> List<Int> {
+                    let r = if c { self.a } else { self.b }
+                    return r
+                }
+                consuming fn grow(_ c: Bool) -> Self {
+                    if c { return self }
+                    return self
+                }
+            }
+            fn main() -> Int {
+                let p = Pair.make()
+                let x = p.pick(true)
+                let y = p.pick2(false)
+                let q = p.grow(true)
+                let z = x.count + y.count + q.a.count
+                let taken = q.pick(false)
+                let more = taken.append(1)
+                return if z + more.count == 7 { 5 } else { 0 }
+            }
+            ";
+        assert_eq!(run(src), 5);
+    }
+
+    #[test]
+    fn values_matched_in_blocks_can_be_given() {
+        let src = "
+            fn f(_ o: consuming Option<List<Int>>) -> IntU {
+                let l = match o {
+                    .some.new(let l) => { l }
+                    .none.new(_) => { return 0 }
+                }
+                return l.count
+            }
+            fn g(_ o: consuming Option<List<Int>>) -> List<Int> {
+                match o {
+                    .some.new(let l) => { l }
+                    .none.new(_) => { List.new([9]) }
+                }
+            }
+            fn h(_ o: consuming Option<List<Int>>) -> List<Int> {
+                let l = match o {
+                    .some.new(let l) => { l }
+                    .none.new(_) => { List.new([9]) }
+                }
+                return l.append(1)
+            }
+            fn main() -> Int {
+                let s = f(.none.new()) + f(.some.new(List.new([1, 2])))
+                let t = g(.none.new()).count + g(.some.new(List.new([1, 2]))).count
+                let u = h(.none.new()).count + h(.some.new(List.new([1, 2]))).count
+                return if s + t + u == 10 { 5 } else { 0 }
+            }
+            ";
+        assert_eq!(run(src), 5);
+    }
+
+    #[test]
+    fn leaving_from_an_operand_drops_the_others() {
+        let src = "
+            fn two(_ a: consuming List<Int>, _ n: IntU) -> IntU { a.count + n }
+            fn main() -> Int {
+                var i: IntU = 0
+                var total: IntU = 0
+                outer: loop {
+                    i = i + 1
+                    let base = List.new([1])
+                    loop {
+                        total = total + two(base.clone(), if i == 2 { continue outer } else if i > 3 { break outer } else { 1 })
+                        total = total + two(base, if total > 100 { continue outer } else { break outer })
+                    }
+                }
+                return if total == 2 { 5 } else { 0 }
+            }
+            ";
+        assert_eq!(run(src), 5);
+    }
+
+    #[test]
+    fn functions_can_be_declared_in_blocks_of_operands() {
+        let src = "
+            fn f(_ n: Int) -> Int {
+                let list = List<Int>.new().append(match n {
+                    8 => { 1 }
+                    _ => {
+                        fn double(_ n: Int) -> Int { n * 2 }
+                        return double(n)
+                    }
+                })
+                return n * 10 + list.element(at: 0)!!
+            }
+
+            fn main() -> Int { f(8) + f(3) }
+            ";
+        assert_eq!(run(src), 87);
+    }
+
+    #[test]
+    fn top_level_values_run_their_control_flow() {
+        // Only other top-level values can use them, so one stops the program
+        // if they're wrong.
+        let src = "
+            let limit = if start > 3 { start + 1 } else { 1 }
+            let start = 4
+            let total = match limit {
+                0 => { 0 }
+                let last => { sum(to: last) }
+            }
+            let checked = if total == 15 { total } else { exit() }
+
+            fn sum(to last: Int) -> Int {
+                if last == 0 { 0 } else { last + sum(to: last - 1) }
+            }
+
+            fn main() -> Int { 3 }
+            ";
+        assert_eq!(run(src), 3);
+    }
+
+    #[test]
+    fn returning_from_an_operand_drops_the_others() {
+        let src = "
+            fn both(_ list: consuming List<Int>, _ n: IntU) -> IntU { list.count + n }
+
+            fn borrow(_ list: List<Int>, _ n: IntU) -> IntU { list.count + n }
+
+            fn given(_ c: Bool) -> IntU {
+                both(List.new([1, 2]), if c { return 1 } else { 3 })
+            }
+
+            fn moved(_ c: Bool) -> IntU {
+                let list = List.new([1])
+                return both(list, if c { return 1 } else { 0 })
+            }
+
+            fn receiver(_ c: Bool) -> IntU {
+                let list = List.new([1])
+                let longer = List.new([1]).append(if c { return 1 } else { 5 })
+                return list.append(if c { return 1 } else { 5 }).count + longer.count
+            }
+
+            fn borrowed(_ c: Bool) -> IntU {
+                borrow(List.new([1]), if c { return 1 } else { 5 })
+            }
+
+            fn tuple(_ c: Bool) -> IntU {
+                let pair = (
+                    a: List.new([1]),
+                    b: if c { return 1 } else { List.new([2]) },
+                )
+                return pair.a.count + [pair.b, if c { return 1 } else { List.new([1]) }].count
+            }
+
+            fn main() -> Int {
+                let a = given(true) + given(false) * 10
+                let b = moved(true) + moved(false) * 10
+                let c = receiver(true) + receiver(false) * 10
+                let d = borrowed(true) + borrowed(false) * 10
+                let e = tuple(true) + tuple(false) * 10
+                return IntS.new(a + b + c + d + e)!!
+            }
+            ";
+        assert_eq!(run(src), 5 + 10 * (5 + 1 + 4 + 6 + 3));
+    }
+
+    #[test]
+    fn operands_keep_their_values_while_later_ones_change_them() {
+        let src = "
+            fn join(_ a: Int, _ b: Int, _ c: Int) -> Int { a * 100 + b * 10 + c }
+
+            fn one(_ done: Unit) -> Int { 1 }
+
+            fn zero(_ done: Unit) -> IntU { 0 }
+
+            fn main() -> Int {
+                var x = 3
+                let joined = join(x, one(x = 2) + 1, x)
+                let sum = x * 10 + one(x = 1)
+                var array = [1, 2, 3]
+                let element = array.element(at: zero(array = [7, 8, 9]))!!
+                return joined * 1000 + sum * 10 + element
+            }
+            ";
+        assert_eq!(run(src), 322_211);
     }
 }
