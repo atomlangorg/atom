@@ -30,12 +30,130 @@ pub(super) fn int_range(bits: u32, signed: bool) -> (i128, i128) {
 impl<'a> Checker<'a> {
     /// Finds the type `ty`, reporting an error if it can't be found.
     pub(super) fn resolve_type(&mut self, ty: &TypeName) -> Option<Type> {
-        match ty {
+        let found = self.resolve_arg(ty)?;
+        let span = match ty {
+            TypeName::Named(name) => name.span,
+            TypeName::SelfParam(_, span) | TypeName::Value(_, span) => *span,
+            // They're always types.
+            TypeName::Generic { .. } | TypeName::Tuple(_) => return Some(found),
+        };
+        if self.is_value(&found) {
+            self.error(span, CheckError::ValueAsType(ty.to_string()));
+            return None;
+        }
+        Some(found)
+    }
+    /// Finds `arg`, an argument of a generic type, which is a type or an
+    /// integer, reporting an error if it can't be found.
+    fn resolve_arg(&mut self, arg: &TypeName) -> Option<Type> {
+        match arg {
             TypeName::Named(name) => self.resolve_named_type(name),
             TypeName::Generic { name, args } => self.generic_type(name, args),
             TypeName::SelfParam(param, span) => self.self_param(param, *span),
             TypeName::Tuple(elements) => self.resolve_tuple(elements),
+            TypeName::Value(value, span) => {
+                let ty = self.std_type("IntU");
+                let pointer = self.pointer_width.expect("`Checker::new` sets it");
+                let (min, max) = int_range(pointer.bits(), false);
+                let given = i128::from(*value);
+                if given > max {
+                    let error = CheckError::IntOutOfRange {
+                        value: given,
+                        ty,
+                        min,
+                        max,
+                    };
+                    self.error(*span, error);
+                    return None;
+                }
+                Some(self.value(*value))
+            }
         }
+    }
+    /// What stands for the integer `value` where a generic type's arguments
+    /// are, which is created the first time it's needed.
+    pub(super) fn value(&mut self, value: u64) -> Type {
+        let name = value.to_string();
+        let id = match self.value_ids.get(&value) {
+            Some(&id) => id,
+            None => {
+                let kind = TypeKind::Value(Some(value));
+                let id = self.add_type(name.clone(), self.cx.file, kind);
+                self.value_ids.insert(value, id);
+                id
+            }
+        };
+        Type {
+            id,
+            name,
+            parts: None,
+        }
+    }
+    /// Whether `ty` stands for an integer, rather than being a type.
+    pub(super) fn is_value(&self, ty: &Type) -> bool {
+        matches!(self.types[ty.id].kind, TypeKind::Value(_))
+    }
+    /// What stands for the integer that `ty`'s parameter called `name` is, if
+    /// it's made from a generic type with a `let` parameter called that.
+    pub(super) fn generic_value(&self, ty: &Type, name: &str) -> Option<Type> {
+        let (template, args) = self.found_args(ty)?;
+        let index = self.templates[template]
+            .params
+            .iter()
+            .position(|param| param.name == name && param.value.is_some())?;
+        Some(args[index].clone())
+    }
+    /// How many elements the type with `id` has, if it's an array and that's
+    /// known.
+    pub(super) fn array_count(&self, id: usize) -> Option<u64> {
+        match &self.types[id].kind {
+            TypeKind::Array { count, .. } => match self.types[count.id].kind {
+                TypeKind::Value(count) => count,
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    /// Checks that each array type made since this was last called has at most
+    /// `ir::MAX_ELEMENTS` elements, including those of the arrays its elements
+    /// hold, once every type has been defined without errors.
+    pub(super) fn check_array_lengths(&mut self) {
+        let mut counts = HashMap::new();
+        for (id, file, span) in std::mem::take(&mut self.unchecked_arrays) {
+            let count = self.elements_held(id, &mut counts);
+            if count > ir::MAX_ELEMENTS {
+                self.error_in(file, span, CheckError::ArrayTooLong(count));
+            }
+        }
+    }
+    /// How many elements the arrays that a value of the type with `id` is, or
+    /// holds, have altogether. `counts` has those that are already known.
+    fn elements_held(&self, id: usize, counts: &mut HashMap<usize, u64>) -> u64 {
+        if let Some(&count) = counts.get(&id) {
+            return count;
+        }
+        let held = self.contained_types(id).into_iter();
+        let held = held.map(|held| self.elements_held(held, counts));
+        let count = match &self.types[id].kind {
+            // It only ever holds the value of one of them.
+            TypeKind::Choice(_) => held.max().unwrap_or(0),
+            TypeKind::Array { .. } => {
+                let each = held.fold(1, u64::max);
+                self.array_count(id).unwrap_or(0).saturating_mul(each)
+            }
+            _ => held.fold(0, u64::saturating_add),
+        };
+        counts.insert(id, count);
+        count
+    }
+    /// The type of the elements of `ty`, as it was found, for the code at
+    /// `span`, if it's an array.
+    pub(super) fn array_element(&mut self, ty: &Type, span: Span) -> Option<Type> {
+        let element = |checker: &Self, id: usize| match &checker.types[id].kind {
+            TypeKind::Array { element, .. } => element.clone(),
+            _ => None,
+        };
+        self.as_found(ty, element, span)
     }
     /// Finds the tuple type with `elements`, whose elements are read by the
     /// names they're declared with, reporting an error if any of their types
@@ -146,10 +264,14 @@ impl<'a> Checker<'a> {
     }
     /// The type of the field at `index` of `ty`, as it was found, for the
     /// code at `span`. A type made from a generic type has the fields of
-    /// that type, with its arguments as they were found.
+    /// that type, with its arguments as they were found. An array's are its
+    /// elements.
     pub(super) fn field_type(&mut self, ty: &Type, index: usize, span: Span) -> Option<Type> {
         if self.elements(ty.id).is_some() {
             return self.element_types(ty).get(index).cloned();
+        }
+        if let TypeKind::Array { .. } = self.types[ty.id].kind {
+            return self.array_element(ty, span);
         }
         let field = |checker: &Self, id: usize| checker.fields(id).get(index)?.ty.clone();
         self.as_found(ty, field, span)
@@ -208,8 +330,20 @@ impl<'a> Checker<'a> {
             return None;
         }
         // Every argument is resolved, so each one's errors are found.
-        let args: Vec<_> = args.iter().map(|arg| self.resolve_type(arg)).collect();
+        let args: Vec<_> = args.iter().map(|arg| self.resolve_arg(arg)).collect();
         let args = args.into_iter().collect::<Option<Vec<_>>>()?;
+        for (param, arg) in self.templates[template].params.iter().zip(&args) {
+            if param.value.is_some() != self.is_value(arg) {
+                let error = CheckError::WrongGenericKind {
+                    ty: name.to_string(),
+                    param: param.name.clone(),
+                    is_value: param.value.is_some(),
+                    found: arg.clone(),
+                };
+                self.error(name.span, error);
+                return None;
+            }
+        }
         self.named_instance(template, args, name)
     }
     /// The type made from the generic type called `name`, at `template` in
@@ -265,7 +399,7 @@ impl<'a> Checker<'a> {
         match self.templates[template]
             .params
             .iter()
-            .position(|found| found == param)
+            .position(|found| found.name == param)
         {
             Some(index) => Some(args[index].clone()),
             None => {
@@ -306,14 +440,14 @@ impl<'a> Checker<'a> {
     pub(super) fn declare_template(
         &mut self,
         name: &'a str,
-        params: &'a [String],
+        params: &'a [GenericParam],
         decls: &'a [ast::Constraint],
         stmt: &'a Stmt,
     ) {
         let mut seen = HashSet::new();
         for param in params {
-            if !seen.insert(param) {
-                self.error(stmt.span, CheckError::Redeclared(param.clone()));
+            if !seen.insert(&param.name) {
+                self.error(stmt.span, CheckError::Redeclared(param.name.clone()));
             }
         }
         self.templates.push(Template {
@@ -337,17 +471,36 @@ impl<'a> Checker<'a> {
         let Template {
             file, params, stmt, ..
         } = self.templates[template];
+        for param in params {
+            let Some(value) = &param.value else {
+                continue;
+            };
+            let found = self.at_top_level(file, None, |checker| checker.resolve_type(value));
+            if let Some(found) = found
+                && found != self.std_type("IntU")
+            {
+                let error = CheckError::GenericValueNotIntU {
+                    param: param.name.clone(),
+                    found,
+                };
+                self.error_in(file, param.span, error);
+            }
+        }
         // Its arguments can be types that aren't `Copy`, so its code can't
         // copy values of its parameters' types unless it constrains them to
         // `Copy`.
         let stand_ins = params
             .iter()
             .map(|param| {
-                let id = self.add_type(param.clone(), file, TypeKind::Group(vec![]));
+                let kind = match param.value {
+                    Some(_) => TypeKind::Value(None),
+                    None => TypeKind::Group(vec![]),
+                };
+                let id = self.add_type(param.name.clone(), file, kind);
                 self.types[id].not_copy = true;
                 Type {
                     id,
-                    name: param.clone(),
+                    name: param.name.clone(),
                     parts: None,
                 }
             })
@@ -412,7 +565,22 @@ impl<'a> Checker<'a> {
             }
             return None;
         }
+        // How many elements those of an array hold isn't known until every
+        // type has been defined, so `check_array_lengths` checks that.
+        let mut is_array = false;
+        if template == self.std_template("Array")
+            && let TypeKind::Value(Some(count)) = self.types[args[1].id].kind
+        {
+            if count > ir::MAX_ELEMENTS {
+                self.error(span, CheckError::ArrayTooLong(count));
+                return None;
+            }
+            is_array = true;
+        }
         let id = self.new_instance(template, args, &name);
+        if is_array {
+            self.unchecked_arrays.push((id, self.cx.file, span));
+        }
         self.unfilled.push(id);
         self.fill_instances();
         Some(Type { id, name, parts })
@@ -501,7 +669,13 @@ impl<'a> Checker<'a> {
                     TypeKind::Primitive(
                         primitive @ (ir::Primitive::Int { .. } | ir::Primitive::Bool),
                     ) => TypeKind::Primitive(primitive),
-                    TypeKind::Tuple(_) => unreachable!("tuples aren't generic"),
+                    TypeKind::Array { element, count } => TypeKind::Array {
+                        element: substitute(element),
+                        count: substitute(Some(count)).expect("an integer isn't nested"),
+                    },
+                    TypeKind::Tuple(_) | TypeKind::Value(_) => {
+                        unreachable!("tuples and integers aren't generic")
+                    }
                 }
             });
             self.types[id].kind = kind;
@@ -718,6 +892,17 @@ impl<'a> Checker<'a> {
             self.error(span, CheckError::PrimitiveOutsideStdlib(name.to_string()));
             return;
         }
+        if name == "Array" {
+            let (_, args) = self.types[id]
+                .instance
+                .as_ref()
+                .expect("`Array` is generic");
+            self.types[id].kind = TypeKind::Array {
+                element: Some(args[0].clone()),
+                count: args[1].clone(),
+            };
+            return;
+        }
         let int = |width, signed| ir::Primitive::Int { width, signed };
         let pointer = self.pointer_width.expect("`Checker::new` sets it");
         let primitive = match name {
@@ -782,6 +967,12 @@ impl<'a> Checker<'a> {
     pub(super) fn define_group(&mut self, id: usize, name: &str, fields: &'a [Field]) {
         // Field names only need to be unique within their group.
         let mut field_names = HashSet::new();
+        // Its `let` parameters are read like fields, so they share names.
+        if let Some((template, _)) = self.cx.type_params {
+            let params = self.templates[template].params.iter();
+            let values = params.filter(|param| param.value.is_some());
+            field_names.extend(values.map(|param| &param.name));
+        }
         for field in fields {
             if !field_names.insert(&field.name) {
                 self.error(
@@ -807,8 +998,8 @@ impl<'a> Checker<'a> {
         }
     }
     /// The `id`s of the types that the type with `id` holds directly: a
-    /// group's fields, the values of a choice's options, or a tuple's
-    /// elements.
+    /// group's fields, the values of a choice's options, or a tuple's or
+    /// array's elements, which are only given once for an array.
     pub(super) fn contained_types(&self, id: usize) -> Vec<usize> {
         match &self.types[id].kind {
             TypeKind::Group(fields) => fields
@@ -820,7 +1011,8 @@ impl<'a> Checker<'a> {
                 .filter_map(|option| option.ty.as_ref())
                 .collect(),
             TypeKind::Tuple(elements) => elements.iter().map(|element| &element.ty).collect(),
-            TypeKind::Primitive(_) => vec![],
+            TypeKind::Array { element, .. } => element.iter().collect(),
+            TypeKind::Primitive(_) | TypeKind::Value(_) => vec![],
         }
         .into_iter()
         .map(|ty| ty.id)

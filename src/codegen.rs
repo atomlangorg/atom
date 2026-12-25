@@ -28,7 +28,8 @@
 //! values, which they share. The tag is the narrowest integer that can number
 //! every option, as `ir::tag_width` says, and a choice with at most one
 //! option has none. `ChoiceTag`s and `ChoiceOption`s are as wide as their
-//! choice's tag, or `{}` when it has none. Every Atom function becomes an
+//! choice's tag, or `{}` when it has none. An `Array` is an LLVM array of its
+//! elements. Every Atom function becomes an
 //! internal LLVM function, so only the C `main` is
 //! visible to the linker. It sets every top-level value, then calls Atom's
 //! `main`, whose result is the exit code.
@@ -68,8 +69,8 @@ use inkwell::{
     },
     types::{BasicType, BasicTypeEnum, FunctionType, IntType},
     values::{
-        BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, GlobalValue, IntValue,
-        PointerValue,
+        AggregateValue, AggregateValueEnum, BasicMetadataValueEnum, BasicValueEnum, FunctionValue,
+        GlobalValue, IntValue, PointerValue,
     },
 };
 
@@ -344,6 +345,9 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                 TypeDef::Group { name, .. } | TypeDef::Choice { name, .. } => {
                     self.context.opaque_struct_type(name).into()
                 }
+                // LLVM's arrays can't be named before their elements' types
+                // are, so `define_type` replaces this.
+                TypeDef::Array { .. } => self.context.struct_type(&[], false).into(),
             };
             self.types.push(ty);
         }
@@ -368,6 +372,12 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
             TypeDef::Primitive(_) => return,
             TypeDef::Group { fields, .. } => fields,
             TypeDef::Choice { options, .. } => options,
+            &TypeDef::Array { element, count } => {
+                self.define_type(element, defined);
+                let count = u32::try_from(count).expect("it's at most `ir::MAX_ELEMENTS`");
+                self.types[id] = self.types[element].array_type(count).into();
+                return;
+            }
         };
         for &ty in held {
             self.define_type(ty, defined);
@@ -401,7 +411,9 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                 self.slots[id] = slots;
                 order.iter().map(|&index| self.types[held[index]]).collect()
             }
-            TypeDef::Primitive(_) => unreachable!("primitives have no fields"),
+            TypeDef::Primitive(_) | TypeDef::Array { .. } => {
+                unreachable!("primitives have no fields, and arrays are done above")
+            }
         };
         self.types[id].into_struct_type().set_body(&body, false);
     }
@@ -442,7 +454,7 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
     fn tag_type(&self, choice: usize) -> Option<IntType<'ctx>> {
         let options = match &self.program.types[choice] {
             TypeDef::Choice { options, .. } => options.len(),
-            TypeDef::Primitive(_) | TypeDef::Group { .. } => 0,
+            TypeDef::Primitive(_) | TypeDef::Group { .. } | TypeDef::Array { .. } => 0,
         };
         tag_width(options).map(|width| self.int_type(width))
     }
@@ -455,9 +467,13 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
     }
 
     /// Where the field at `index`, in the order they're declared, of the
-    /// group at `group` in `program.types` is among its struct's fields.
+    /// group at `group` in `program.types` is among its struct's fields. An
+    /// array's elements are always in order.
     fn slot(&self, group: usize, index: usize) -> u32 {
-        self.slots[group][index]
+        match &self.program.types[group] {
+            TypeDef::Array { .. } => index as u32,
+            _ => self.slots[group][index],
+        }
     }
 
     /// The tag of the option at `index` of the choice at `choice` in
@@ -476,7 +492,8 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
             TypeDef::Primitive(Primitive::Tag { choice }) => choice,
             TypeDef::Primitive(Primitive::Int { .. } | Primitive::Bool)
             | TypeDef::Group { .. }
-            | TypeDef::Choice { .. } => unreachable!("only tags are of a choice"),
+            | TypeDef::Choice { .. }
+            | TypeDef::Array { .. } => unreachable!("only tags are of a choice"),
         }
     }
 
@@ -668,7 +685,134 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                 self.builder.build_store(pointer, args[1])?;
                 self.types[returns].const_zero()
             }
+            PrimitiveFn::Element { some } => {
+                let array = self.spill(args[0])?;
+                self.element(array, args[0].get_type(), int(1), some, returns)?
+            }
+            PrimitiveFn::Swap => {
+                let (array_type, element_type) = (args[0].get_type(), args[1].get_type());
+                let array = self.spill(args[0])?;
+                let replaced = self.spill(args[1])?;
+                let after = self.if_before_end(array_type, int(2))?;
+                let slot = self.element_address(array, array_type, int(2))?;
+                let old = self.builder.build_load(element_type, slot, "")?;
+                self.builder.build_store(slot, args[1])?;
+                self.builder.build_store(replaced, old)?;
+                self.builder.build_unconditional_branch(after)?;
+                self.builder.position_at_end(after);
+
+                let mut tuple = self.types[returns].into_struct_type().get_poison();
+                let array = self.builder.build_load(array_type, array, "")?;
+                let replaced = self.builder.build_load(element_type, replaced, "")?;
+                for (index, value) in [array, replaced].into_iter().enumerate() {
+                    tuple = self
+                        .builder
+                        .build_insert_value(tuple, value, self.slot(returns, index), "")?
+                        .into_struct_value();
+                }
+                tuple.into()
+            }
         }))
+    }
+
+    /// Stores `value` in memory of its own, returning where.
+    fn spill(&self, value: BasicValueEnum<'ctx>) -> Result<PointerValue<'ctx>, BuilderError> {
+        let slot = self.entry_alloca(value.get_type())?;
+        self.builder.build_store(slot, value)?;
+        Ok(slot)
+    }
+
+    /// Where the element at `index`, an `IntU` that's before its end, of the
+    /// array of type `array_type` at `array` is.
+    fn element_address(
+        &self,
+        array: PointerValue<'ctx>,
+        array_type: BasicTypeEnum<'ctx>,
+        index: IntValue<'ctx>,
+    ) -> Result<PointerValue<'ctx>, BuilderError> {
+        let first = index.get_type().const_zero();
+        // Safe because `index` is before the end, so it's inside the array.
+        unsafe {
+            self.builder
+                .build_in_bounds_gep(array_type, array, &[first, index], "")
+        }
+    }
+
+    /// Carries on building where `index`, an `IntU`, is before the end of an
+    /// array of type `array_type`, returning the block that's skipped to if
+    /// it isn't.
+    fn if_before_end(
+        &self,
+        array_type: BasicTypeEnum<'ctx>,
+        index: IntValue<'ctx>,
+    ) -> Result<BasicBlock<'ctx>, BuilderError> {
+        let count = u64::from(array_type.into_array_type().len());
+        let count = index.get_type().const_int(count, false);
+        let is_before = self.builder.build_int_compare(ULT, index, count, "")?;
+        let function = self.current_function();
+        let found = self.context.append_basic_block(function, "found");
+        let after = self.context.append_basic_block(function, "after");
+        self.builder
+            .build_conditional_branch(is_before, found, after)?;
+        self.builder.position_at_end(found);
+        Ok(after)
+    }
+
+    /// The `Option` at `returns` in `program.types`, whose option at `some`
+    /// holds the element at `index`, an `IntU`, of the array of type
+    /// `array_type` at `array`, or the other option if that's past its end.
+    fn element(
+        &self,
+        array: PointerValue<'ctx>,
+        array_type: BasicTypeEnum<'ctx>,
+        index: IntValue<'ctx>,
+        some: usize,
+        returns: usize,
+    ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
+        let option = self.types[returns];
+        let slot = self.entry_alloca(option)?;
+        // `none` only holds a `Unit`, which is nothing.
+        let none = self.tag(returns, 1 - some);
+        self.builder.build_store(slot, none)?;
+        let after = self.if_before_end(array_type, index)?;
+        let element = self.element_address(array, array_type, index)?;
+        let element_type = array_type.into_array_type().get_element_type();
+        let element = self.builder.build_load(element_type, element, "")?;
+        let element = self.choose(returns, self.tag(returns, some), element)?;
+        self.builder.build_store(slot, element)?;
+        self.builder.build_unconditional_branch(after)?;
+        self.builder.position_at_end(after);
+        self.builder.build_load(option, slot, "")
+    }
+
+    /// Where the value of `expr` is in memory, if it's a local or top-level
+    /// value, or part of one, so part of it can be read without the rest.
+    fn address(&self, expr: &Expr) -> Result<Option<PointerValue<'ctx>>, BuilderError> {
+        Ok(match expr {
+            Expr::Local(local) => Some(self.locals[*local].0),
+            Expr::Global(index) => Some(self.globals[*index].as_pointer_value()),
+            &Expr::Field {
+                ref receiver,
+                group,
+                index,
+            } => {
+                let Some(receiver) = self.address(receiver)? else {
+                    return Ok(None);
+                };
+                Some(match self.types[group] {
+                    BasicTypeEnum::StructType(group_type) => {
+                        let slot = self.slot(group, index);
+                        self.builder
+                            .build_struct_gep(group_type, receiver, slot, "")?
+                    }
+                    array_type => {
+                        let index = self.context.i32_type().const_int(index as u64, false);
+                        self.element_address(receiver, array_type, index)?
+                    }
+                })
+            }
+            _ => None,
+        })
     }
 
     /// `bytes`, an `IntU`, or 1 if it's 0. C's allocators can give null for
@@ -769,6 +913,15 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                     .map(|&option| end_of(payload, option))
                     .fold(tag, u64::max)
             }
+            // The padding after each element is part of the array, except for
+            // the last's.
+            &TypeDef::Array { element, count } => match count.checked_sub(1) {
+                Some(last) => {
+                    let stride = self.target_data.get_abi_size(&self.types[element]);
+                    last * stride + self.size(element)
+                }
+                None => 0,
+            },
         }
     }
 
@@ -1052,13 +1205,22 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                 self.builder.build_load(ty, global, "")?
             }
             Expr::Call { function, args } => {
+                let callee = &self.program.functions[*function];
+                // Reading an element of an array that's in memory only reads
+                // that, rather than all of the array.
+                if let Body::Primitive(PrimitiveFn::Element { some }) = callee.body
+                    && let Some(array) = self.address(&args[0])?
+                {
+                    let index = self.expr(&args[1])?.into_int_value();
+                    let array_type = self.types[callee.locals[0]];
+                    return self.element(array, array_type, index, some, callee.returns);
+                }
                 let args = args
                     .iter()
                     .map(|arg| self.expr(arg))
                     .collect::<Result<Vec<_>, BuilderError>>()?;
                 // A primitive, such as `==` on integers, is built in place
                 // rather than called.
-                let callee = &self.program.functions[*function];
                 if let Body::Primitive(primitive) = callee.body
                     && let Some(result) =
                         self.primitive_instruction(primitive, &args, callee.returns)?
@@ -1084,15 +1246,26 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                 )?
                 .into(),
             Expr::Construct { group, fields } => {
-                let mut value = self.types[*group].into_struct_type().get_poison();
+                let mut value = match self.types[*group] {
+                    BasicTypeEnum::ArrayType(array) => array.get_poison().as_aggregate_value_enum(),
+                    group => group
+                        .into_struct_type()
+                        .get_poison()
+                        .as_aggregate_value_enum(),
+                };
                 for (index, field) in fields.iter().enumerate() {
                     let field = self.expr(field)?;
-                    value = self
-                        .builder
-                        .build_insert_value(value, field, self.slot(*group, index), "")?
-                        .into_struct_value();
+                    value = self.builder.build_insert_value(
+                        value,
+                        field,
+                        self.slot(*group, index),
+                        "",
+                    )?;
                 }
-                value.as_basic_value_enum()
+                match value {
+                    AggregateValueEnum::ArrayValue(array) => array.into(),
+                    AggregateValueEnum::StructValue(group) => group.into(),
+                }
             }
             &Expr::Tag { index, ty } => self.tag(self.tagged_choice(ty), index),
             &Expr::Field {
@@ -1100,14 +1273,32 @@ impl<'a, 'ctx> Codegen<'a, 'ctx> {
                 group,
                 index,
             } => {
-                let receiver = self.expr(receiver)?.into_struct_value();
-                self.builder
-                    .build_extract_value(receiver, self.slot(group, index), "")?
+                let slot = self.slot(group, index);
+                match self.program.types[group] {
+                    // It can be long, so only the element is read if it's
+                    // in memory.
+                    TypeDef::Array { element, .. } => match self.address(expr)? {
+                        Some(address) => {
+                            self.builder.build_load(self.types[element], address, "")?
+                        }
+                        None => {
+                            let array = self.expr(receiver)?.into_array_value();
+                            self.builder.build_extract_value(array, slot, "")?
+                        }
+                    },
+                    _ => {
+                        let receiver = self.expr(receiver)?.into_struct_value();
+                        self.builder.build_extract_value(receiver, slot, "")?
+                    }
+                }
             }
             Expr::Stash { local, value } => {
                 let value = self.expr(value)?;
                 self.builder.build_store(self.locals[*local].0, value)?;
                 value
+            }
+            Expr::GenericValue { .. } => {
+                unreachable!("generic values are integers by the time they're compiled")
             }
             Expr::Drop { .. } => unreachable!("drops are calls by the time they're compiled"),
             Expr::Error => unreachable!("programs with mistakes aren't compiled"),
@@ -5998,6 +6189,387 @@ mod tests {
             return IntS.new(lists.count)!!
         }
         ";
+
+    #[test]
+    fn arrays_give_their_elements() {
+        let src = "
+            fn sum(of array: Array<Int, 4>) -> Int {
+                var total = 0
+                var index: IntU = 0
+                loop {
+                    if array.element(at: index) => .some.new(let element) {
+                        total = total * 10 + element
+                    } else {
+                        return total
+                    }
+                    index = index + 1
+                }
+            }
+
+            fn main() -> Int {
+                let array: Array<Int, 4> = [1, 2, 3, 4]
+                if array.element(at: 4) => .some.new(_) {
+                    return 1
+                }
+                if array.element(at: 18446744073709551615) => .some.new(_) {
+                    return 2
+                }
+                let ends = array.first()!! * 10 + array.last()!!
+                return sum(of: array) * 100 + ends + Int.new(array.count)!!
+            }
+            ";
+        assert_eq!(run(src), 123418);
+    }
+
+    #[test]
+    fn arrays_can_have_no_elements() {
+        let src = "
+            fn main() -> Int {
+                let array: Array<List<Int>, 0> = []
+                require array.first() => .none.new(_) else {
+                    return 1
+                }
+                require array.last() => .none.new(_) else {
+                    return 2
+                }
+                match array.replace(at: 0, with: List<Int>.new().append(5)) {
+                    .same.new((array: let same, replacing: let list)) => {
+                        return list.first()!! * 10 + Int.new(same.count)!!
+                    }
+                    .changed.new(_) => {
+                        return 3
+                    }
+                }
+            }
+            ";
+        assert_eq!(run(src), 50);
+    }
+
+    #[test]
+    fn replacing_in_an_array_gives_a_new_one() {
+        let src = "
+            fn digits(of array: Array<Int, 3>) -> Int {
+                let first = array.element(at: 0)!!
+                let second = array.element(at: 1)!!
+                return first * 100 + second * 10 + array.element(at: 2)!!
+            }
+
+            fn main() -> Int {
+                let array = [1, 2, 3]
+                let changed = array.replace(at: 0, with: 4)!!.replace(at: 2, with: 6)!!
+                var replaced = 0
+                match array.replace(at: 1, with: 9) {
+                    .same.new(_) => {
+                        return 1
+                    }
+                    .changed.new((array: _, replaced: let old)) => {
+                        replaced = old
+                    }
+                }
+                match array.replace(at: 3, with: 9) {
+                    .same.new((array: let same, replacing: let element)) => {
+                        let both = digits(of: array) * 1000 + digits(of: changed)
+                        return both + digits(of: same) + replaced + element
+                    }
+                    .changed.new(_) => {
+                        return 2
+                    }
+                }
+            }
+            ";
+        // 123426 + 123 + 2 + 9
+        assert_eq!(run(src), 123560);
+    }
+
+    #[test]
+    fn replacing_past_the_end_of_an_array_exits_when_assumed() {
+        let src = "
+            fn main() -> Int {
+                let array = [1, 2, 3].replace(at: 3, with: 4)!!
+                return array.first()!!
+            }
+            ";
+        let status = run_executable("array-replace-past-end", src);
+        assert_eq!(status.code(), Some(1));
+    }
+
+    #[test]
+    fn array_variables_can_be_changed_in_a_loop() {
+        let src = "
+            fn main() -> Int {
+                var squares = [0, 0, 0, 0, 0]
+                var lists = [List<Int>.new(), List<Int>.new()]
+                var index: IntU = 0
+                loop {
+                    if index == squares.count {
+                        break
+                    }
+                    let value = Int.new(index)!!
+                    squares = squares.replace(at: index, with: value * value)!!
+                    let list = List<Int>.new().append(value)
+                    lists = lists.replace(at: index % 2, with: list)!!
+                    index = index + 1
+                }
+                let list = lists.first()!!.first()!! * 10 + lists.last()!!.first()!!
+                return squares.last()!! * 100 + list
+            }
+            ";
+        assert_eq!(run(src), 1643);
+    }
+
+    #[test]
+    fn arrays_drop_their_elements() {
+        // `run` checks that everything allocated is freed once.
+        let src = "
+            fn list(of value: Int) -> List<Int> {
+                return List<Int>.new().append(value)
+            }
+
+            fn first(of lists: consuming Array<List<Int>, 2>) -> Int {
+                return lists.first()!!.first()!!
+            }
+
+            group Team {
+                members: Array<List<Int>, 2>
+                scores: List<Int>
+            }
+
+            impl Team {
+                static fn new() -> Self {
+                    return Self {
+                        members: [list(of: 1), list(of: 2)],
+                        scores: list(of: 3),
+                    }
+                }
+            }
+
+            fn takeScores(of team: consuming Team) -> List<Int> {
+                return team.scores
+            }
+
+            fn main() -> Int {
+                let unused = [list(of: 1), list(of: 2), list(of: 3)]
+                let nested = [[list(of: 4)], [list(of: 5)]]
+                let options: Array<Option<List<Int>>, 2> = [.none.new(), .some.new(list(of: 6))]
+                [list(of: 7), list(of: 8)].drop()
+                let total = first(of: [list(of: 10), list(of: 20)])
+                let scores = takeScores(of: Team.new())
+                let changed = [list(of: 1), list(of: 2)].replace(at: 1, with: list(of: 30))
+                match changed {
+                    .same.new(_) => {
+                        return 1
+                    }
+                    .changed.new((array: _, replaced: let replaced)) => {
+                        let inner = nested.last()!!.first()!!.first()!!
+                        return total + scores.first()!! + replaced.first()!! + inner
+                    }
+                }
+            }
+            ";
+        assert_eq!(run(src), 20);
+    }
+
+    #[test]
+    fn arrays_can_borrow_their_elements() {
+        // Neither list can be consumed where the array is built, so the array
+        // is part of them, along with one that's its own.
+        let src = "
+            fn all(a: List<Int>, b: List<Int>) -> Array<List<Int>, 3> {
+                return [a, List<Int>.new().append(7), b]
+            }
+
+            fn main() -> Int {
+                let a = List<Int>.new().append(1)
+                let b = List<Int>.new().append(2)
+                let lists = all(a: a, b: b)
+                let first = lists.first()!!.first()!!
+                let middle = lists.element(at: 1)!!.first()!!
+                let last = lists.last()!!.first()!!
+                let own = [a, b]
+                let total = first * 100 + middle * 10 + last
+                return total + own.last()!!.first()!!
+            }
+            ";
+        assert_eq!(run(src), 174);
+    }
+
+    #[test]
+    fn arrays_hold_elements_of_any_type() {
+        let src = "
+            choice Shape {
+                circle: Int
+                empty
+                pair: (left: IntU8, right: Int)
+            }
+
+            fn area(of shape: Shape) -> Int {
+                match shape {
+                    .circle.new(let radius) => {
+                        return radius
+                    }
+                    .empty.new(_) => {
+                        return 0
+                    }
+                    .pair.new((left: let left, right: let right)) => {
+                        return Int.new(left) + right
+                    }
+                }
+            }
+
+            fn main() -> Int {
+                let shapes: Array<Shape, 3> = [
+                    .circle.new(3),
+                    .empty.new(),
+                    .pair.new((left: 200, right: -100)),
+                ]
+                let bytes: Array<IntU8, 3> = [250, 251, 252]
+                let units = [(), ()]
+                let flags = [false, true]
+                let grid = [[1, 2, 3], [4, 5, 6]]
+                let row: IntU = 1
+                var total = area(of: shapes.element(at: 0)!!) + area(of: shapes.element(at: 1)!!)
+                total = total + area(of: shapes.element(at: 2)!!)
+                total = total + Int.new(bytes.element(at: 1)!!)
+                if units.last() => .some.new(_) {
+                    total = total + 1000
+                }
+                if flags.element(at: row)!! {
+                    total = total + 2000
+                }
+                return total + grid.element(at: row)!!.element(at: 2)!! * 10000
+            }
+            ";
+        assert_eq!(run(src), 63354);
+    }
+
+    #[test]
+    fn arrays_are_kept_in_memory_and_in_other_types() {
+        let src = "
+            fn main() -> Int {
+                let rows = List<Array<IntU16, 3>>.new().append([1, 2, 3]).append([4, 5, 6])
+                let option: Option<(id: IntU8, digits: Array<Int, 2>)> = .some.new((
+                    id: 9,
+                    digits: [8, 9],
+                ))
+                let second = rows.last()!!
+                let middle = second.element(at: 1)!!.digit()
+                let digits = option!!.digits
+                return middle * 100 + digits.last()!! * 10 + second.first()!!.digit()
+            }
+
+            impl IntU16 {
+                fn digit() -> Int {
+                    return Int.new(self)!!
+                }
+            }
+            ";
+        assert_eq!(run(src), 594);
+    }
+
+    #[test]
+    fn array_layouts_leave_out_padding_after_the_last_element() {
+        // Each element is 9 bytes, followed by 7 of padding.
+        let src = "
+            alias Padded = Array<(wide: IntS64, narrow: IntU8), 3>
+
+            fn main() -> Int {
+                let size = MemoryLayout<Padded>.size() * 10000
+                let empty = MemoryLayout<Array<Int, 0>>.size()
+                let stride = MemoryLayout<Padded>.stride() * 10
+                return Int.new(size + stride + empty + MemoryLayout<Padded>.alignment())!!
+            }
+            ";
+        assert_eq!(run(src), 410488);
+    }
+
+    #[test]
+    fn generic_types_can_have_integer_parameters() {
+        let src = "
+            group Grid<let width: IntU, Cell> {
+                cells: Array<Cell, width>
+            }
+
+            impl Grid {
+                static fn new(cells: consuming Array<Self.Cell, Self.width>) -> Self {
+                    return Self { cells: cells }
+                }
+
+                fn doubledWidth() -> IntU {
+                    return self.width * 2
+                }
+
+                consuming fn takeCells() -> Array<Self.Cell, Self.width> {
+                    return self.cells
+                }
+            }
+
+            fn counted(_ list: List<Int>) -> Array<Int, 5> {
+                return [list.first()!!, 0, 0, 0, 0]
+            }
+
+            fn main() -> Int {
+                let grid = Grid.new(cells: [true, false, true])
+                let lists: Grid<1, List<Int>> = Grid.new(cells: [List<Int>.new().append(4)])
+                let width = grid.width + grid.doubledWidth() * 10
+                // What its value is evaluated from is still evaluated, and
+                // dropped.
+                let count = counted(List<Int>.new().append(1)).count
+                let made = Grid.new(cells: [List<Int>.new()]).width
+                let cells = lists.takeCells()
+                let total = Int.new(width + count * 100 + made * 1000)!!
+                return total + cells.first()!!.first()!! * 10000
+            }
+            ";
+        assert_eq!(run(src), 41563);
+    }
+
+    #[test]
+    fn functions_used_as_values_can_take_and_give_arrays() {
+        let src = "
+            fn reversed(_ array: Array<Int, 2>, plus extra: IntU8) -> Array<Int, 2> {
+                let more = Int.new(extra)
+                return [array.last()!! + more, array.first()!! + more]
+            }
+
+            fn main() -> Int {
+                let function = reversed
+                let array = function([1, 2], plus: 3)
+                return array.first()!! * 10 + array.last()!!
+            }
+            ";
+        assert_eq!(run(src), 54);
+    }
+
+    #[test]
+    fn executables_use_arrays() {
+        let src = "
+            fn main() -> Int {
+                var array = [3, 1, 4, 1, 5, 9, 2, 6]
+                var end = array.count - 1
+                outer: loop {
+                    if end == 0 {
+                        break outer
+                    }
+                    var index: IntU = 0
+                    inner: loop {
+                        if index == end {
+                            break inner
+                        }
+                        let left = array.element(at: index)!!
+                        let right = array.element(at: index + 1)!!
+                        if left > right {
+                            array = array.replace(at: index, with: right)!!
+                            array = array.replace(at: index + 1, with: left)!!
+                        }
+                        index = index + 1
+                    }
+                    end = end - 1
+                }
+                return array.first()!! * 100 + array.element(at: 4)!! * 10 + array.last()!!
+            }
+            ";
+        assert_eq!(run_executable("arrays", src).code(), Some(149));
+    }
 
     #[test]
     fn values_are_dropped_when_their_scope_ends() {

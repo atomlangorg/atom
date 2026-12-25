@@ -20,7 +20,8 @@
 //!
 //! WebAssembly only has values that are single numbers, so every other value
 //! is split into its scalars: the integers, `Bool`s and tags it's made of. A
-//! group's are its fields', in the order they're declared, so `Unit` has none.
+//! group's are its fields', in the order they're declared, so `Unit` has none,
+//! and an array's are its elements'.
 //! A choice's are its tag, if it has one, then slots that its options' values
 //! share, each as wide as the widest scalar any of them puts there. A local, a
 //! parameter, a result or a top-level value takes up one of WebAssembly's for
@@ -564,13 +565,21 @@ impl<'a> Codegen<'a> {
     }
 
     /// The range of the scalars of the field at `index` of the group at
-    /// `group` in `program.types`.
+    /// `group` in `program.types`, or of the element there if it's an array.
     fn field_range(&self, group: usize, index: usize) -> std::ops::Range<usize> {
-        let TypeDef::Group { fields, .. } = &self.program.types[group] else {
-            unreachable!("only groups have fields");
-        };
-        let first = self.layouts[group].parts[index].first;
-        first..first + self.layouts[fields[index]].scalars.len()
+        match &self.program.types[group] {
+            TypeDef::Group { fields, .. } => {
+                let first = self.layouts[group].parts[index].first;
+                first..first + self.layouts[fields[index]].scalars.len()
+            }
+            &TypeDef::Array { element, .. } => {
+                let count = self.layouts[element].scalars.len();
+                index * count..(index + 1) * count
+            }
+            TypeDef::Primitive(_) | TypeDef::Choice { .. } => {
+                unreachable!("only groups and arrays have fields")
+            }
+        }
     }
 
     /// The locals already holding the value of `expr`, if it's a local, or
@@ -616,6 +625,9 @@ impl<'a> Codegen<'a> {
                 return self.layouts[group].scalars[self.field_range(group, index)].to_vec();
             }
             Expr::Stash { value, .. } => return self.expr_scalars(value),
+            Expr::GenericValue { .. } => {
+                unreachable!("generic values are integers by the time they're compiled")
+            }
             Expr::Drop { .. } => unreachable!("drops are calls by the time they're compiled"),
             Expr::Error => unreachable!("programs with mistakes aren't compiled"),
         };
@@ -841,6 +853,9 @@ impl<'a> Codegen<'a> {
                     self.emit(Op::LocalGet(local));
                 }
             }
+            Expr::GenericValue { .. } => {
+                unreachable!("generic values are integers by the time they're compiled")
+            }
             Expr::Drop { .. } => unreachable!("drops are calls by the time they're compiled"),
             Expr::Error => unreachable!("programs with mistakes aren't compiled"),
         }
@@ -1018,7 +1033,102 @@ impl<'a> Codegen<'a> {
                 self.release(value);
                 self.release(address);
             }
+            PrimitiveFn::Element { some } => {
+                let (element, count) = self.array(function.locals[0]);
+                let TypeDef::Choice { options, .. } = &self.program.types[returns] else {
+                    unreachable!("it gives an `Option`");
+                };
+                let width = tag_width(options.len()).expect("`Option` has two options");
+                let array = self.stored(&args[0]);
+                let index = self.stored(&args[1]);
+
+                self.int(width, 1 - some as u64);
+                let tag = self.store_stack(&[value_type(width)]);
+                let scalars = self.layouts[element].scalars.clone();
+                let found: Vec<_> = scalars.iter().map(|&ty| self.temporary(ty)).collect();
+                self.at_index(index.locals[0], count, |codegen, index| {
+                    codegen.int(width, some as u64);
+                    codegen.set_locals(&tag.locals);
+                    let range = codegen.field_range(function.locals[0], index);
+                    for (&from, &to) in array.locals[range].iter().zip(&found) {
+                        codegen.emit_all([Op::LocalGet(from), Op::LocalSet(to)]);
+                    }
+                });
+                self.emit(Op::LocalGet(tag.locals[0]));
+                // They aren't read if it's `none`.
+                for &local in &found {
+                    self.emit(Op::LocalGet(local));
+                }
+                self.fill_slots(element, returns);
+                self.building.free.extend(found);
+                self.release(tag);
+                self.release(index);
+                self.release(array);
+            }
+            PrimitiveFn::Swap => {
+                let (element, count) = self.array(function.locals[0]);
+                // They're changed, so they need locals of their own.
+                self.expr(&args[0]);
+                let array = self.store_stack(&self.layouts[function.locals[0]].scalars.clone());
+                self.expr(&args[1]);
+                let replaced = self.store_stack(&self.layouts[element].scalars.clone());
+                let index = self.stored(&args[2]);
+                self.at_index(index.locals[0], count, |codegen, index| {
+                    let range = codegen.field_range(function.locals[0], index);
+                    for (&a, &b) in array.locals[range].iter().zip(&replaced.locals) {
+                        codegen.emit_all([
+                            Op::LocalGet(a),
+                            Op::LocalGet(b),
+                            Op::LocalSet(a),
+                            Op::LocalSet(b),
+                        ]);
+                    }
+                });
+                for &local in array.locals.iter().chain(&replaced.locals) {
+                    self.emit(Op::LocalGet(local));
+                }
+                self.release(index);
+                self.release(replaced);
+                self.release(array);
+            }
         }
+    }
+
+    /// The type of the elements of the array at `ty` in `program.types`, and
+    /// how many there are.
+    fn array(&self, ty: usize) -> (usize, u64) {
+        match self.program.types[ty] {
+            TypeDef::Array { element, count } => (element, count),
+            _ => unreachable!("only `Array`'s functions use its elements"),
+        }
+    }
+
+    /// Runs what `each` builds for the number that `index`, an `IntU`, is, as
+    /// long as it's less than `count`, and otherwise nothing. Locals can only
+    /// be chosen when the module is built, so there's code for each number,
+    /// and this jumps to the right one.
+    fn at_index(&mut self, index: u32, count: u64, mut each: impl FnMut(&mut Self, usize)) {
+        let after = self.open(Op::Block(BlockType::Empty));
+        self.emit(Op::LocalGet(index));
+        self.int(self.pointer, count);
+        self.op(self.pointer, Op::I32GeU, Op::I64GeU);
+        self.emit(Op::BrIf(self.label(after)));
+        if count > 0 {
+            // Each block ends at the code for its number, so the innermost,
+            // which ends first, is for 0, and is the closest label.
+            for _ in 0..count {
+                self.open(Op::Block(BlockType::Empty));
+            }
+            self.get(index, ValType::I32);
+            let labels: Vec<_> = (0..count as u32).collect();
+            self.emit(Op::BrTable(Cow::Owned(labels), count as u32 - 1));
+            for number in 0..count as usize {
+                self.close();
+                each(self, number);
+                self.emit(Op::Br(self.label(after)));
+            }
+        }
+        self.close();
     }
 
     /// Puts the integer or pointer `expr`, which is as wide as a pointer, on
@@ -1388,6 +1498,14 @@ impl<'a> Codegen<'a> {
                     );
                 }
             }
+            &TypeDef::Array { element, count } => {
+                let stride = self.layouts[element].stride;
+                for index in 0..count as usize {
+                    let offset = offset + index as u32 * stride;
+                    let range = self.field_range(ty, index);
+                    self.load(element, address, offset, &scalars[range]);
+                }
+            }
             TypeDef::Choice { options, .. } => {
                 let Part {
                     offset: value_offset,
@@ -1443,6 +1561,14 @@ impl<'a> Codegen<'a> {
                 for (index, &field) in fields.iter().enumerate() {
                     let offset = offset + self.layouts[ty].parts[index].offset;
                     self.store(field, address, offset, &locals[self.field_range(ty, index)]);
+                }
+            }
+            &TypeDef::Array { element, count } => {
+                let stride = self.layouts[element].stride;
+                for index in 0..count as usize {
+                    let offset = offset + index as u32 * stride;
+                    let range = self.field_range(ty, index);
+                    self.store(element, address, offset, &locals[range]);
                 }
             }
             TypeDef::Choice { options, .. } => {
@@ -1755,9 +1881,9 @@ fn width(types: &[TypeDef], ty: usize) -> Option<IntWidth> {
         // have no values.
         TypeDef::Primitive(Primitive::Tag { choice }) => match &types[choice] {
             TypeDef::Choice { options, .. } => tag_width(options.len()),
-            TypeDef::Primitive(_) | TypeDef::Group { .. } => None,
+            TypeDef::Primitive(_) | TypeDef::Group { .. } | TypeDef::Array { .. } => None,
         },
-        TypeDef::Group { .. } | TypeDef::Choice { .. } => None,
+        TypeDef::Group { .. } | TypeDef::Choice { .. } | TypeDef::Array { .. } => None,
     }
 }
 
@@ -1783,6 +1909,7 @@ fn lay_out(types: &[TypeDef], ty: usize, layouts: &mut [Option<Layout>]) {
         TypeDef::Primitive(_) => &[],
         TypeDef::Group { fields, .. } => fields,
         TypeDef::Choice { options, .. } => options,
+        TypeDef::Array { element, .. } => std::slice::from_ref(element),
     };
     for &ty in held {
         lay_out(types, ty, layouts);
@@ -1795,6 +1922,7 @@ fn lay_out(types: &[TypeDef], ty: usize, layouts: &mut [Option<Layout>]) {
     let layout = match &types[ty] {
         TypeDef::Primitive(_) => scalar_layout(width(types, ty)),
         TypeDef::Group { .. } => group_layout(&held),
+        &TypeDef::Array { count, .. } => array_layout(held[0], count),
         TypeDef::Choice { options, .. } => {
             choice_layout(&scalar_layout(tag_width(options.len())), &held)
         }
@@ -1845,6 +1973,22 @@ fn group_layout(fields: &[&Layout]) -> Layout {
         size,
         alignment,
         parts,
+    }
+}
+
+/// How an array of `count` values represented as `element` is. In memory,
+/// they're next to each other.
+fn array_layout(element: &Layout, count: u64) -> Layout {
+    let bytes = |count: u64| element.stride * count as u32;
+    Layout {
+        scalars: element.scalars.repeat(count as usize),
+        stride: bytes(count),
+        size: match count.checked_sub(1) {
+            Some(last) => bytes(last) + element.size,
+            None => 0,
+        },
+        alignment: element.alignment,
+        parts: vec![],
     }
 }
 

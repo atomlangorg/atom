@@ -12336,6 +12336,329 @@ fn types_constrained_to_copy_can_be_copied() {
 }
 
 #[test]
+fn arrays_take_their_type_from_their_elements() {
+    let src = "
+        let numbers = [1, 2, 3]
+        let same: Array<Int, 3> = numbers
+        let bytes: Array<IntU8, 2> = [1, 255]
+        let byte: IntU8 = 4
+        let more: Array<IntU8, 2> = [byte, 5]
+        let options: Array<Option<Int>, 2> = [.none.new(), .some.new(1)]
+        let nested: Array<Array<IntU8, 1>, 2> = [[1], [2]]
+        let empty: Array<Bool, 0> = []
+        let count: IntU = [true, false].count
+        let first: Option<Int> = numbers.first()
+        let changed: Array<Int, 3> = numbers.replace(at: 0, with: 4)!!
+        ";
+    assert_eq!(check_body(src), Ok(()));
+    // They're types like any other, so they can be used anywhere.
+    let src = "
+        alias Row = Array<Int, 2>
+
+        let origin: Row = [0, 0]
+
+        group Point {
+            position: Row
+        }
+
+        fn first(of row: Row) -> Int {
+            return row.first()!!
+        }
+
+        impl Array where Self.Element == Int {
+            fn isLong() -> Bool {
+                return self.count > 10
+            }
+        }
+
+        fn check(_ point: Point) -> Bool {
+            return point.position.isLong() & [1].isLong() & first(of: [1, 2]) == 1
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+}
+
+#[test]
+fn array_elements_must_match_their_type() {
+    let src = "
+        let short: Array<Int, 3> = [1, 2]
+        let wrong: Array<Int, 1> = [true]
+        let mixed = [1, true, 2]
+        let empty = []
+        let list: List<Int> = [1]
+        let big: Array<IntU8, 1> = [256]
+        let unknown = [missing, 1]
+        let element: Int = [1].first()
+        ";
+    assert_eq!(
+        messages(src),
+        [
+            "cannot assign `Array<Int, 2>` to `short`, which has type `Array<Int, 3>`",
+            "cannot assign `Array<Bool, 1>` to `wrong`, which has type `Array<Int, 1>`",
+            "every element of an array must have the same type, but this is `Bool` and the first \
+             is `Int`",
+            "the type of the elements of `[]` can't be inferred here, so it must be given, as in \
+             `let name: Array<Int, 0> = []`",
+            "cannot assign `Array<Int, 1>` to `list`, which has type `List<Int>`",
+            "`256` doesn't fit in `IntU8`, which holds `0` to `255`",
+            "`missing` is not declared",
+            "cannot assign `Option<Int>` to `element`, which has type `Int`",
+        ]
+    );
+    assert_eq!(pointed_at_body("let mixed = [1, true, 2]"), ["true"]);
+}
+
+#[test]
+fn arrays_can_only_be_written_with_square_brackets() {
+    let src = "
+        impl Array {
+            static fn new() -> Self {
+                return Self {}
+            }
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "`Array<Element, count>` is a primitive, so it can only be created by the compiler, \
+             such as with a literal"
+        ]
+    );
+}
+
+#[test]
+fn array_lengths_are_limited() {
+    let src = "
+        group Row {
+            cells: Array<Int, 512>
+            flags: Array<Bool, 1>
+        }
+
+        group Rows<let count: IntU> {
+            rows: Array<Array<Int, 100>, count>
+        }
+
+        fn fits(a: Array<Int, 1024>, b: Array<Row, 1>, c: Rows<10>, d: Array<Option<Row>, 1>) {}
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    let too_long = |count: &str| {
+        format!(
+            "an `Array` can have at most 1024 elements, including those of arrays inside it, not \
+             {count}, but a `List` can have more"
+        )
+    };
+    for (ty, count) in [
+        ("Array<Int, 1025>", "1025"),
+        ("Array<Int, 18446744073709551615>", "18446744073709551615"),
+        ("Array<Row, 2>", "1026"),
+        ("Array<Option<Row>, 2>", "1026"),
+        ("Rows<11>", "1100"),
+    ] {
+        let src = format!("{src}\nfn f(_ value: {ty}) {{}}");
+        assert_eq!(messages_top(&src), [too_long(count)]);
+    }
+    // One that's only made for a generic function's arguments is found too.
+    let src = "
+        impl Array {
+            fn pairs() -> Int {
+                let pairs: Option<Array<(_: Self, _: Self), 2>> = .none.new()
+                return 1
+            }
+        }
+
+        fn f(_ long: Array<Int, 300>) -> Int {
+            return long.pairs()
+        }
+        ";
+    assert_eq!(messages_top(src), [too_long("1200")]);
+}
+
+#[test]
+fn array_elements_are_part_of_the_array() {
+    // Like a list's, using an element only borrows the array, and replacing
+    // one only ends its parts if it changes.
+    let src = "
+        let lists = [List<Int>.new(), List<Int>.new()]
+        let inner = lists.first()!!
+        let count = inner.count + lists.last()!!.count + lists.count
+        match lists.replace(at: 0, with: List<Int>.new()) {
+            .same.new((array: let same, replacing: _)) => {
+                let first = inner.first()
+            }
+            .changed.new((array: let changed, replaced: let replaced)) => {
+                let longer = replaced.append(1)
+                let first = inner.first()
+            }
+        }
+        ";
+    assert_eq!(
+        messages(src),
+        [
+            "cannot use `inner` because it's part of `lists`, which was consumed by \
+             `Array<List<Int>, 2>.replace`"
+        ]
+    );
+    let src = "
+        let lists = [List<Int>.new()]
+        let taken = lists.first()!!.append(1)
+        ";
+    assert_eq!(
+        messages(src),
+        [
+            "cannot consume `lists.first()!!` because `Array<List<Int>, 1>.first` doesn't say \
+             where in `lists` it is, so what's left of `lists` couldn't be dropped"
+        ]
+    );
+}
+
+#[test]
+fn arrays_consume_their_elements() {
+    let src = "
+        let list = List<Int>.new()
+        let lists = [list, List<Int>.new()]
+        let count = list.count
+        let moved = lists
+        let more = lists.count
+        ";
+    assert_eq!(
+        messages(src),
+        [
+            "cannot use `list` because it was consumed by building an array",
+            "cannot use `lists` because it was consumed by `let moved`",
+        ]
+    );
+    // One of `Copy` elements is `Copy`.
+    let src = "
+        let numbers = [1, 2]
+        let copy = numbers
+        let changed = numbers.replace(at: 0, with: 3)
+        let count = numbers.count
+        ";
+    assert_eq!(check_body(src), Ok(()));
+}
+
+#[test]
+fn arrays_only_borrow_what_cannot_be_consumed() {
+    let src = "
+        fn take(_ lists: consuming Array<List<Int>, 2>) {}
+
+        fn both(a: List<Int>, b: List<Int>) -> Array<List<Int>, 2> {
+            return [a, b]
+        }
+
+        fn f(a: List<Int>, b: consuming List<Int>) {
+            let lists = both(a: a, b: b)
+            let count = lists.first()!!.count + b.count
+            take([a, b])
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "cannot consume `a` because it's a parameter, which is borrowed unless it's declared \
+             `consuming`"
+        ]
+    );
+}
+
+#[test]
+fn integer_generic_parameters_are_read_like_fields() {
+    let src = "
+        group Grid<let width: IntU, let height: IntU> {
+            cells: Array<Array<Int, width>, height>
+        }
+
+        impl Grid {
+            fn area() -> IntU {
+                return self.width * self.height
+            }
+        }
+
+        fn area(of grid: Grid<3, 2>) -> IntU {
+            let widths: Array<IntU, 2> = [grid.width, grid.cells.first()!!.count]
+            return grid.area() + widths.first()!!
+        }
+        ";
+    assert_eq!(check_top(src), Ok(()));
+    // They can still be read once part of the value has been taken, but not
+    // once all of it has.
+    let src = "
+        group Pair<let size: IntU> {
+            left: Array<List<Int>, size>
+            right: List<Int>
+        }
+
+        fn take(_ list: consuming List<Int>) {}
+        fn takeAll(_ pair: consuming Pair<1>) {}
+
+        fn f(_ pair: consuming Pair<1>) {
+            take(pair.right)
+            let size = pair.size
+        }
+
+        fn g(_ pair: consuming Pair<1>) {
+            takeAll(pair)
+            let size = pair.size
+        }
+        ";
+    assert_eq!(
+        messages_top(src),
+        ["cannot use `pair` because it was consumed by `takeAll`"]
+    );
+}
+
+#[test]
+fn integer_generic_parameters_are_not_types() {
+    let src = "
+        group Sized<let size: IntU> {
+            value: size
+        }
+
+        impl Sized {
+            fn f() -> Self.size {
+                return 1
+            }
+        }
+
+        impl Sized where Self.size == some Copy {}
+        ";
+    let error = |name: &str| {
+        format!(
+            "`{name}` is an integer rather than a type, so it can only be given to a generic \
+             type, as in `Array<Int, {name}>`"
+        )
+    };
+    assert_eq!(
+        messages_top(src),
+        [error("size"), error("Self.size"), error("Self.size")]
+    );
+    let src = "
+        group Sized<let size: Int> {}
+        group Clash<let size: IntU> {
+            size: Int
+        }
+        group Method<let size: IntU> {}
+        impl Method {
+            fn size() -> Int {
+                return 1
+            }
+        }
+        fn f(a: Array<Int, Int>, b: Array<3, 3>, c: List<3>) {}
+        ";
+    assert_eq!(
+        messages_top(src),
+        [
+            "generic parameters that are integers can only be `IntU`, so `size` can't be `Int`",
+            "`Clash<size>` already has a field `size`",
+            "`Method<size>` already has a field `size`",
+            "`Array` needs an integer for `count`, not `Int`",
+            "`Array` needs a type for `Element`, not `3`",
+            "`List` needs a type for `Element`, not `3`",
+        ]
+    );
+}
+
+#[test]
 fn list_elements_are_part_of_the_list() {
     // Using an element only borrows the list, so the list can still be used
     // afterwards, whether or not its elements are `Copy`.

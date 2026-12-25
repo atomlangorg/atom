@@ -494,6 +494,11 @@ impl<'a> Checker<'a> {
                     };
                     return self.call_value(field_ty, value, method, args, span);
                 }
+                Some(Member::Value(value)) => {
+                    let lowered = self.stash(receiver, Some(&ty), lowered);
+                    let Typed { ty, expr } = self.generic_value_of(lowered, &ty, &value);
+                    return self.call_value(ty, expr, method, args, span);
+                }
                 Some(Member::Method) => {
                     let overloaded = OverloadCall {
                         args,

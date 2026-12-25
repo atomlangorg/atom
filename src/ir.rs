@@ -47,6 +47,9 @@ pub enum TypeDef {
     /// A choice, with the types of the values its options hold, as indexes
     /// into `Program::types`, in the order they're declared.
     Choice { name: String, options: Vec<usize> },
+    /// `count` values of the type at `element` in `Program::types`, next to
+    /// each other in the array itself, rather than in memory it points to.
+    Array { element: usize, count: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +68,13 @@ pub enum Primitive {
         choice: usize,
     },
 }
+
+/// The most elements an array can have, including those of the arrays its
+/// elements hold. An array is compiled as a value like any other, which LLVM
+/// splits into its elements wherever it's passed around, so how long that
+/// takes grows with the square of its length, and much longer ones would take
+/// minutes.
+pub const MAX_ELEMENTS: u64 = 1 << 10;
 
 /// The most options a choice can have, since its tag is at most 32 bits.
 pub const MAX_OPTIONS: u64 = 1 << 32;
@@ -219,6 +229,16 @@ pub enum PrimitiveFn {
     /// `MutablePointer.write`, which stores the value it's given at the
     /// address in its `MutableRawPointer`.
     Write,
+    /// `Array.element`, which gives an `Option` holding the element at the
+    /// index it's given, an `IntU`, as the option at `some`, in the order
+    /// they're declared, or the other option, holding `Unit`, if that's past
+    /// the end.
+    Element { some: usize },
+    /// `Array.swap`, which gives a tuple of the array with the element at the
+    /// index it's given, an `IntU`, replaced with the one it's given, and the
+    /// element it replaced. If the index is past the end, they're what it was
+    /// given.
+    Swap,
 }
 
 /// What `PrimitiveFn::Layout` measures about a type.
@@ -326,7 +346,7 @@ pub enum Expr {
     /// as an `IntU`. It's only used for the `RawPointer` in an `Fn`.
     FunctionAddress(usize),
     /// Creates a group, as an index into `Program::types`, from its fields'
-    /// values in the order they're declared.
+    /// values in the order they're declared, or an array from its elements.
     Construct {
         group: usize,
         fields: Vec<Expr>,
@@ -338,7 +358,9 @@ pub enum Expr {
         ty: usize,
     },
     /// Reads the field at `index`, in the order they're declared, of
-    /// `receiver`, which is the group at `group` in `Program::types`.
+    /// `receiver`, which is the group at `group` in `Program::types`, or the
+    /// element at `index` if that's an array, which it's never past the end
+    /// of.
     Field {
         receiver: Box<Expr>,
         group: usize,
@@ -350,6 +372,16 @@ pub enum Expr {
     Stash {
         local: usize,
         value: Box<Expr>,
+    },
+    /// The integer that a generic type's `let` parameter stands for, as an
+    /// `IntU`, once `receiver`, of the type at `ty` in `Program::types`, which
+    /// is made from the generic type, has been evaluated. `value` is what
+    /// stands for the integer among the types. Only the checker makes it,
+    /// before it's replaced with the integer, so the back end never sees one.
+    GenericValue {
+        receiver: Box<Expr>,
+        ty: usize,
+        value: usize,
     },
     /// Drops `value`, of the type at `ty` in `Program::types`, giving a
     /// `Unit`. Only the checker makes it, before it's replaced with a call
