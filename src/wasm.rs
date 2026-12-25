@@ -2161,7 +2161,7 @@ pub(crate) mod tests {
                     if index == values.count {
                         break
                     }
-                    total = total + score(values.element(at: index).unwrap())
+                    total = total + score(values.element(at: index)!!)
                     index = index + 1
                 }
                 return total

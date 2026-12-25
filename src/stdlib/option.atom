@@ -21,12 +21,12 @@ choice Option<Value> {
     some: Value
 }
 
-impl Option {
+impl Option with Assume {
     // The value held by `some`. Stops the program with `exit` if it's `none`.
     // It's part of the option, like a field: using it borrows the option,
-    // as in `option.unwrap().count` or `let value = option.unwrap()`, and
-    // consuming it takes it out of the option, unless it's `Copy`.
-    fn unwrap() -> borrowing Self.Value {
+    // as in `option!!.count` or `let value = option!!`, and consuming it
+    // takes it out of the option, unless it's `Copy`.
+    fn assumeOk() -> borrowing Self.Value {
         match self {
             .none.new(_) => {
                 exit()

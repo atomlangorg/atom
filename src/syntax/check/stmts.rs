@@ -129,9 +129,11 @@ impl<'a> Checker<'a> {
     /// of a local, such as a field, or that's borrowed itself, such as a
     /// parameter, rather than consuming it, so that local is returned too, to
     /// make it part of that once it's declared. So does a `var` whose value
-    /// is borrowed, which then borrows whatever it's given. So is
-    /// what a value that keeps what it consumed keeps, such as a local it
-    /// moves, which it holds once it's declared.
+    /// is borrowed, which then borrows whatever it's given. A `let` takes what
+    /// keeps what a call consumed out of a new value, as `takes_kept` says,
+    /// since nothing else can use the rest of that. What a value that keeps
+    /// what it consumed keeps, such as a local it moves, is returned too,
+    /// which it holds once it's declared.
     pub(super) fn decl_type(
         &mut self,
         (mutability, name): (Mutability, &str),
@@ -152,7 +154,9 @@ impl<'a> Checker<'a> {
         let borrows = self.cx.current_fn.is_some()
             && found.as_ref().is_some_and(|ty| !self.is_copy(ty))
             && match mutability {
-                Mutability::Let => !is_whole(value) || self.is_borrowed(value),
+                Mutability::Let => {
+                    self.is_borrowed(value) || !is_whole(value) && !self.takes_kept(value)
+                }
                 Mutability::Var => self.is_borrowed(value),
             };
         let part_of = match borrows {

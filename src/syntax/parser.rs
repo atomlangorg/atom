@@ -94,6 +94,16 @@ fn fold_binary<'src, I: Input<'src>, E: ParserExtra<'src, I>>(
     }
 }
 
+/// What's written straight after a value, and binds tighter than any operator
+/// before or between values.
+#[derive(Debug, Clone)]
+enum Suffix {
+    /// `.name`, or `.name(args)` if it has arguments.
+    Member(String, Option<Vec<Arg>>),
+    /// `!!`
+    Assume,
+}
+
 /// `receiver.name`, or `receiver.name(args)` if it has arguments.
 fn member_of(receiver: Expr, name: String, args: Option<Vec<Arg>>) -> ExprKind {
     let receiver = Box::new(receiver);
@@ -521,6 +531,25 @@ where
                 span: Span::from(e.span()),
                 kind: ExprKind::Unary(op, Box::new(rhs)),
             }),
+            // `!!` before a value is two `!`s, the second of which starts
+            // halfway through it.
+            prefix(
+                10,
+                just(Token::BangBang).map_with(|_, e| Span::from(e.span())),
+                |bangs: Span, rhs: Expr, e| {
+                    let inner = Expr {
+                        span: Span {
+                            start: bangs.start.midpoint(bangs.end),
+                            end: rhs.span.end,
+                        },
+                        kind: ExprKind::Unary(UnOp::Not, Box::new(rhs)),
+                    };
+                    Expr {
+                        span: Span::from(e.span()),
+                        kind: ExprKind::Unary(UnOp::Not, Box::new(inner)),
+                    }
+                },
+            ),
             infix(left(9), product_op, fold_binary),
             infix(left(8), sum_op, fold_binary),
             infix(left(7), shift_op, fold_binary),
@@ -614,24 +643,26 @@ where
 
     let self_value = just(Token::SelfValue).to(ExprKind::SelfValue);
 
-    // `.field` or `.method(args)` after any atom, which binds tighter than
-    // any operator, so `-a.b` is `-(a.b)`. They can be chained, as in
-    // `a.f().b`.
+    // `.field`, `.method(args)` or `!!` after any atom, which binds tighter
+    // than any other operator, so `-a.b` is `-(a.b)` and `-a!!` is `-(a!!)`.
+    // They can be chained, as in `a.f()!!.b`.
     let member = just(Token::Dot)
         .ignore_then(ident)
         .then(args.clone().or_not())
         .map_with(|member, e| (member, Span::from(e.span())));
-    let with_members = |atom: Boxed<'tok, 'tok, I, Expr, Extra<'tok, 'src>>| {
-        atom.foldl(
-            member.clone().repeated(),
-            |receiver, ((name, args), end)| {
-                let span = receiver.span.to(end);
-                Expr {
-                    kind: member_of(receiver, name, args),
-                    span,
-                }
-            },
-        )
+    let suffix = member
+        .clone()
+        .map(|((name, args), span)| (Suffix::Member(name, args), span))
+        .or(just(Token::BangBang).map_with(|_, e| (Suffix::Assume, Span::from(e.span()))));
+    let with_suffixes = |atom: Boxed<'tok, 'tok, I, Expr, Extra<'tok, 'src>>| {
+        atom.foldl(suffix.repeated(), |value, (suffix, end)| {
+            let span = value.span.to(end);
+            let kind = match suffix {
+                Suffix::Member(name, args) => member_of(value, name, args),
+                Suffix::Assume => ExprKind::Assume(Box::new(value)),
+            };
+            Expr { kind, span }
+        })
         .boxed()
     };
 
@@ -645,7 +676,7 @@ where
         member_of(receiver, name, args)
     });
 
-    expr.define(operators(with_members(
+    expr.define(operators(with_suffixes(
         literal
             .or(self_value)
             .or(construct)
@@ -1081,16 +1112,17 @@ where
                 span: Span::from(e.span()),
             });
 
-        // Only calls are useful on their own, since any other expression's
-        // value would be thrown away.
+        // Only calls are useful on their own, including with `!!`, as in
+        // `save()!!`, since any other expression's value would be thrown
+        // away.
         let call = expr.clone().try_map(|expr, span| match expr.kind {
-            ExprKind::Call { .. } | ExprKind::MethodCall { .. } => Ok(Stmt {
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Assume(_) => Ok(Stmt {
                 span: expr.span,
                 kind: StmtKind::Expr(expr),
             }),
             _ => Err(Rich::custom(
                 span,
-                "only function calls can be used as statements",
+                "only function calls and `!!` can be used as statements",
             )),
         });
 
@@ -1432,6 +1464,9 @@ mod tests {
             "-a.b",
             "Self { x: 1 }",
             "Box<Int>.none",
+            "a!!",
+            "a.f()!!.b!!",
+            "!!a!!",
         ] {
             assert_eq!(spanned_value(value), value);
         }
@@ -2486,6 +2521,46 @@ mod tests {
     }
 
     #[test]
+    fn parses_assume() {
+        let assume = |expr| Box::new(expr_node(ExprKind::Assume(expr)));
+        assert_eq!(parse_expr("a!!"), *assume(var("a")));
+        assert_eq!(parse_expr("a!!!!"), *assume(assume(var("a"))));
+        // It binds tighter than any operator before or between values, and
+        // `!!` before a value is still two `!`s.
+        assert_eq!(parse_expr("-a!!"), *neg(assume(var("a"))));
+        assert_eq!(parse_expr("!!a!!"), *not(not(assume(var("a")))));
+        assert_eq!(
+            parse_expr("a!! != b!!"),
+            *bin(assume(var("a")), BinOp::Ne, assume(var("b")))
+        );
+        // Members can come before and after it.
+        assert_eq!(
+            parse_expr("a.b!!.f()!!"),
+            *assume(Box::new(method_call(
+                *assume(Box::new(field_access(*var("a"), "b"))),
+                "f",
+                vec![],
+            )))
+        );
+        // It can't have a value on both sides, or start a line.
+        assert!(parse_body("x = a !! b").is_err());
+        assert!(parse_body("x = a\n!!").is_err());
+    }
+
+    #[test]
+    fn the_second_not_of_two_spans_its_own_source() {
+        let src = "let x = !!a";
+        let mut program = parse_spanned(src);
+        let StmtKind::Decl { value, .. } = program.remove(0).kind else {
+            panic!("expected a declaration");
+        };
+        let ExprKind::Unary(UnOp::Not, inner) = value.kind else {
+            panic!("expected a `!`");
+        };
+        assert_eq!(text(src, inner.span), "!a");
+    }
+
+    #[test]
     fn and_binds_tighter_than_or() {
         assert_eq!(
             parse_expr("a | b & c"),
@@ -3430,6 +3505,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_assume_statements() {
+        for src in ["save()!!", "a.save()!!", "option!!"] {
+            let value = parse_expr(src);
+            assert!(matches!(value.kind, ExprKind::Assume(_)));
+            assert_eq!(parse_body(src), Ok(vec![stmt_node(StmtKind::Expr(value))]));
+        }
+        assert!(parse_body("save()!! + 1").is_err());
+        assert!(parse_body("!!save()").is_err());
+    }
+
+    #[test]
     fn rejects_non_call_expression_statements() {
         for src in ["x", "1 + 2", "-f()", "!f() & g()"] {
             assert!(parse_body(src).is_err(), "{src:?} should not parse");
@@ -3437,7 +3523,7 @@ mod tests {
         let errs = parse_body("1 + 2").unwrap_err();
         assert_eq!(
             errs[0].to_string(),
-            "only function calls can be used as statements"
+            "only function calls and `!!` can be used as statements"
         );
     }
 

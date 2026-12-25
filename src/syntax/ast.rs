@@ -375,6 +375,14 @@ impl UnOp {
     }
 }
 
+/// The symbol of the assume operator, which is written after a value, as in
+/// `option!!`.
+pub const ASSUME_SYMBOL: &str = "!!";
+
+/// The trait from the standard library that the assume operator calls a
+/// function of, and that function's name.
+pub const ASSUME_FUNCTION: (&str, &str) = ("Assume", "assumeOk");
+
 /// An expression, along with where it's written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expr {
@@ -423,6 +431,9 @@ pub enum ExprKind {
         receiver: Box<Expr>,
         field: String,
     },
+    /// `value!!`: calls `assumeOk` from the standard library's `Assume`, as
+    /// `ASSUME_FUNCTION` says, like `value.assumeOk()`.
+    Assume(Box<Expr>),
     /// `self`: the value a method was called on.
     SelfValue,
     /// `(value)`: a value in brackets, which builds a tuple with one element
@@ -620,7 +631,8 @@ pub enum StmtKind {
     Destructure { pattern: Pattern, value: Expr },
     /// `return` or `return value`
     Return(Option<Expr>),
-    /// An expression on its own line. Only function calls are allowed.
+    /// An expression on its own line. Only function calls and `!!`
+    /// are allowed.
     Expr(Expr),
 }
 

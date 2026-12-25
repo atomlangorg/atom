@@ -1310,11 +1310,12 @@ impl<'a> Checker<'a> {
         for unchecked in std::mem::take(&mut self.unchecked_impls) {
             self.check_impl_constraints(unchecked);
         }
-        // Calls to them can be checked before their bodies are.
-        self.infer_keeping();
-
+        // Calls to them can be checked before their bodies are. What's lent
+        // only depends on what's borrowed, which nothing consumes, so it
+        // doesn't matter that what keeps what it consumes isn't known yet.
         let pending = std::mem::take(&mut self.pending);
         self.infer_lends(&pending);
+        self.infer_keeping(&pending);
         for (file, pending) in pending {
             self.cx.file = file;
             self.pending_fn(&pending);

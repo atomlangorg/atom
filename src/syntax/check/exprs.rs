@@ -87,6 +87,7 @@ pub(super) fn is_implicit(expr: &Expr) -> bool {
         ExprKind::Field { receiver, .. } | ExprKind::MethodCall { receiver, .. } => {
             is_implicit(receiver)
         }
+        ExprKind::Assume(value) => is_implicit(value),
         _ => false,
     }
 }
@@ -222,6 +223,9 @@ impl<'a> Checker<'a> {
             } => {
                 self.calling(|checker| checker.method_call(receiver, method, args, span, expected))
             }
+            ExprKind::Assume(value) => {
+                self.calling(|checker| checker.assume(value, span, expected))
+            }
             ExprKind::Field { receiver, field } => self.field(receiver, field, span, expected),
             ExprKind::GenericType { name, .. } => {
                 self.error(span, CheckError::TypeAsValue(name.to_string()));
@@ -323,6 +327,29 @@ impl<'a> Checker<'a> {
         Typed {
             ty: returns.map(|returns| self.named_like(returns, ty.as_ref())),
             expr: call(function, vec![expr]),
+        }
+    }
+    /// Checks `value!!`, written at `span`, which calls `assumeOk` from the
+    /// standard library's `Assume`, like `value.assumeOk()`, so `value` takes
+    /// its type from what it's used as, `expected`, in the same cases. The
+    /// type of `value` must implement the trait, and the result is the
+    /// function's.
+    pub(super) fn assume(&mut self, value: &Expr, span: Span, expected: Option<&Type>) -> Typed {
+        self.forget_call(span);
+        let (trait_name, method) = ast::ASSUME_FUNCTION;
+        let expected = expected.filter(|_| is_implicit(value));
+        let Typed { ty, expr } = self.expr_as(value, expected);
+        let Some(ty) = ty else {
+            return Typed::UNKNOWN;
+        };
+        let function =
+            self.operator_method(ast::ASSUME_SYMBOL, trait_name, method, &ty, value.span);
+        match function {
+            Some(function) => {
+                let name = format!("{ty}.{method}");
+                self.call_method((value, ty, expr), function, name, &[], span)
+            }
+            None => Typed::UNKNOWN,
         }
     }
     /// Finds `method` of `ty`, which the operator `op` calls, as an index
