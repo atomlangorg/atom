@@ -5898,6 +5898,20 @@ mod tests {
     }
 
     #[test]
+    fn list_changes_chain_over_several_lines() {
+        let src = "
+            fn main() -> Int {
+                var list = List.new([1, 2, 3])
+                  .append(4)
+                  .remove(at: 2)!!
+                  .append(5)
+                return number(from: list)
+            }
+            ";
+        assert_eq!(run(&format!("{src}{LIST_NUMBER}")), 1245);
+    }
+
+    #[test]
     fn list_changes_assumed_to_happen_drop_what_is_left() {
         // Elements replaced and removed are dropped, whether the list is
         // bound, assigned, returned or passed on, and what was part of the

@@ -9415,6 +9415,8 @@ fn rejects_members_without_a_type_that_cannot_be_inferred() {
             "
             {GENERICS}
             fn f() {{
+                // After a value, this would be part of the line before it.
+                .of(1)
                 let a = .none.new(())
                 // `.none` is the option itself, which isn't an `Option<Int>`.
                 let b: Option<Int> = .none
@@ -9424,11 +9426,11 @@ fn rejects_members_without_a_type_that_cannot_be_inferred() {
                 let e: Option<Int> = .some.new(true)
                 let g: Option<IntU8> = .some.new(256)
                 let h = .of(1) == Box.of(1)
-                .of(1)
             }}
             "
         )),
         [
+            "the type of `.of` can't be inferred here, so it must be given, as in `Type.of`",
             "the type of `.none` can't be inferred here, so it must be given, as in `Type.none`",
             "cannot assign `ChoiceOption<Option<Int>, Unit>` to `b`, which has type `Option<Int>`",
             "`ChoiceTag<Option<Int>>` has no static function `none`",
@@ -9436,7 +9438,6 @@ fn rejects_members_without_a_type_that_cannot_be_inferred() {
             "argument `value` of `ChoiceOption<Option<Int>, Int>.new` expects `Int`, found `Bool`",
             "`256` doesn't fit in `IntU8`, which holds `0` to `255`",
             "operator `==` expects a type that implements `Equate`, found `Box<Int>`",
-            "the type of `.of` can't be inferred here, so it must be given, as in `Type.of`",
         ]
     );
 }
