@@ -244,6 +244,11 @@ pub enum Token<'src> {
     LBrace,
     #[token("}")]
     RBrace,
+    /// Starts an array, as in `[1, 2, 3]`.
+    #[token("[")]
+    LBracket,
+    #[token("]")]
+    RBracket,
 
     /// Statements are terminated by newlines, including those inside a block
     /// comment.
@@ -372,6 +377,8 @@ impl fmt::Display for Token<'_> {
             Self::RParen => write!(f, ")"),
             Self::LBrace => write!(f, "{{"),
             Self::RBrace => write!(f, "}}"),
+            Self::LBracket => write!(f, "["),
+            Self::RBracket => write!(f, "]"),
             Self::Newline => write!(f, "<newline>"),
         }
     }
@@ -880,6 +887,20 @@ mod tests {
         assert_eq!(
             lex("if x {}"),
             vec![Token::If, Token::Ident("x"), Token::LBrace, Token::RBrace]
+        );
+    }
+
+    #[test]
+    fn lexes_square_brackets() {
+        assert_eq!(
+            lex("[1, x]"),
+            vec![
+                Token::LBracket,
+                Token::Int(1),
+                Token::Comma,
+                Token::Ident("x"),
+                Token::RBracket,
+            ]
         );
     }
 

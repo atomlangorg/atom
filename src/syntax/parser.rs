@@ -24,8 +24,9 @@ use chumsky::{
 use super::{
     ast::{
         Alias, Arg, BinOp, Bound, ChoiceOption, Condition, Constraint, Expr, ExprKind, Field,
-        FieldValue, Function, Import, ImportPath, MatchArm, Mutability, Name, Pattern, PatternKind,
-        Program, Span, Stmt, StmtKind, TupleElement, TuplePattern, TypeName, UnOp,
+        FieldValue, Function, GenericParam, Import, ImportPath, MatchArm, Mutability, Name,
+        Pattern, PatternKind, Program, Span, Stmt, StmtKind, TupleElement, TuplePattern, TypeName,
+        UnOp,
     },
     lexer::{self, LexError, Token},
 };
@@ -410,10 +411,14 @@ where
     // tuple type is written like a function's parameters, as in
     // `(at x: Int, y: Int)`. A generic type is given its arguments, as in
     // `Optional<Int>`, and in a generic type's `impl`, `Self.T` is what its
-    // parameter `T` stands for.
+    // parameter `T` stands for. An argument can also be an integer, as in
+    // `Array<Int, 3>`, for a parameter that stands for one.
     let mut type_name = Recursive::declare();
+    let value_arg = select! { Token::Int(n) => n }
+        .map_with(|value, e| TypeName::Value(value, Span::from(e.span())));
     let type_args = type_name
         .clone()
+        .or(value_arg)
         .separated_by(just(Token::Comma))
         .at_least(1)
         .collect::<Vec<_>>()
@@ -618,6 +623,9 @@ where
         _ => ExprKind::Tuple(values),
     });
 
+    // `[value, ...]`, whose values have no labels.
+    let array = comma_list(expr.clone(), Token::LBracket, Token::RBracket).map(ExprKind::Array);
+
     // `Self { field: value, ... }`. Every field must be labelled. Only `Self`
     // can be constructed, so in `if done { ... }`, the `{` always starts the
     // `if`'s block.
@@ -683,6 +691,7 @@ where
             .or(generic_type)
             .or(name_or_call)
             .or(parenthesised)
+            .or(array)
             .or(implicit_member)
             .map_with(|kind, e| Expr {
                 kind,
@@ -846,9 +855,21 @@ where
         .or_not()
         .map(Option::unwrap_or_default);
 
-    // `<T, U>` after a type's name, naming its generic parameters.
-    let generic_params = type_ident
+    // `<T, let n: IntU>` after a type's name, naming its generic parameters.
+    // Each stands for a type, or for an integer if it's written with `let`,
+    // with the integer's type.
+    let generic_param = type_ident
         .clone()
+        .map(|name| (name, None))
+        .or(just(Token::Let)
+            .ignore_then(ident)
+            .then(annotation.clone().map(Some)))
+        .map_with(|(name, value), e| GenericParam {
+            name,
+            value,
+            span: Span::from(e.span()),
+        });
+    let generic_params = generic_param
         .separated_by(just(Token::Comma))
         .at_least(1)
         .collect::<Vec<_>>()
@@ -1358,6 +1379,15 @@ mod tests {
     fn stmt_node(kind: StmtKind) -> Stmt {
         Stmt {
             kind,
+            span: Span::default(),
+        }
+    }
+
+    /// A generic parameter that stands for a type.
+    fn type_param(name: &str) -> GenericParam {
+        GenericParam {
+            name: name.to_string(),
+            value: None,
             span: Span::default(),
         }
     }
@@ -1895,7 +1925,7 @@ mod tests {
             Ok(vec![
                 stmt_node(StmtKind::Choice {
                     name: "Optional".to_string(),
-                    params: vec!["T".to_string()],
+                    params: vec![type_param("T")],
                     constraints: vec![],
                     options: vec![
                         option("none", TypeName::new("Unit")),
@@ -1904,7 +1934,7 @@ mod tests {
                 }),
                 stmt_node(StmtKind::Group {
                     name: "Pair".to_string(),
-                    params: vec!["A".to_string(), "B".to_string()],
+                    params: vec![type_param("A"), type_param("B")],
                     constraints: vec![],
                     fields: vec![],
                 }),
@@ -2072,6 +2102,102 @@ mod tests {
                 "x"
             )
         );
+    }
+
+    #[test]
+    fn parses_arrays() {
+        let array = |values| expr_node(ExprKind::Array(values));
+        let one = || expr_node(ExprKind::Int(1));
+        assert_eq!(parse_expr("[]"), array(vec![]));
+        assert_eq!(parse_expr("[1, a]"), array(vec![one(), *var("a")]));
+        assert_eq!(
+            parse_expr("[[1], []]"),
+            array(vec![array(vec![one()]), array(vec![])])
+        );
+        assert_eq!(
+            parse_expr("[1].count"),
+            field_access(array(vec![one()]), "count")
+        );
+        assert_eq!(
+            parse_expr(
+                "[
+                    1,
+                    a,
+                ]"
+            ),
+            parse_expr("[1, a]")
+        );
+        for src in [
+            "x = [1",
+            "x = [1 2]",
+            "x = [,]",
+            "x = [a: 1]",
+            "x = a[1]",
+            "[1]",
+        ] {
+            assert!(parse_body(src).is_err(), "{src:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn parses_integers_as_generic_arguments() {
+        let args = || {
+            let three = TypeName::Value(3, Span::default());
+            vec![TypeName::new("Int"), three]
+        };
+        let name = || Name::new("Array");
+        assert_eq!(
+            decl_type("let a: Array<Int, 3> = a"),
+            TypeName::Generic {
+                name: name(),
+                args: args(),
+            }
+        );
+        assert_eq!(
+            parse_expr("Array<Int, 3>.new"),
+            field_access(
+                expr_node(ExprKind::GenericType {
+                    name: name(),
+                    args: args(),
+                }),
+                "new"
+            )
+        );
+        // They aren't types anywhere else, and can't be calculated.
+        for src in [
+            "let a: 3 = a",
+            "let a: (x: 3) = a",
+            "let a: Array<Int, -3> = a",
+            "let a: Array<Int, 1 + 2> = a",
+        ] {
+            assert!(parse_body(src).is_err(), "{src:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn parses_integer_generic_parameters() {
+        let count = GenericParam {
+            name: "count".to_string(),
+            value: Some(TypeName::new("IntU")),
+            span: Span::default(),
+        };
+        assert_eq!(
+            parse("group Buffer<T, let count: IntU> {}"),
+            Ok(vec![stmt_node(StmtKind::Group {
+                name: "Buffer".to_string(),
+                params: vec![type_param("T"), count],
+                constraints: vec![],
+                fields: vec![],
+            })])
+        );
+        for src in [
+            "group Buffer<let count> {}",
+            "group Buffer<count: IntU> {}",
+            "group Buffer<var count: IntU> {}",
+            "group Buffer<let count: IntU = 3> {}",
+        ] {
+            assert!(parse(src).is_err(), "{src:?} should not parse");
+        }
     }
 
     #[test]
@@ -4204,7 +4330,7 @@ mod tests {
             parse("primitive ChoiceOption<Base, Value>"),
             Ok(vec![stmt_node(StmtKind::Primitive {
                 name: "ChoiceOption".to_string(),
-                params: vec!["Base".to_string(), "Value".to_string()],
+                params: vec![type_param("Base"), type_param("Value")],
                 constraints: vec![],
             })])
         );

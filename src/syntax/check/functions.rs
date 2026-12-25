@@ -80,7 +80,7 @@ impl<'a> Checker<'a> {
             self.option(owner, name).map(|_| MemberKind::Option)
         } else {
             match self.member(owner, name) {
-                Some(Member::Field(..)) => Some(MemberKind::Field),
+                Some(Member::Field(_) | Member::Value(_)) => Some(MemberKind::Field),
                 _ => None,
             }
         };
@@ -372,6 +372,13 @@ impl<'a> Checker<'a> {
             // Both pointers only hold their raw pointer.
             (Some("Pointer" | "MutablePointer"), "read") => ir::PrimitiveFn::Read,
             (Some("MutablePointer"), "write") => ir::PrimitiveFn::Write,
+            (Some("Array"), "element")
+                if let Some((some, _)) =
+                    returns.as_ref().and_then(|ty| self.option(ty, "some")) =>
+            {
+                ir::PrimitiveFn::Element { some }
+            }
+            (Some("Array"), "swap") => ir::PrimitiveFn::Swap,
             _ => panic!("the compiler doesn't know how to implement `{shown}`"),
         };
         // Like any method, `self` is its first local.

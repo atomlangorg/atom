@@ -34,10 +34,17 @@ pub(super) enum Member {
     /// The field's index in the order its group or tuple declares them,
     /// whose type is found with `Checker::field_type`.
     Field(usize),
+    /// What stands for the integer that a `let` parameter of its generic type
+    /// is, which is read like a field, as in `array.count`.
+    Value(Type),
     /// One or more methods, which a call chooses between with
     /// `Checker::overload`.
     Method,
 }
+
+/// The index that a generic type's `let` parameter has as a field, which no
+/// field does, since it's part of the type, so its values don't hold it.
+const VALUE_INDEX: usize = usize::MAX;
 
 /// The result of checking an expression.
 pub(super) struct Typed {
@@ -216,6 +223,7 @@ impl<'a> Checker<'a> {
                     .is_none_or(|function| function.matching != Some(span));
                 self.tuple(values, expected, built.then_some(span))
             }
+            ExprKind::Array(values) => self.array(values, expected, span),
             ExprKind::MethodCall {
                 receiver,
                 method,
@@ -566,6 +574,69 @@ impl<'a> Checker<'a> {
         };
         Typed { ty, expr }
     }
+    /// Checks an array of `values`, written at `span`, which is an `Array` from
+    /// the standard library. Its elements take their type from those of
+    /// `expected`, if that's an array too, and otherwise from the first of
+    /// them, and must all have the same type. Like a tuple, it consumes them,
+    /// or only borrows them, as `hold` says.
+    fn array(&mut self, values: &[Expr], expected: Option<&Type>, span: Span) -> Typed {
+        let expected_element = expected.and_then(|ty| self.array_element(ty, span));
+        let mut element: Option<Type> = None;
+        let mut has_error = false;
+        let mut held = vec![];
+        let mut found = vec![];
+        let mut lowered = vec![];
+        let lent = self.lent_count();
+        for value in values {
+            let used_as = element.as_ref().or(expected_element.as_ref());
+            let Typed { ty, expr } = self.expr_as(value, used_as);
+            held.push(self.hold(value, ty.as_ref(), "building an array"));
+            match (&element, &ty) {
+                (Some(expected), Some(found)) if expected != found => {
+                    let error = CheckError::ArrayElementMismatch {
+                        expected: expected.clone(),
+                        found: found.clone(),
+                    };
+                    self.error(value.span, error);
+                    has_error = true;
+                }
+                (None, Some(found)) => element = Some(found.clone()),
+                (_, None) => has_error = true,
+                _ => {}
+            }
+            found.push(ty);
+            lowered.push(expr);
+        }
+        self.forget_lent(lent);
+        let steps = values.iter().enumerate();
+        let steps = steps.map(|(index, value)| (Some(Step::Field(index)), value));
+        self.view(span, held, steps, &found, &mut lowered);
+
+        if values.is_empty() {
+            element = expected_element;
+            if element.is_none() {
+                self.error(span, CheckError::CannotInferElement);
+            }
+        }
+        let Some(element) = element else {
+            return Typed::UNKNOWN;
+        };
+        let count = self.value(values.len() as u64);
+        let template = self.std_template("Array");
+        let Some(ty) = self.instance(template, vec![element, count], span) else {
+            return Typed::UNKNOWN;
+        };
+        let expr = match has_error {
+            true => ir::Expr::Error,
+            false => ir::Expr::Construct {
+                group: ty.id,
+                fields: lowered,
+            },
+        };
+        // It's named as it's expected to be, if it's the same type.
+        let ty = self.named_like(ty, expected);
+        Typed { ty: Some(ty), expr }
+    }
     /// Checks the receiver of a field access or method call, which is followed
     /// by `.member`. A type's name is the type itself, for its static
     /// functions. A file's name gets its own error, since `::` was probably
@@ -642,6 +713,9 @@ impl<'a> Checker<'a> {
         let fields = self.fields(ty.id);
         if let Some(index) = fields.iter().position(|field| field.name == name) {
             return Some(Member::Field(index));
+        }
+        if let Some(value) = self.generic_value(ty, name) {
+            return Some(Member::Value(value));
         }
         (!self.methods(ty, name, false).is_empty()).then_some(Member::Method)
     }
@@ -821,7 +895,7 @@ impl<'a> Checker<'a> {
             return error;
         }
         let kind = match self.member(&ty, name) {
-            Some(Member::Field(..)) => MemberKind::Field,
+            Some(Member::Field(_) | Member::Value(_)) => MemberKind::Field,
             Some(Member::Method) => MemberKind::Method,
             None if self.options(ty.id).is_some() => {
                 return CheckError::NoOption {
@@ -870,6 +944,7 @@ impl<'a> Checker<'a> {
                 let index = match &checked {
                     Some(Receiver::Value(ty, _)) => match checker.member(ty, field) {
                         Some(Member::Field(index)) => Some(index),
+                        Some(Member::Value(_)) => Some(VALUE_INDEX),
                         _ => None,
                     },
                     _ => None,
@@ -896,6 +971,10 @@ impl<'a> Checker<'a> {
                         },
                     };
                 }
+                Some(Member::Value(value)) => {
+                    let receiver = self.stash(receiver, Some(&ty), lowered);
+                    return self.generic_value_of(receiver, &ty, &value);
+                }
                 Some(Member::Method) => CheckError::MemberNotValue {
                     ty,
                     member: field.to_string(),
@@ -912,6 +991,18 @@ impl<'a> Checker<'a> {
         };
         self.error(span, error);
         Typed::UNKNOWN
+    }
+    /// The integer that `value` stands for, which `Checker::generic_value`
+    /// found for `ty`, the type of `receiver`, which it's read from.
+    pub(super) fn generic_value_of(&self, receiver: ir::Expr, ty: &Type, value: &Type) -> Typed {
+        Typed {
+            ty: Some(self.std_type("IntU")),
+            expr: ir::Expr::GenericValue {
+                receiver: Box::new(receiver),
+                ty: ty.id,
+                value: value.id,
+            },
+        }
     }
     /// `member` of the generic type that `receiver` names without its
     /// arguments, used as a value, if they can be worked out from its type
@@ -1010,7 +1101,8 @@ impl<'a> Checker<'a> {
             self.error(span, CheckError::ConstructedChoice(ty.clone()));
             return Typed::error(ty);
         }
-        if self.primitive(ty.id).is_some() {
+        let is_array = matches!(self.types[ty.id].kind, TypeKind::Array { .. });
+        if is_array || self.primitive(ty.id).is_some() {
             self.error(span, CheckError::ConstructedPrimitive(ty.clone()));
             return Typed::error(ty);
         }

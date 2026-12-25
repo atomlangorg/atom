@@ -358,7 +358,8 @@ fn within(at: &[Step], path: &Path, inner: &Path) -> Option<(Vec<Step>, Path)> {
 /// A step from a value to part of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Step {
-    /// The field of a group, or the element of a tuple, at this index.
+    /// The field of a group, or the element of a tuple or array, at this
+    /// index.
     Field(usize),
     /// The value of the option of a choice at this index, when the choice
     /// is that option.
@@ -1291,6 +1292,7 @@ fn shown(expr: &Expr) -> String {
         } => format!("{callee}{}", args(given)),
         ExprKind::Construct(_) => "Self { ... }".to_string(),
         ExprKind::Tuple(_) => "(...)".to_string(),
+        ExprKind::Array(_) => "[...]".to_string(),
         _ => "...".to_string(),
     }
 }
@@ -1475,6 +1477,7 @@ impl<'a> Checker<'a> {
             | ExprKind::Assume(_)
             | ExprKind::Call { .. }
             | ExprKind::Tuple(_)
+            | ExprKind::Array(_)
             | ExprKind::Construct(_) => {
                 let key = (self.cx.file, expr.span);
                 return self.projections.get(&key).cloned().flatten();
@@ -2560,10 +2563,11 @@ impl<'a> Checker<'a> {
         // reports.
         let (ty, _) = self.trial(|checker| {
             let ty = checker.field_path_type(receiver)?;
-            let Some(Member::Field(index)) = checker.member(&ty, field) else {
-                return None;
-            };
-            checker.field_type(&ty, index, receiver.span)
+            match checker.member(&ty, field)? {
+                Member::Field(index) => checker.field_type(&ty, index, receiver.span),
+                Member::Value(_) => Some(checker.std_type("IntU")),
+                Member::Method => None,
+            }
         });
         ty.filter(|ty| self.is_copy(ty)).map(|_| local)
     }
@@ -3730,9 +3734,9 @@ impl<'a> Checker<'a> {
         self.drop_held(value, ty, taken)
     }
     /// What drops what `value`, of type `ty`, holds, without anything its
-    /// type's own `drop` would do: a group's fields, a tuple's elements, or
-    /// the value of a choice's option, apart from what's at each of `taken`
-    /// in it, which has been taken out of it.
+    /// type's own `drop` would do: a group's fields, a tuple's or array's
+    /// elements, or the value of a choice's option, apart from what's at each
+    /// of `taken` in it, which has been taken out of it.
     fn drop_held(&mut self, value: ir::Expr, ty: &Type, taken: &[Gone]) -> Vec<ir::Stmt> {
         let inside = |step: Step| -> Vec<Gone> {
             let inside = taken.iter().filter(|gone| gone.path.first() == Some(&step));
@@ -3772,9 +3776,10 @@ impl<'a> Checker<'a> {
                 arms,
             }];
         }
-        let count = match self.elements(ty.id) {
-            Some(elements) => elements.len(),
-            None => self.fields(ty.id).len(),
+        let count = match (self.elements(ty.id), self.array_count(ty.id)) {
+            (Some(elements), _) => elements.len(),
+            (None, Some(count)) => usize::try_from(count).expect("it's at most `ir::MAX_ELEMENTS`"),
+            (None, None) => self.fields(ty.id).len(),
         };
         let mut dropped = vec![];
         for index in 0..count {

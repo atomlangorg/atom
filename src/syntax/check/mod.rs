@@ -58,8 +58,8 @@ use std::{
 use super::{
     ast::{
         self as ast, Arg, BinOp, Borrows, ChoiceOption, Condition, Expr, ExprKind, Field,
-        FieldValue, Function, Import, ImportPath, Keeps, MatchArm, Mutability, Name, Pattern,
-        PatternKind, Program, Span, Stmt, StmtKind, TupleElement, TypeName, UnOp,
+        FieldValue, Function, GenericParam, Import, ImportPath, Keeps, MatchArm, Mutability, Name,
+        Pattern, PatternKind, Program, Span, Stmt, StmtKind, TupleElement, TypeName, UnOp,
     },
     parser::parse,
 };
@@ -99,7 +99,7 @@ const NO_ERRORS: &str = "the program has no errors";
 const STDLIB_PACKAGE: &str = "stdlib";
 
 /// The source of each file of the standard library, by its path within it.
-const STDLIB_FILES: [(&str, &str); 30] = [
+const STDLIB_FILES: [(&str, &str); 31] = [
     ("operators", include_str!("../../stdlib/operators.atom")),
     (
         "integerdivide",
@@ -142,6 +142,7 @@ const STDLIB_FILES: [(&str, &str); 30] = [
     ("choices", include_str!("../../stdlib/choices.atom")),
     ("option", include_str!("../../stdlib/option.atom")),
     ("list", include_str!("../../stdlib/list.atom")),
+    ("array", include_str!("../../stdlib/array.atom")),
 ];
 
 /// The source of the standard library's file shown as `file`, such as
@@ -173,7 +174,9 @@ pub struct File {
     pub program: Program,
 }
 
-/// Every type is a group, a choice or a primitive. Types in different scopes
+/// Every type is a group, a choice or a primitive, except for integers given
+/// to generic types, such as the `3` in `Array<Int, 3>`, which are treated as
+/// types where a generic type's arguments are. Types in different scopes
 /// can share a name, and aliases give a type more names, so they're told
 /// apart by `id`, and `name` is only for messages. It's the name the type was
 /// found by, so a type found through an alias is named after the alias.
@@ -254,8 +257,14 @@ pub fn check(files: &[File], pointer_width: ir::IntWidth) -> Result<ir::Program,
         checker.add_file(None, file);
     }
     checker.check_files();
+    if checker.errors.is_empty() {
+        checker.check_array_lengths();
+    }
     let instantiated = if checker.errors.is_empty() {
-        checker.instantiate()
+        let instantiated = checker.instantiate();
+        // Making functions for the arguments they're used with can make more.
+        checker.check_array_lengths();
+        instantiated
     } else {
         None
     };
@@ -463,6 +472,14 @@ enum TypeKind<'a> {
     Primitive(ir::Primitive),
     /// A tuple's elements.
     Tuple(Vec<TupleElementType>),
+    /// The standard library's `Array`: the type of its elements, or `None` if
+    /// it's unknown, and a `Value` for how many there are.
+    Array { element: Option<Type>, count: Type },
+    /// An integer that a generic type's `let` parameter stands for, or `None`
+    /// for a stand-in for the parameter. It isn't a type, so it's only ever
+    /// an argument of a generic type, which `Checker::resolve_type` makes
+    /// sure of.
+    Value(Option<u64>),
 }
 
 #[derive(Debug, Clone)]
@@ -496,7 +513,7 @@ enum Binding {
 struct Template<'a> {
     name: &'a str,
     file: usize,
-    params: &'a [String],
+    params: &'a [GenericParam],
     /// The group, choice or primitive declaring it.
     stmt: &'a Stmt,
     /// The constraints of its `where`, which every type made from it must
@@ -506,7 +523,8 @@ struct Template<'a> {
     /// worked out, if it has any. Its parameters implement their traits in
     /// its fields, options and `impl`s.
     constraints: Option<usize>,
-    /// A type for each of `params`, which can't be used as anything else.
+    /// A type for each of `params`, which can't be used as anything else, or
+    /// a `TypeKind::Value` for each that stands for an integer.
     stand_ins: Vec<Type>,
     /// The type made from it with `stand_ins` as its arguments, once it's
     /// been defined. It's checked like any other type, so its mistakes are
@@ -1029,9 +1047,15 @@ struct Checker<'a> {
     /// Indexes into `globals`, in the order their types were worked out, so
     /// that each comes after the values its initialiser uses.
     global_order: Vec<usize>,
+    /// The array types whose lengths `check_array_lengths` still has to check,
+    /// by `id`, with the file and place of the code that first used each.
+    unchecked_arrays: Vec<(usize, usize, Span)>,
     /// The `id` of each tuple type, by its elements' labels, names and type
     /// `id`s. Tuples are the same type only if all of those are the same.
     tuple_ids: HashMap<Vec<TupleKey>, usize>,
+    /// The `id` of the `TypeKind::Value` for each integer given to a generic
+    /// type.
+    value_ids: HashMap<u64, usize>,
     errors: Vec<FileError>,
 }
 
@@ -1434,7 +1458,7 @@ impl<'a> Checker<'a> {
                     && let Some(index) = self.templates[*template]
                         .params
                         .iter()
-                        .position(|param| *param == name.name)
+                        .position(|param| param.name == name.name)
                 {
                     return Ok(Binding::Type(args[index].clone()));
                 }

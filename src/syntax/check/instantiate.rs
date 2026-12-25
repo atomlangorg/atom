@@ -97,7 +97,8 @@ impl<'a> Checker<'a> {
         let types = self
             .types
             .iter()
-            .map(|info| {
+            .enumerate()
+            .map(|(id, info)| {
                 let name = info.name.clone();
                 match &info.kind {
                     TypeKind::Primitive(primitive) => ir::TypeDef::Primitive(*primitive),
@@ -113,6 +114,17 @@ impl<'a> Checker<'a> {
                     TypeKind::Group(fields) => ir::TypeDef::Group {
                         name,
                         fields: fields.iter().map(|field| type_id(&field.ty)).collect(),
+                    },
+                    // One whose length isn't known is only in a generic type,
+                    // so it never has values.
+                    TypeKind::Array { element, .. } => ir::TypeDef::Array {
+                        element: type_id(element),
+                        count: self.array_count(id).unwrap_or_default(),
+                    },
+                    // It isn't a type, so nothing is one.
+                    TypeKind::Value(_) => ir::TypeDef::Group {
+                        name,
+                        fields: vec![],
                     },
                 }
             })
@@ -254,7 +266,9 @@ impl<'a> Checker<'a> {
                     | ir::PrimitiveFn::Deallocate
                     | ir::PrimitiveFn::Copy
                     | ir::PrimitiveFn::Read
-                    | ir::PrimitiveFn::Write,
+                    | ir::PrimitiveFn::Write
+                    | ir::PrimitiveFn::Element { .. }
+                    | ir::PrimitiveFn::Swap,
                 ) => {}
             }
             if functions.len() <= index {
@@ -394,6 +408,44 @@ impl<'a> Checker<'a> {
                 self.instantiate_expr(receiver, params, state)?;
             }
             ir::Expr::Stash { value, .. } => self.instantiate_expr(value, params, state)?,
+            ir::Expr::GenericValue {
+                receiver,
+                ty,
+                value,
+            } => {
+                self.instantiate_expr(receiver, params, state)?;
+                let ty = self.concrete(*ty, params, state)?;
+                let value = self.concrete(*value, params, state)?;
+                let TypeKind::Value(Some(value)) = self.types[value].kind else {
+                    unreachable!("`let` parameters stand for integers");
+                };
+                let int = self.std_type("IntU");
+                let value = ir::Expr::Int { value, ty: int.id };
+                let receiver = std::mem::replace(&mut **receiver, ir::Expr::Error);
+                *expr = match is_read(&receiver) {
+                    true => value,
+                    // Whatever else evaluating it does still has to happen,
+                    // so it's put in a tuple with the integer, which is then
+                    // read from that.
+                    false => {
+                        let receiver_ty = Type {
+                            id: ty,
+                            name: self.types[ty].name.clone(),
+                            parts: None,
+                        };
+                        let element = |ty| TupleElementType { label: None, ty };
+                        let pair = self.tuple_type(vec![element(receiver_ty), element(int)], None);
+                        ir::Expr::Field {
+                            receiver: Box::new(ir::Expr::Construct {
+                                group: pair.id,
+                                fields: vec![receiver, value],
+                            }),
+                            group: pair.id,
+                            index: 1,
+                        }
+                    }
+                };
+            }
             ir::Expr::Drop { value, ty } => {
                 self.instantiate_expr(value, params, state)?;
                 let ty = self.concrete(*ty, params, state)?;
@@ -439,7 +491,7 @@ impl<'a> Checker<'a> {
     /// which is concrete, made if it hasn't been yet. For a type with an
     /// `impl` of `Drop`, that's its `drop`, which drops its fields itself.
     /// Otherwise, it drops what the value holds: a group's fields, the value
-    /// of a choice's option, or a tuple's elements.
+    /// of a choice's option, or a tuple's or array's elements.
     fn drop_function(&mut self, id: usize, state: &mut Instantiating) -> usize {
         if let Some(&index) = state.drops.get(&id) {
             return index;
@@ -460,8 +512,13 @@ impl<'a> Checker<'a> {
             })
         };
         match &self.types[id].kind {
-            TypeKind::Group(_) | TypeKind::Tuple(_) => {
-                for (field, field_ty) in self.contained_types(id).into_iter().enumerate() {
+            TypeKind::Group(_) | TypeKind::Tuple(_) | TypeKind::Array { .. } => {
+                let mut fields = self.contained_types(id);
+                if let Some(count) = self.array_count(id) {
+                    let count = usize::try_from(count).expect("it's at most `MAX_ELEMENTS`");
+                    fields = fields.repeat(count);
+                }
+                for (field, field_ty) in fields.into_iter().enumerate() {
                     if self.needs_drop(field_ty, state) {
                         let receiver = Box::new(ir::Expr::Local(0));
                         let value = ir::Expr::Field {
@@ -499,7 +556,7 @@ impl<'a> Checker<'a> {
                     });
                 }
             }
-            TypeKind::Primitive(_) => {}
+            TypeKind::Primitive(_) | TypeKind::Value(_) => {}
         }
         body.push(ir::Stmt::Return(self.unit()));
         let function = ir::Function {

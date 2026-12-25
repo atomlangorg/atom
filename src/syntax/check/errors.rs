@@ -273,6 +273,27 @@ pub enum CheckError {
         expected: usize,
         found: usize,
     },
+    /// A generic type was given a type for its parameter `param`, which stands
+    /// for an integer if `is_value`, or an integer for one that stands for a
+    /// type.
+    WrongGenericKind {
+        ty: String,
+        param: String,
+        is_value: bool,
+        found: Type,
+    },
+    /// Something that stands for an integer, such as `Self.count` for an
+    /// `Array`, was used as a type.
+    ValueAsType(String),
+    /// A generic type's `let` parameter `param` has a type other than `IntU`.
+    GenericValueNotIntU { param: String, found: Type },
+    /// An array has this many elements, including those of the arrays its
+    /// elements hold, which is more than `ir::MAX_ELEMENTS`.
+    ArrayTooLong(u64),
+    /// An array's elements have different types.
+    ArrayElementMismatch { expected: Type, found: Type },
+    /// `[]` was used where the type of its elements can't be inferred.
+    CannotInferElement,
     /// A generic type's name was used without arguments where they can't be
     /// inferred.
     CannotInferGeneric(String),
@@ -912,6 +933,41 @@ impl fmt::Display for CheckError {
                     "`{ty}` has {expected} generic parameter{s}, but was given {found}"
                 )
             }
+            Self::WrongGenericKind {
+                ty,
+                param,
+                is_value,
+                found,
+            } => {
+                let expected = if *is_value { "an integer" } else { "a type" };
+                write!(f, "`{ty}` needs {expected} for `{param}`, not `{found}`")
+            }
+            Self::ValueAsType(name) => write!(
+                f,
+                "`{name}` is an integer rather than a type, so it can only be given to a \
+                 generic type, as in `Array<Int, {name}>`"
+            ),
+            Self::GenericValueNotIntU { param, found } => write!(
+                f,
+                "generic parameters that are integers can only be `IntU`, so `{param}` can't be \
+                 `{found}`"
+            ),
+            Self::ArrayTooLong(count) => write!(
+                f,
+                "an `Array` can have at most {} elements, including those of arrays inside it, \
+                 not {count}, but a `List` can have more",
+                ir::MAX_ELEMENTS
+            ),
+            Self::ArrayElementMismatch { expected, found } => write!(
+                f,
+                "every element of an array must have the same type, but this is `{found}` and \
+                 the first is `{expected}`"
+            ),
+            Self::CannotInferElement => write!(
+                f,
+                "the type of the elements of `[]` can't be inferred here, so it must be given, \
+                 as in `let name: Array<Int, 0> = []`"
+            ),
             Self::CannotInferGeneric(name) => write!(
                 f,
                 "the arguments of `{name}` can't be inferred here, so they must be given, as in `{name}<...>`"

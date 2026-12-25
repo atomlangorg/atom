@@ -145,7 +145,8 @@ impl fmt::Display for Name {
 pub enum TypeName {
     Named(Name),
     Tuple(Vec<TupleElement>),
-    /// A generic type, given the types its generic parameters stand for.
+    /// A generic type, given what its generic parameters stand for: types, or
+    /// a `Value` for each parameter written with `let`.
     Generic {
         name: Name,
         args: Vec<TypeName>,
@@ -153,6 +154,9 @@ pub enum TypeName {
     /// `Self.T`: what the generic parameter `T` of the `impl`'s type stands
     /// for.
     SelfParam(String, Span),
+    /// An integer, such as the `3` in `Array<Int, 3>`. It isn't a type, so
+    /// it's only ever an argument of a generic type.
+    Value(u64, Span),
 }
 
 impl TypeName {
@@ -181,6 +185,7 @@ impl fmt::Display for TypeName {
                 write!(f, "{name}<{}>", args.join(", "))
             }
             Self::SelfParam(param, _) => write!(f, "Self.{param}"),
+            Self::Value(value, _) => write!(f, "{value}"),
         }
     }
 }
@@ -443,6 +448,9 @@ pub enum ExprKind {
     /// `(label: value, ...)` or `()`: builds a tuple, labelling each element
     /// that has a label in its type, like the arguments of a call.
     Tuple(Vec<Arg>),
+    /// `[value, ...]` or `[]`: builds an `Array` from the standard library,
+    /// whose `count` is how many values there are.
+    Array(Vec<Expr>),
 }
 
 /// A field's value when constructing a group, such as `age: 42`.
@@ -588,8 +596,8 @@ pub enum StmtKind {
     /// it, the parameters they constrain implement their traits.
     Group {
         name: String,
-        /// The names of its generic parameters, if it's generic.
-        params: Vec<String>,
+        /// Its generic parameters, if it's generic.
+        params: Vec<GenericParam>,
         /// Its `where` clause's constraints, separated by commas, which only
         /// a generic type can have.
         constraints: Vec<Constraint>,
@@ -604,8 +612,8 @@ pub enum StmtKind {
     /// generic one can have a `where`.
     Primitive {
         name: String,
-        /// The names of its generic parameters, if it's generic.
-        params: Vec<String>,
+        /// Its generic parameters, if it's generic.
+        params: Vec<GenericParam>,
         /// Its `where` clause's constraints, as a group's are.
         constraints: Vec<Constraint>,
     },
@@ -614,8 +622,8 @@ pub enum StmtKind {
     /// generic, as in `choice Optional<T> { ... }`, and have a `where`.
     Choice {
         name: String,
-        /// The names of its generic parameters, if it's generic.
-        params: Vec<String>,
+        /// Its generic parameters, if it's generic.
+        params: Vec<GenericParam>,
         /// Its `where` clause's constraints, as a group's are.
         constraints: Vec<Constraint>,
         options: Vec<ChoiceOption>,
@@ -815,6 +823,17 @@ impl fmt::Display for Constraint {
             .collect();
         write!(f, "<{}>", aliases.join(", "))
     }
+}
+
+/// A parameter of a generic type: `T`, which stands for a type, or `let
+/// count: IntU`, which stands for an integer that's known when the program is
+/// compiled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericParam {
+    pub name: String,
+    /// The type of the integer it stands for, if it's written with `let`.
+    pub value: Option<TypeName>,
+    pub span: Span,
 }
 
 /// A group field, such as `age: Int`. Fields can't have values, and can't be
